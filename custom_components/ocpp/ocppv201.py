@@ -410,6 +410,8 @@ class ChargePoint(cp):
         )
         if not downgrades_live_charge:
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
+        if translated == ChargePointStatusv16.faulted:
+            self._zero_flow_measurands(global_idx)
 
         evse_status = self._aggregate_evse_status(evse_id)
         if evse_status is not None:
@@ -815,8 +817,12 @@ class ChargePoint(cp):
                 )
                 await self.call(req)
 
-    async def clear_profile(self) -> bool:
+    async def clear_profile(self, conn_id: int | None = None) -> bool:
         """Clear all charging profiles.
+
+        conn_id is accepted for protocol-agnostic callers but is ignored here:
+        OCPP 2.0.1 clears station-wide profiles and does not filter by
+        connector.
 
         Returns True when the charger accepted, or reported it had nothing to
         clear - Unknown means the end state we wanted already holds. Mirrors
@@ -924,10 +930,8 @@ class ChargePoint(cp):
     ):
         """Build a Relative 2.0.1 TxDefaultProfile on the connector's EVSE.
 
-        The same shape as 1.6: one stack level below the reported maximum,
-        at least 1, without exceeding a reported maximum of 0.
+        The same shape as 1.6: the stack level of the session TxProfile.
         """
-        maximum = int(prepared["stack_level"])
         schedule = {
             "id": 1,
             "charging_rate_unit": prepared["unit"],
@@ -937,16 +941,26 @@ class ChargePoint(cp):
         }
         profile = {
             "id": int(profile_id),
-            "stack_level": min(maximum, max(1, maximum - 1)),
+            "stack_level": int(prepared["stack_level"]),
             "charging_profile_purpose": ChargingProfilePurposeEnumType.tx_default_profile.value,
             "charging_profile_kind": ChargingProfileKindEnumType.relative.value,
             "charging_schedule": [schedule],
         }
         return call.SetChargingProfile(int(prepared["evse_id"]), profile)
 
-    async def set_station_charge_rate(self, limit_amps: int | float) -> bool:
-        """Use the managed station limit for the Maximum Current entity."""
-        return await self.set_charge_rate(limit_amps=limit_amps, conn_id=0)
+    async def set_station_charge_rate(
+        self,
+        limit_amps: int | float | None,
+        limit_watts: int | float | None = None,
+        conn_id: int = 0,
+    ) -> bool:
+        """Use the managed station limit for the Maximum Current entity.
+
+        The station profile is always on evse_id 0, so conn_id is unused.
+        """
+        return await self.set_charge_rate(
+            limit_amps=limit_amps, limit_watts=limit_watts, conn_id=0
+        )
 
     async def set_charge_rate(
         self,
@@ -987,7 +1001,7 @@ class ChargePoint(cp):
             if resp.status != ChargingProfileStatusEnumType.accepted:
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
-                    translation_key="set_variables_error",
+                    translation_key="set_charge_rate_error",
                     translation_placeholders={
                         "message": f"{str(resp.status)}: {str(resp.status_info)}"
                     },
@@ -1075,7 +1089,7 @@ class ChargePoint(cp):
         if resp.status != ChargingProfileStatusEnumType.accepted:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="set_variables_error",
+                translation_key="set_charge_rate_error",
                 translation_placeholders={
                     "message": f"{str(resp.status)}: {str(resp.status_info)}"
                 },
@@ -1343,9 +1357,19 @@ class ChargePoint(cp):
 
     @on(Action.status_notification)
     def on_status_notification(
-        self, timestamp: str, connector_status: str, evse_id: int, connector_id: int
+        self,
+        timestamp: str,
+        connector_status: str,
+        evse_id: int,
+        connector_id: int,
+        **kwargs,
     ):
-        """Perform OCPP callback."""
+        """Perform OCPP callback.
+
+        ``**kwargs`` absorbs optional OCPP fields such as ``custom_data``
+        (e.g. KEBA sends ``customData: {vendorId: ...}``). Without it the
+        ocpp library raises TypeError and the CSMS replies InternalError.
+        """
         # Station-level (0, 0) and malformed ids never route through the
         # connector map, so they are applied immediately: buffering them on a
         # charger whose inventory yields no map would strand them - and the

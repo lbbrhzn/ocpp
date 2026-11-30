@@ -92,6 +92,7 @@ SWITCHES: Final[list[OcppSwitchDescription]] = [
             ChargePointStatus.suspended_ev.value,
             ChargePointStatus.finishing.value,
             ChargePointStatus.reserved.value,
+            ChargePointStatus.faulted.value,  # a fault is not out of service
         ],
         default_state=True,
         per_connector=True,
@@ -124,6 +125,11 @@ async def async_setup_entry(hass, entry, async_add_devices):
             else:
                 continue
             break
+        # A count the charger reported, kept outside the entry by its OCPP id
+        # (#2268)
+        num_connectors = int(
+            central_system.found_connectors.get(list(charger)[0], num_connectors)
+        )
         flatten_single = num_connectors == 1
 
         if num_connectors > 1:

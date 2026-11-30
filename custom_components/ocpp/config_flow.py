@@ -5,7 +5,6 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    CONN_CLASS_LOCAL_PUSH,
     OptionsFlow,
 )
 from homeassistant.core import callback
@@ -33,6 +32,8 @@ from .const import (
     CONF_SSL,
     CONF_SSL_CERTFILE_PATH,
     CONF_SSL_KEYFILE_PATH,
+    CONF_STACK_LEVEL_BELOW_MAX,
+    CONF_THREE_PHASE_SUPPLY,
     CONF_WEBSOCKET_CLOSE_TIMEOUT,
     CONF_WEBSOCKET_PING_INTERVAL,
     CONF_WEBSOCKET_PING_TIMEOUT,
@@ -57,6 +58,8 @@ from .const import (
     DEFAULT_SSL,
     DEFAULT_SSL_CERTFILE_PATH,
     DEFAULT_SSL_KEYFILE_PATH,
+    DEFAULT_STACK_LEVEL_BELOW_MAX,
+    DEFAULT_THREE_PHASE_SUPPLY,
     DEFAULT_WEBSOCKET_CLOSE_TIMEOUT,
     DEFAULT_WEBSOCKET_PING_INTERVAL,
     DEFAULT_WEBSOCKET_PING_TIMEOUT,
@@ -117,6 +120,10 @@ STEP_USER_CP_DATA_SCHEMA = vol.Schema(
             default=DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
         ): bool,
         vol.Required(
+            CONF_STACK_LEVEL_BELOW_MAX, default=DEFAULT_STACK_LEVEL_BELOW_MAX
+        ): bool,
+        vol.Required(CONF_THREE_PHASE_SUPPLY, default=DEFAULT_THREE_PHASE_SUPPLY): bool,
+        vol.Required(
             CONF_ENABLE_HA_NOTIFICATIONS, default=DEFAULT_ENABLE_HA_NOTIFICATIONS
         ): bool,
     }
@@ -130,19 +137,25 @@ STEP_USER_MEASURANDS_SCHEMA = vol.Schema(
 )
 
 
-def _store_session_default_only_when_on(settings: dict[str, Any]) -> dict[str, Any]:
-    """Drop session_limit_default_profile from a charger record unless it is on.
+# Options added after 0.12.0, stored only while they are on.
+_STORED_ONLY_WHEN_ON = (
+    CONF_SESSION_LIMIT_DEFAULT_PROFILE,
+    CONF_STACK_LEVEL_BELOW_MAX,
+    CONF_THREE_PHASE_SUPPLY,
+)
 
-    Releases before it expand the record into ChargerSystemSettings and fail
-    on a key they do not know. Leaving it out while it is off keeps a
-    rollback safe for every charger that never enabled it.
+
+def _store_only_when_on(settings: dict[str, Any]) -> dict[str, Any]:
+    """Drop the _STORED_ONLY_WHEN_ON options from a charger record while off.
+
+    Releases up to 0.12.0 expand the record into ChargerSystemSettings and
+    fail on a key they do not know. Leaving the options out while they are
+    off keeps a rollback safe for every charger that never enabled them.
     """
-    if settings.get(CONF_SESSION_LIMIT_DEFAULT_PROFILE):
-        return settings
     return {
         key: value
         for key, value in settings.items()
-        if key != CONF_SESSION_LIMIT_DEFAULT_PROFILE
+        if key not in _STORED_ONLY_WHEN_ON or value
     }
 
 
@@ -151,7 +164,6 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 2
     MINOR_VERSION = 3
-    CONNECTION_CLASS = CONN_CLASS_LOCAL_PUSH
 
     def __init__(self):
         """Initialize."""
@@ -285,15 +297,19 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "duplicate_cpid"
 
             if not errors:
-                cp_data = _store_session_default_only_when_on(
+                cp_data = _store_only_when_on(
                     {
                         **user_input,
                         CONF_NUM_CONNECTORS: self._detected_num_connectors,
                     }
                 )
-                cpids_list = self._data.get(CONF_CPIDS, []).copy()
+                # Build on the entry as it is now, not as it was when the
+                # charger was discovered. A charger already set up may have
+                # stored its measurands or connector count since, and
+                # writing back the earlier copy would undo that.
+                cpids_list = list(self._entry.data.get(CONF_CPIDS, []))
                 cpids_list.append({self._cp_id: cp_data})
-                self._data = {**self._data, CONF_CPIDS: cpids_list}
+                self._data = {**self._entry.data, CONF_CPIDS: cpids_list}
 
                 if user_input[CONF_MONITORED_VARIABLES_AUTOCONFIG]:
                     self._data[CONF_CPIDS][-1][self._cp_id][
@@ -347,6 +363,15 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
                         errors=errors,
                     )
 
+                # Again on the entry as it is now, for anything stored while
+                # the measurands were being chosen
+                self._data = {
+                    **self._entry.data,
+                    CONF_CPIDS: [
+                        *self._entry.data.get(CONF_CPIDS, []),
+                        self._data[CONF_CPIDS][-1],
+                    ],
+                }
                 self.hass.config_entries.async_update_entry(
                     self._entry, data=self._data
                 )
@@ -395,7 +420,7 @@ class OCPPOptionsFlow(OptionsFlow):
         cpids = [
             {
                 cp_id: (
-                    _store_session_default_only_when_on({**stored, **self._settings})
+                    _store_only_when_on({**stored, **self._settings})
                     if cp_id == self._cp_id
                     else stored
                 )
@@ -499,6 +524,18 @@ class OCPPOptionsFlow(OptionsFlow):
                     default=current.get(
                         CONF_SESSION_LIMIT_DEFAULT_PROFILE,
                         DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_STACK_LEVEL_BELOW_MAX,
+                    default=current.get(
+                        CONF_STACK_LEVEL_BELOW_MAX, DEFAULT_STACK_LEVEL_BELOW_MAX
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_THREE_PHASE_SUPPLY,
+                    default=current.get(
+                        CONF_THREE_PHASE_SUPPLY, DEFAULT_THREE_PHASE_SUPPLY
                     ),
                 ): bool,
                 vol.Required(
