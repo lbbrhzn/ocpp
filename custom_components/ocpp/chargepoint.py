@@ -957,14 +957,64 @@ class ChargePoint(cp):
         """Bound the aggregate close/child join; retain, never abandon, survivors."""
         connection = session["connection"]
         tasks = [task for task in session["tasks"] if task is not caller]
+        retirement_timeout = getattr(self, "_retirement_timeout", 10.0)
+        if session.get("superseding"):
+            close_grace = (
+                1.0
+                if retirement_timeout is None
+                else min(1.0, max(0.0, retirement_timeout / 2))
+            )
+        else:
+            ws_close_timeout = getattr(
+                getattr(self, "cs_settings", None), "websocket_close_timeout", None
+            )
+            if retirement_timeout is None:
+                close_grace = (
+                    10.0
+                    if ws_close_timeout is None
+                    else max(0.0, float(ws_close_timeout))
+                )
+            else:
+                headroom = min(2.0, max(0.0, retirement_timeout / 2))
+                close_grace = max(0.0, retirement_timeout - headroom)
+                if ws_close_timeout is not None:
+                    close_grace = min(close_grace, max(0.0, float(ws_close_timeout)))
+
+        def abort_transport():
+            """Abort an unresponsive underlying transport so close() unblocks."""
+            if getattr(connection, "state", None) is State.CLOSED:
+                return
+            transport = getattr(connection, "transport", None)
+            abort = getattr(transport, "abort", None)
+            if callable(abort):
+                _LOGGER.debug(
+                    f"Aborting unresponsive websocket transport to '{self.id}'"
+                )
+                try:
+                    abort()
+                except Exception as ex:
+                    _LOGGER.debug(
+                        f"Failed to abort websocket transport to '{self.id}': {ex}"
+                    )
 
         async def close():
             """Close this session's socket and cancel only its captured children."""
+            loop = asyncio.get_running_loop()
+            abort_handle = None
             try:
-                if connection.state is State.OPEN:
+                state = getattr(connection, "state", None)
+                if state is State.OPEN:
                     _LOGGER.debug(f"Closing websocket to '{self.id}'")
+                    abort_handle = loop.call_later(close_grace, abort_transport)
                     await connection.close()
+                elif state is State.CLOSING:
+                    abort_transport()
+            except asyncio.CancelledError:
+                abort_transport()
+                raise
             finally:
+                if abort_handle is not None:
+                    abort_handle.cancel()
                 for task in tasks:
                     task.cancel()
 
@@ -984,7 +1034,7 @@ class ChargePoint(cp):
         # wait_for/gather, this deadline includes a hostile close implementation.
         _, pending = await asyncio.wait(
             [close_task, *tasks],
-            timeout=getattr(self, "_retirement_timeout", 10.0),
+            timeout=retirement_timeout,
         )
         if pending:
             for task in pending:
@@ -1063,6 +1113,7 @@ class ChargePoint(cp):
                 # future reconnect. Keep old waiters' teardown outcome intact.
                 self._session = None
                 session = self._get_session()
+            session["superseding"] = True
             await self._stop_session(session)
             if any(
                 not task.done() for task in session.get("retirement", session["tasks"])
