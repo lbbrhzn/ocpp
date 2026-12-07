@@ -180,6 +180,12 @@ class ChargePoint(cp):
             charger,
         )
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
+        # Keep the identity of a live StartTransaction so a charger retry is
+        # answered with the same id instead of creating a second session.
+        self._start_requests: dict[int, tuple[tuple[str, str, int], int]] = {}
+        self._ended_start_requests: dict[tuple[int, str, str, int], int] = {}
+        self._start_replies_pending: set[int] = set()
+        self._pending_start_publication: dict[int, int] = {}
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
         # and doubled as the session start epoch: two connectors starting in
@@ -232,6 +238,30 @@ class ChargePoint(cp):
         await self._async_tx_store_ready()
         await super().start()
 
+    async def _handle_call(self, msg):
+        """Publish a new transaction only after its protocol response is sent."""
+        if getattr(msg, "action", None) != "StartTransaction":
+            return await super()._handle_call(msg)
+        try:
+            connector = int(msg.payload["connectorId"])
+        except (KeyError, TypeError, ValueError):
+            return await super()._handle_call(msg)
+        self._start_replies_pending.add(connector)
+        self._pending_start_publication.pop(connector, None)
+        try:
+            await super()._handle_call(msg)
+        except BaseException:
+            # Do not expose an unacknowledged transaction. A later retry can
+            # resend the same id and publish it after a successful reply.
+            raise
+        else:
+            self._start_replies_pending.discard(connector)
+            tx_id = self._pending_start_publication.pop(connector, None)
+            if tx_id is not None:
+                self._metrics[(connector, csess.transaction_id)].value = tx_id
+                self._report_transaction_start(connector, tx_id, connector)
+                self.hass.async_create_task(self.update(self.settings.cpid))
+
     async def _async_tx_store_ready(self) -> None:
         """Wait for the one-time load; safe to call repeatedly."""
         self._ensure_tx_store_loaded()
@@ -264,6 +294,20 @@ class ChargePoint(cp):
             persisted_last = 0
         # Never hand out an id at or below one returned before the restart.
         self._last_tx_id = max(self._last_tx_id, persisted_last)
+        ended_starts = data.get("ended_start_requests", [])
+        if isinstance(ended_starts, list):
+            for record in ended_starts[-128:]:
+                try:
+                    key = (
+                        int(record["connector"]),
+                        str(record["id_tag"]),
+                        str(record["timestamp"]),
+                        int(record["meter_start"]),
+                    )
+                    tx = int(record["tx_id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self._ended_start_requests.setdefault(key, tx)
         connectors = data.get("connectors", {})
         if not isinstance(connectors, dict):
             return
@@ -283,6 +327,18 @@ class ChargePoint(cp):
             if not math.isfinite(started) or started <= 0:
                 continue
             self._persisted_tx[conn] = (tx, started)
+            start_request = item.get("start_request")
+            if isinstance(start_request, dict):
+                try:
+                    signature = (
+                        str(start_request["id_tag"]),
+                        str(start_request["timestamp"]),
+                        int(start_request["meter_start"]),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    pass
+                else:
+                    self._start_requests.setdefault(conn, (signature, tx))
             # A session adopted before this finished settled on an estimated
             # start; if it is the persisted one, give it its real start.
             metric = self._metrics[(conn, csess.session_time)]
@@ -309,10 +365,43 @@ class ChargePoint(cp):
         """Serialise what a restart needs: the last id and running sessions."""
         return {
             "last_tx_id": int(self._last_tx_id),
+            **(
+                {
+                    "ended_start_requests": [
+                        {
+                            "connector": conn,
+                            "id_tag": tag,
+                            "timestamp": timestamp,
+                            "meter_start": meter,
+                            "tx_id": tx,
+                        }
+                        for (
+                            conn,
+                            tag,
+                            timestamp,
+                            meter,
+                        ), tx in self._ended_start_requests.items()
+                    ]
+                }
+                if self._ended_start_requests
+                else {}
+            ),
             "connectors": {
                 str(conn): {
                     "tx_id": int(tx),
                     "started_at": float(self._tx_started_at[conn]),
+                    **(
+                        {
+                            "start_request": {
+                                "id_tag": self._start_requests[conn][0][0],
+                                "timestamp": self._start_requests[conn][0][1],
+                                "meter_start": self._start_requests[conn][0][2],
+                            }
+                        }
+                        if conn in self._start_requests
+                        and self._start_requests[conn][1] == tx
+                        else {}
+                    ),
                 }
                 for conn, tx in self._active_tx.items()
                 if tx and conn in self._tx_started_at
@@ -416,11 +505,20 @@ class ChargePoint(cp):
         self._report_transaction_end(connector_id, transaction_id)
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
+        self._retire_start_request(connector_id, int(transaction_id or 0))
         self._tx_started_at.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
         self._metrics[(connector_id, cstat.stop_reason)].value = stop_reason
+
+    def _retire_start_request(self, connector_id: int, transaction_id: int) -> None:
+        """Remember a completed or superseded start without reopening it on retry."""
+        start = self._start_requests.pop(connector_id, None)
+        if start and start[1] == transaction_id:
+            self._ended_start_requests[(connector_id, *start[0])] = start[1]
+            if len(self._ended_start_requests) > 128:
+                self._ended_start_requests.pop(next(iter(self._ended_start_requests)))
 
     def _apply_stop_energy(self, connector_id: int, meter_stop) -> None:
         """Set the session's energy from the meter reading at its stop."""
@@ -1905,7 +2003,53 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
-            tx_id = self._allocate_transaction_id()
+            timestamp = kwargs.get("timestamp")
+            signature = (
+                (str(id_tag), str(timestamp), int(meter_start)) if timestamp else None
+            )
+            if signature is not None:
+                ended_id = self._ended_start_requests.get((connector_id, *signature))
+                if ended_id is not None:
+                    return call_result.StartTransaction(
+                        id_tag_info={om.status: AuthorizationStatus.accepted.value},
+                        transaction_id=ended_id,
+                    )
+            previous = self._start_requests.get(connector_id)
+            if (
+                signature is not None
+                and previous
+                and previous[0] == signature
+                and self._active_tx.get(connector_id) == previous[1]
+            ):
+                tx_id = previous[1]
+                if connector_id in self._start_replies_pending:
+                    self._metrics[(connector_id, csess.transaction_id)].value = None
+                    self._pending_start_publication[connector_id] = tx_id
+                else:
+                    self._report_transaction_start(connector_id, tx_id, connector_id)
+                    self.hass.async_create_task(self.update(self.settings.cpid))
+                return call_result.StartTransaction(
+                    id_tag_info={om.status: AuthorizationStatus.accepted.value},
+                    transaction_id=tx_id,
+                )
+            persisted = self._persisted_tx.get(connector_id)
+            is_restored_retry = (
+                signature is not None
+                and previous
+                and previous[0] == signature
+                and not self._active_tx.get(connector_id)
+                and persisted
+                and persisted[0] == previous[1]
+            )
+            tx_id = (
+                previous[1] if is_restored_retry else self._allocate_transaction_id()
+            )
+            if previous and not is_restored_retry:
+                self._retire_start_request(connector_id, previous[1])
+            if signature is not None:
+                self._start_requests[connector_id] = (signature, tx_id)
+            else:
+                self._start_requests.pop(connector_id, None)
             self._ended_tx.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
@@ -1916,7 +2060,11 @@ class ChargePoint(cp):
                 )
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
-            self._set_session_start(connector_id, time.time(), estimated=False)
+            self._set_session_start(
+                connector_id,
+                persisted[1] if is_restored_retry else time.time(),
+                estimated=False,
+            )
             self._metrics[(connector_id, cstat.id_tag)].value = id_tag
             # StartTransaction is not always preceded by Authorize (local
             # authorization / cache). The HA IdTag sensor is charger-level
@@ -1924,7 +2072,9 @@ class ChargePoint(cp):
             if self.settings.num_connectors == 1:
                 self._metrics[0][cstat.id_tag.value].value = id_tag
             self._metrics[(connector_id, cstat.stop_reason)].value = ""
-            self._metrics[(connector_id, csess.transaction_id)].value = tx_id
+            self._metrics[(connector_id, csess.transaction_id)].value = (
+                None if connector_id in self._start_replies_pending else tx_id
+            )
             try:
                 meter_start_kwh = float(meter_start) / 1000.0
             except Exception:
@@ -1950,7 +2100,10 @@ class ChargePoint(cp):
             self._metrics[(connector_id, csess.session_energy)].unit = HA_ENERGY_UNIT
 
             self._schedule_tx_store_save()
-            self._report_transaction_start(connector_id, tx_id, connector_id)
+            if connector_id in self._start_replies_pending:
+                self._pending_start_publication[connector_id] = tx_id
+            else:
+                self._report_transaction_start(connector_id, tx_id, connector_id)
             result = call_result.StartTransaction(
                 id_tag_info={om.status: AuthorizationStatus.accepted.value},
                 transaction_id=tx_id,
@@ -1961,7 +2114,8 @@ class ChargePoint(cp):
                 transaction_id=0,
             )
 
-        self.hass.async_create_task(self.update(self.settings.cpid))
+        if connector_id not in self._start_replies_pending:
+            self.hass.async_create_task(self.update(self.settings.cpid))
         return result
 
     @on(Action.stop_transaction)
