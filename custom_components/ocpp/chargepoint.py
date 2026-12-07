@@ -3,6 +3,7 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import MutableMapping
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 import logging
@@ -56,6 +57,7 @@ from .const import (
     CONF_DEFAULT_AUTH_STATUS,
     CONF_ID_TAG,
     CONF_MONITORED_VARIABLES,
+    CONF_MONITORED_VARIABLES_AUTOCONFIG,
     CONF_NUM_CONNECTORS,
     CONF_CPIDS,
     CONFIG,
@@ -66,6 +68,7 @@ from .const import (
     DEFAULT_POWER_UNIT,
     DEFAULT_MEASURAND,
     DOMAIN,
+    MEASURANDS,
     EVENT_AUTHORIZATION,
     HA_ENERGY_UNIT,
     HA_POWER_UNIT,
@@ -95,13 +98,13 @@ SESSION_ENERGY_DETECT_TOLERANCE = 0.01  # kWh
 SESSION_PROFILE_BASE_ID = 3000
 
 
-def session_profile_id(connector_id: int) -> int:
-    """Return the profile id a connector's session limit uses on both protocols.
+def _measurand_list(csv: str) -> list[str]:
+    """Return the measurands in a comma-separated list, as sensor setup reads it."""
+    return list(dict.fromkeys(m.strip() for m in str(csv).split(",") if m.strip()))
 
-    It is the id the 1.6 ``ocpp.set_charge_rate`` action already uses for its
-    TxProfile leg, so a connector has one session limit whichever way it is
-    set.
-    """
+
+def session_profile_id(connector_id: int) -> int:
+    """Return the profile id a connector's session limit uses on both protocols."""
     return SESSION_PROFILE_BASE_ID + int(connector_id)
 
 
@@ -109,12 +112,7 @@ SESSION_DEFAULT_PROFILE_BASE_ID = 2000
 
 
 def session_default_profile_id(connector_id: int) -> int:
-    """Return the profile id a connector's default session limit uses on both protocols.
-
-    It is the id the 1.6 ``ocpp.set_charge_rate`` action already uses for its
-    TxDefaultProfile leg, so on 1.6 the slider and the action write one
-    profile.
-    """
+    """Return the profile id a connector's default session limit uses on both protocols."""
     return SESSION_DEFAULT_PROFILE_BASE_ID + int(connector_id)
 
 
@@ -346,6 +344,8 @@ class ChargePoint(cp):
         # completes and charging continues.
         self._remote_id_tag = "".join(secrets.choice(alphabet) for i in range(16))
         self.num_connectors: int = DEFAULT_NUM_CONNECTORS
+        # Measurands seen in meter values, so each is checked once per load
+        self._received_measurands: set[str] = set()
         self.session_controller = None
         # Counts BootNotifications. A rebooted charger may reuse transaction
         # ids, so anything keyed on an id alone must also carry this number.
@@ -393,27 +393,42 @@ class ChargePoint(cp):
         """Logic to be executed right after a charger connects."""
         try:
             _LOGGER.debug("'%s' starting post connection setup", self.id)
+            # What this setup started on, so a late result can be told apart
+            connection = self._connection
             self.status = STATE_OK
             await self.fetch_supported_features()
             self.num_connectors = await self.get_number_of_connectors()
             for conn in range(1, self.num_connectors + 1):
                 self._init_connector_slots(conn)
             self._metrics[(0, cdet.connectors)].value = self.num_connectors
+            # The count isn't saved: that would move a multi-connector
+            # charger's entities to a device per connector at the next load,
+            # with new entity ids, which needs its own change (#2268). It used
+            # to be changed in the entry's data in place, where any save of
+            # the entry would carry it. So it's kept outside the entry, as
+            # soon as it's found, and the setup after a reload reads it there.
+            # Only while this charger and connection are still the live ones,
+            # the connection is still open, and the charger is still set up:
+            # this setup isn't cancelled when they're replaced, the charger
+            # drops off or its device is removed. A fallback from a read that
+            # never reached the charger mustn't overwrite a count it reported,
+            # and a removed charger's count mustn't come back for another one
+            # added with the same OCPP id.
+            central = self.hass.data.get(DOMAIN, {}).get(self.entry.entry_id)
+            if (
+                central is not None
+                and central.charge_points.get(self.id) is self
+                and self._connection is connection
+                and getattr(connection, "state", None) is State.OPEN
+                and self._charger_record() is not None
+            ):
+                central.found_connectors[self.id] = int(self.num_connectors)
             await self.get_heartbeat_interval()
 
             accepted_measurands: str = await self.get_supported_measurands()
-            updated_entry = {**self.entry.data}
-            for i in range(len(updated_entry[CONF_CPIDS])):
-                if self.id in updated_entry[CONF_CPIDS][i]:
-                    s = updated_entry[CONF_CPIDS][i][self.id]
-                    if s.get(CONF_MONITORED_VARIABLES) != accepted_measurands or s.get(
-                        CONF_NUM_CONNECTORS
-                    ) != int(self.num_connectors):
-                        s[CONF_MONITORED_VARIABLES] = accepted_measurands
-                        s[CONF_NUM_CONNECTORS] = int(self.num_connectors)
-                    break
-            # if an entry differs this will unload/reload and stop/restart the central system/websocket
-            self.hass.config_entries.async_update_entry(self.entry, data=updated_entry)
+            new_measurands = self._store_new_measurands(accepted_measurands)
+            if new_measurands:
+                await self._warn_new_measurands(new_measurands)
 
             await self.set_standard_configuration()
 
@@ -456,6 +471,126 @@ class ChargePoint(cp):
         except Exception as e:
             _LOGGER.debug("post_connect aborted non-fatally: %s", e)
 
+    def _charger_record(self) -> dict | None:
+        """Return this charger's record in the config entry, as it is now."""
+        for item in self.entry.data.get(CONF_CPIDS, []):
+            if self.id in item:
+                return item[self.id]
+        return None
+
+    def _store_new_measurands(self, found: str) -> list[str]:
+        """Save measurands found that aren't stored yet, and return them.
+
+        With automatic detection on, the stored list only grows (#2258).
+        Values also arrive in clock-aligned data, so a measurand missing from
+        what setup found can still have a live sensor, and nothing stored is
+        removed. With it off, the stored selection is
+        left alone. The setting is read from the record as it is now, not as
+        it was when this setup started.
+
+        Sensors are created when the integration loads, so the new ones appear
+        at the next reload. The save doesn't reload the entry itself: that
+        would restart the central system and reconnect every charger on it.
+        """
+        record = self._charger_record()
+        if record is None or not found:
+            return []
+        if not record.get(
+            CONF_MONITORED_VARIABLES_AUTOCONFIG,
+            self.settings.monitored_variables_autoconfig,
+        ):
+            return []
+        stored = _measurand_list(record.get(CONF_MONITORED_VARIABLES, ""))
+        # Only names the integration knows, so the options can show them all
+        new = [m for m in _measurand_list(found) if m in MEASURANDS and m not in stored]
+        if not new:
+            return []
+        # Copy the records too. Changing them in place would change
+        # entry.data as well, so async_update_entry would see no difference
+        # and save nothing.
+        updated = deepcopy(dict(self.entry.data))
+        for item in updated.get(CONF_CPIDS, []):
+            if self.id in item:
+                item[self.id][CONF_MONITORED_VARIABLES] = ",".join(stored + new)
+                break
+        central = self.hass.data.get(DOMAIN, {}).get(self.entry.entry_id)
+        if central is not None and self.entry.update_listeners:
+            # Tells the update listener this save needs no reload. Without a
+            # listener yet, nothing reloads anyway, and a marker left behind
+            # could make it skip a later change.
+            central.saved_by_setup = updated
+        self.hass.config_entries.async_update_entry(self.entry, data=updated)
+        return new
+
+    def _note_received_measurands(self, names: set[str]):
+        """Make sure measurands the charger sends aren't silently dropped (#2258).
+
+        Values can arrive for a measurand with no sensor, for example in
+        clock-aligned data. With automatic detection on, it's added like one
+        setup found, and with it off, a warning says it isn't selected. One
+        that can't be selected, like an OCPP 2.0.1-only measurand, gets a
+        warning too, unless it's stored, which gives it a sensor. Each is
+        checked once per load, unless saving it fails.
+        """
+        names = set(names) - self._received_measurands
+        if not names:
+            return
+        self._received_measurands |= names
+        record = self._charger_record()
+        if record is None:
+            return
+        stored = _measurand_list(record.get(CONF_MONITORED_VARIABLES, ""))
+        unsupported = sorted(n for n in names if n not in MEASURANDS + stored)
+        if unsupported:
+            _LOGGER.warning(
+                "Charger '%s' sends %s, which the integration has no sensors "
+                "for, so the values aren't shown",
+                self.id,
+                ", ".join(unsupported),
+            )
+        unsensored = [n for n in MEASURANDS if n in names and n not in stored]
+        if not unsensored:
+            return
+        try:
+            new = self._store_new_measurands(",".join(unsensored))
+        except Exception as ex:
+            # The readings with them are still processed, and they're checked
+            # again with the next values
+            self._received_measurands -= set(unsensored)
+            _LOGGER.warning(
+                "Couldn't save the measurands charger '%s' sends: %s", self.id, ex
+            )
+            return
+        if new:
+            self.hass.async_create_task(self._warn_new_measurands(new))
+        else:
+            _LOGGER.warning(
+                "Charger '%s' sends %s, which isn't among the chosen measurands, "
+                "so it has no sensor. Select it in the integration's options to "
+                "add one",
+                self.id,
+                ", ".join(unsensored),
+            )
+
+    async def _warn_new_measurands(self, new: list[str]):
+        """Say which measurands were added, and that a reload adds their sensors."""
+        names = ", ".join(new)
+        _LOGGER.warning(
+            "Charger '%s' reports %s, which had no sensors. They are now "
+            "stored, and reloading the integration adds their sensors",
+            self.id,
+            names,
+        )
+        try:
+            await self.notify_ha(
+                f"Charger {self.id} reports {names}, which had no sensors. "
+                "Reload the OCPP integration to add them."
+            )
+        except Exception as ex:
+            # The warning above says the same, and a notification mustn't
+            # stop setup
+            _LOGGER.debug("New measurand notification failed: %r", ex)
+
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         pass
@@ -480,7 +615,12 @@ class ChargePoint(cp):
         """
         pass
 
-    async def set_station_charge_rate(self, limit_amps: int | float) -> bool:
+    async def set_station_charge_rate(
+        self,
+        limit_amps: int | float | None,
+        limit_watts: int | float | None = None,
+        conn_id: int = 0,
+    ) -> bool:
         """Set the station-wide maximum current without transaction fallbacks."""
         raise NotImplementedError
 
@@ -817,14 +957,64 @@ class ChargePoint(cp):
         """Bound the aggregate close/child join; retain, never abandon, survivors."""
         connection = session["connection"]
         tasks = [task for task in session["tasks"] if task is not caller]
+        retirement_timeout = getattr(self, "_retirement_timeout", 10.0)
+        if session.get("superseding"):
+            close_grace = (
+                1.0
+                if retirement_timeout is None
+                else min(1.0, max(0.0, retirement_timeout / 2))
+            )
+        else:
+            ws_close_timeout = getattr(
+                getattr(self, "cs_settings", None), "websocket_close_timeout", None
+            )
+            if retirement_timeout is None:
+                close_grace = (
+                    10.0
+                    if ws_close_timeout is None
+                    else max(0.0, float(ws_close_timeout))
+                )
+            else:
+                headroom = min(2.0, max(0.0, retirement_timeout / 2))
+                close_grace = max(0.0, retirement_timeout - headroom)
+                if ws_close_timeout is not None:
+                    close_grace = min(close_grace, max(0.0, float(ws_close_timeout)))
+
+        def abort_transport():
+            """Abort an unresponsive underlying transport so close() unblocks."""
+            if getattr(connection, "state", None) is State.CLOSED:
+                return
+            transport = getattr(connection, "transport", None)
+            abort = getattr(transport, "abort", None)
+            if callable(abort):
+                _LOGGER.debug(
+                    f"Aborting unresponsive websocket transport to '{self.id}'"
+                )
+                try:
+                    abort()
+                except Exception as ex:
+                    _LOGGER.debug(
+                        f"Failed to abort websocket transport to '{self.id}': {ex}"
+                    )
 
         async def close():
             """Close this session's socket and cancel only its captured children."""
+            loop = asyncio.get_running_loop()
+            abort_handle = None
             try:
-                if connection.state is State.OPEN:
+                state = getattr(connection, "state", None)
+                if state is State.OPEN:
                     _LOGGER.debug(f"Closing websocket to '{self.id}'")
+                    abort_handle = loop.call_later(close_grace, abort_transport)
                     await connection.close()
+                elif state is State.CLOSING:
+                    abort_transport()
+            except asyncio.CancelledError:
+                abort_transport()
+                raise
             finally:
+                if abort_handle is not None:
+                    abort_handle.cancel()
                 for task in tasks:
                     task.cancel()
 
@@ -844,7 +1034,7 @@ class ChargePoint(cp):
         # wait_for/gather, this deadline includes a hostile close implementation.
         _, pending = await asyncio.wait(
             [close_task, *tasks],
-            timeout=getattr(self, "_retirement_timeout", 10.0),
+            timeout=retirement_timeout,
         )
         if pending:
             for task in pending:
@@ -923,6 +1113,7 @@ class ChargePoint(cp):
                 # future reconnect. Keep old waiters' teardown outcome intact.
                 self._session = None
                 session = self._get_session()
+            session["superseding"] = True
             await self._stop_session(session)
             if any(
                 not task.done() for task in session.get("retirement", session["tasks"])
@@ -1451,6 +1642,19 @@ class ChargePoint(cp):
     ):
         """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
 
+        # Only names that are strings, so a malformed one, which skipping
+        # schema validation lets through, can't make this check fail
+        self._note_received_measurands(
+            {
+                name
+                for bucket in meter_values
+                for sv in bucket
+                for name in [
+                    sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+                ]
+                if isinstance(name, str)
+            }
+        )
         for bucket in meter_values:
             # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
             best_eair_idx = None

@@ -16,6 +16,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 import voluptuous as vol
 from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 from ocpp.routing import on
 from ocpp.v16 import call, call_result
@@ -61,6 +63,8 @@ from .enums import (
 from .const import (
     CentralSystemSettings,
     ChargerSystemSettings,
+    CONF_CPIDS,
+    CONF_MONITORED_VARIABLES,
     DEFAULT_MEASURAND,
     DEFAULT_MAX_CURRENT,
     DOMAIN,
@@ -704,12 +708,8 @@ class ChargePoint(cp):
     async def get_supported_measurands(self) -> str:
         """Get comma-separated list of measurands supported by the charger."""
 
-        def _filter_measurands(raw_csv: str) -> str:
-            """Keep only compliant measurands found as tokens in the charger's string."""
-            # Protect against empty lists and the "Unknown" sentinel (checked by test_measurands_manual_set_rejected_returns_empty)
-            if not raw_csv or raw_csv.strip().lower() == "unknown":
-                return ""
-
+        def _match_measurands(raw_csv: str) -> list[str]:
+            """Return the compliant measurands found as tokens in the charger's string."""
             matched = []
             for token in raw_csv.split(","):
                 token = token.strip()
@@ -722,7 +722,15 @@ class ChargePoint(cp):
                         if m not in matched:
                             matched.append(m)
                         break  # Match found for this token, move to the next one
+            return matched
 
+        def _filter_measurands(raw_csv: str) -> str:
+            """Keep only compliant measurands found as tokens in the charger's string."""
+            # Protect against empty lists and the "Unknown" sentinel (checked by test_measurands_manual_set_rejected_returns_empty)
+            if not raw_csv or raw_csv.strip().lower() == "unknown":
+                return ""
+
+            matched = _match_measurands(raw_csv)
             if not matched:
                 _LOGGER.debug(
                     "Charger '%s' returned no valid measurands; falling back to %s.",
@@ -743,50 +751,81 @@ class ChargePoint(cp):
         effective_csv: str = ""
 
         if autodetect_measurands:
-            if desired_csv:
-                _LOGGER.debug(
-                    "'%s' attempting CSV set for measurands: %s", self.id, desired_csv
+            # Read the list the charger is set to sample, and never write it.
+            # OCPP 1.6 has no way to ask which measurands a charger supports,
+            # and few accept them all. Asking for the stored list and falling
+            # back to the charger's own on refusal left the stored list unable
+            # to grow, and writing it back on each connect undid any change
+            # made on the charger or with ocpp.configure. Choosing measurands
+            # is what manual configuration is for.
+            connection = self._connection
+            try:
+                raw_csv = await self.get_configuration(key, match_key=True)
+                problem = f"it returned {raw_csv!r}"
+            except ConnectionClosed:
+                # Setup can't carry on without the connection
+                raise
+            except Exception as ex:
+                # A timeout, a refusal or a reply that can't be used. The
+                # read is optional, so connecting carries on without it.
+                raw_csv = None
+                problem = f"the read failed: {ex!r}"
+            if self._connection is not connection or (
+                connection.state is not State.OPEN
+            ):
+                # The connection dropped or was replaced during the read, which
+                # can show as a timeout or not at all. Setup stops, as for any
+                # other failed read, without storing what came back, and the
+                # new connection runs its own.
+                raise HomeAssistantError(
+                    f"Connection to charger '{self.id}' closed while reading "
+                    "its measurands"
+                )
+            matched = _match_measurands(raw_csv) if isinstance(raw_csv, str) else []
+            if not matched:
+                # The read failed or gave nothing usable: an unknown key, an
+                # empty value, or only names the integration doesn't know.
+                # Keep the stored list rather than clear it or fall back to
+                # the energy register, which would remove sensors.
+                _LOGGER.warning(
+                    "Could not read the measurands charger '%s' samples (%s); "
+                    "keeping the stored measurands",
+                    self.id,
+                    problem,
+                )
+                # Read it from the entry, which holds what an earlier connect
+                # found. self.settings only catches up when the entry reloads.
+                for record in self.entry.data.get(CONF_CPIDS, []):
+                    if self.id in record:
+                        return record[self.id].get(
+                            CONF_MONITORED_VARIABLES, all_measurands
+                        )
+                return all_measurands
+            chgr_csv = ",".join(matched)
+            _LOGGER.debug("'%s' charger samples measurands: '%s'", self.id, chgr_csv)
+            if chgr_csv == DEFAULT_MEASURAND:
+                # Many chargers sample only the energy register out of the
+                # box, even when they support more, and nothing else would
+                # show that the other measurands are there to be chosen.
+                _LOGGER.warning(
+                    "Automatic detection found only %s on charger '%s'. If the "
+                    "charger supports more measurands, turn off automatic "
+                    "detection in the integration's options and choose them",
+                    DEFAULT_MEASURAND,
+                    self.id,
                 )
                 try:
-                    resp = await self.call(
-                        call.ChangeConfiguration(key=key, value=desired_csv)
+                    await self.notify_ha(
+                        f"Automatic detection found only {DEFAULT_MEASURAND} on "
+                        f"charger {self.id}. If the charger supports more "
+                        "measurands, turn off automatic detection in the "
+                        "integration's options and choose them."
                     )
-                    if getattr(resp, "status", None) in cfg_ok:
-                        _LOGGER.debug(
-                            "'%s' measurands CSV accepted with status=%s",
-                            self.id,
-                            resp.status,
-                        )
-                        effective_csv = desired_csv
-                    else:
-                        _LOGGER.debug(
-                            "'%s' measurands CSV rejected with status=%s; falling back to GetConfiguration",
-                            self.id,
-                            getattr(resp, "status", None),
-                        )
                 except Exception as ex:
-                    _LOGGER.debug(
-                        "get_supported_measurands CSV set raised for '%s': %s",
-                        self.id,
-                        ex,
-                    )
-
-            # Read from charger and filter it using lenient logic
-            chgr_csv = await self.get_configuration(key)
-            chgr_csv = _filter_measurands(chgr_csv)
-
-            if not effective_csv:
-                _LOGGER.debug(
-                    "'%s' measurands not configurable by integration", self.id
-                )
-                _LOGGER.debug("'%s' allowed measurands: '%s'", self.id, chgr_csv)
-                return chgr_csv
-
-            _LOGGER.debug(
-                "Returning accepted measurands for '%s': '%s'", self.id, effective_csv
-            )
-            await self.configure(key, effective_csv)
-            return effective_csv
+                    # The warning above says the same, and a notification
+                    # mustn't stop setup
+                    _LOGGER.debug("Measurand notification failed: %r", ex)
+            return chgr_csv
 
         # Non-autodetect path:
         if desired_csv:
@@ -1172,9 +1211,7 @@ class ChargePoint(cp):
     ):
         """Build a Relative TxDefaultProfile for one connector.
 
-        The id and the stack level are the ones the set_charge_rate action
-        uses for its TxDefaultProfile leg, so the two address one profile. It
-        is the shape 0.11.4 sent after a refused station ceiling, which
+        It is the shape 0.11.4 sent after a refused station ceiling, which
         chargers in #2158 apply.
         """
         return call.SetChargingProfile(
@@ -1193,31 +1230,49 @@ class ChargePoint(cp):
             },
         )
 
-    async def set_station_charge_rate(self, limit_amps: int | float) -> bool:
-        """Set only a station ceiling; transaction defaults cannot replace one."""
+    async def set_station_charge_rate(
+        self,
+        limit_amps: int | float | None,
+        limit_watts: int | float | None = None,
+        conn_id: int = 0,
+    ) -> bool:
+        """Set only a station ceiling; transaction defaults cannot replace one.
+
+        conn_id only picks the connector whose measurements convert between
+        amps and watts; the profile is always on connector 0.
+        """
         try:
             if not (int(self.supported_features or 0) & prof.SMART):
                 raise HomeAssistantError(
                     "Smart charging is not supported by this charger"
                 )
             units, limit, stack_level = await self._resolve_charge_rate(
-                limit_amps, None, 0
+                limit_amps, limit_watts, conn_id
             )
             req = self._station_charge_rate_request(units, limit, stack_level)
             # _get_specific_response already raises CALLERRORs. Be explicit
             # here so preserving the charger's reason does not rely on it.
             resp = await self.call(req, suppress=False)
             status = resp.status
+        except TimeoutError as ex:
+            # The library's text carries the whole outgoing frame.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="set_charge_rate_error",
+                translation_placeholders={
+                    "message": "the charger did not answer the station limit"
+                },
+            ) from ex
         except Exception as ex:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="set_variables_error",
+                translation_key="set_charge_rate_error",
                 translation_placeholders={"message": str(ex)},
             ) from ex
         if status != ChargingProfileStatus.accepted:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="set_variables_error",
+                translation_key="set_charge_rate_error",
                 translation_placeholders={
                     "message": f"ChargePointMaxProfile: {status}"
                     f"{self._stack_level_hint(stack_level, status)}"
@@ -1235,140 +1290,41 @@ class ChargePoint(cp):
     ) -> bool:
         """Set charge rate."""
         if profile is not None:
+            # A refusal raises with the charger's status, as on 2.0.1 and the
+            # managed path, so the action's caller sees why.
             try:
                 req = call.SetChargingProfile(
                     connector_id=int(conn_id), cs_charging_profiles=profile
                 )
-                resp = await self.call(req)
-                if resp.status == ChargingProfileStatus.accepted:
-                    return True
-                _LOGGER.warning("Custom SetChargingProfile rejected: %s", resp.status)
-            except Exception as ex:
-                _LOGGER.warning("Custom SetChargingProfile failed: %s", ex)
-                await self.notify_ha(
-                    "Warning: Set charging profile failed with response Exception"
-                )
-            return False
-
-        if not (int(self.supported_features or 0) & prof.SMART):
-            _LOGGER.info("Smart charging is not supported by this charger")
-            return False
-
-        units_value, limit_value, stack_level = await self._resolve_charge_rate(
-            limit_amps, limit_watts, conn_id
-        )
-
-        # Helper to build a simple relative schedule with one period
-        def _mk_schedule(_units: str, _limit: float) -> dict:
-            return {
-                om.charging_rate_unit: _units,
-                om.charging_schedule_period: [{om.start_period: 0, om.limit: _limit}],
-            }
-
-        # Helper to generate a unique, stable chargingProfileId per purpose+connector
-        def _profile_id(purpose: str, cid: int) -> int:
-            base = {
-                ChargingProfilePurposeType.charge_point_max_profile.value: 1000,
-                ChargingProfilePurposeType.tx_default_profile.value: 2000,
-                ChargingProfilePurposeType.tx_profile.value: 3000,
-            }.get(purpose, 9000)
-            try:
-                n = int(cid or 0)
-            except Exception:
-                n = 0
-            return base + max(0, n)
-
-        # Try ChargePointMaxProfile (connectorId = 0)
-        try:
-            req = self._station_charge_rate_request(
-                units_value, limit_value, stack_level
-            )
-            resp = await self.call(req)
-            if resp.status == ChargingProfileStatus.accepted:
-                self._note_accepted_stack_level(stack_level)
-                return True
-            _LOGGER.debug(
-                "ChargePointMaxProfile not accepted (%s)%s; will continue.",
-                resp.status,
-                self._stack_level_hint(stack_level, resp.status),
-            )
-        except Exception as ex:
-            _LOGGER.debug("ChargePointMaxProfile call raised: %s", ex)
-
-        # Target connector (default 1 if unspecified/0)
-        target_cid = int(conn_id) if conn_id and int(conn_id) > 0 else 1
-
-        # Read active transaction on this connector. A held connector's id may
-        # belong to a transaction that has already ended, so no profile is
-        # bound to it until the charger settles the connector.
-        try:
-            active_tx_id = int(self._active_tx.get(target_cid, 0) or 0)
-        except Exception:
-            active_tx_id = 0
-        if target_cid in self._tx_indeterminate:
-            active_tx_id = 0
-
-        txp_ok = False
-        txd_ok = False
-
-        # If an active transaction exists on this connector, try TxProfile first (affects ongoing charging)
-        if active_tx_id > 0:
-            try:
-                req = call.SetChargingProfile(
-                    connector_id=target_cid,
-                    cs_charging_profiles={
-                        om.charging_profile_id: _profile_id(
-                            ChargingProfilePurposeType.tx_profile.value, target_cid
-                        ),
-                        om.stack_level: stack_level,
-                        om.charging_profile_kind: ChargingProfileKindType.relative.value,
-                        om.charging_profile_purpose: ChargingProfilePurposeType.tx_profile.value,
-                        om.charging_schedule: _mk_schedule(units_value, limit_value),
-                        # Bind to the ongoing transaction
-                        om.transaction_id: active_tx_id,
+                resp = await self.call(req, suppress=False)
+                status = resp.status
+            except TimeoutError as ex:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_charge_rate_error",
+                    translation_placeholders={
+                        "message": "the charger did not answer the custom profile"
                     },
-                )
-                resp = await self.call(req)
-                if resp.status == ChargingProfileStatus.accepted:
-                    txp_ok = True
-                    self._note_accepted_stack_level(stack_level)
-                else:
-                    _LOGGER.debug("TxProfile not accepted (%s).", resp.status)
+                ) from ex
             except Exception as ex:
-                _LOGGER.debug("TxProfile call raised: %s.", ex)
-
-        # Always attempt TxDefaultProfile as well (for future sessions)
-        try:
-            req = call.SetChargingProfile(
-                connector_id=target_cid,
-                cs_charging_profiles={
-                    om.charging_profile_id: _profile_id(
-                        ChargingProfilePurposeType.tx_default_profile.value, target_cid
-                    ),
-                    om.stack_level: stack_level,
-                    om.charging_profile_kind: ChargingProfileKindType.relative.value,
-                    om.charging_profile_purpose: ChargingProfilePurposeType.tx_default_profile.value,
-                    om.charging_schedule: _mk_schedule(units_value, limit_value),
-                },
-            )
-            resp = await self.call(req)
-            if resp.status == ChargingProfileStatus.accepted:
-                txd_ok = True
-                self._note_accepted_stack_level(stack_level)
-            else:
-                _LOGGER.debug("Set TxDefaultProfile rejected: %s", resp.status)
-                if txp_ok:
-                    _LOGGER.debug(
-                        f"Note: Active TxProfile applied, but TxDefaultProfile was rejected ({resp.status})."
-                    )
-        except Exception as ex:
-            _LOGGER.debug("Set TxDefaultProfile failed: %s", ex)
-            if txp_ok:
-                _LOGGER.debug(
-                    f"Note: Active TxProfile applied, but TxDefaultProfile failed: {ex}"
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_charge_rate_error",
+                    translation_placeholders={"message": f"custom profile: {ex}"},
+                ) from ex
+            if status != ChargingProfileStatus.accepted:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="set_charge_rate_error",
+                    translation_placeholders={"message": f"custom profile: {status}"},
                 )
+            return True
 
-        return bool(txp_ok or txd_ok)
+        # The managed limit is the station ceiling only, the profile Maximum
+        # Current writes. Per-connector limits have their own entity, Session
+        # Current Limit, so a refused ceiling is an error rather than a
+        # fallback onto the profiles that entity owns.
+        return await self.set_station_charge_rate(limit_amps, limit_watts, conn_id)
 
     async def set_availability(self, state: bool = True, connector_id: int | None = 0):
         """Change availability."""
@@ -1631,32 +1587,50 @@ class ChargePoint(cp):
             )
             return False
 
-    async def get_configuration(self, key: str = "") -> str | dict | None:
+    async def get_configuration(
+        self, key: str = "", match_key: bool = False
+    ) -> str | dict | None:
         """Get Configuration of charger for supported keys.
 
         When key is empty, returns a dict of all configuration key-value pairs.
         When key is specified, returns the value as a string.
+
+        With match_key, the value comes from the row for the key asked for
+        rather than the first row, and a row without a value reads as "".
+        A reply without that row is treated as one without the key, and only
+        that key listed as unknown counts as unknown.
         """
         if key == "":
             req = call.GetConfiguration()
         else:
             req = call.GetConfiguration(key=[key])
         resp = await self.call(req)
-        if resp.configuration_key:
+        rows = resp.configuration_key
+        if rows and key and match_key:
+            # Some chargers send other keys too, or first
+            rows = [
+                {**entry, om.value: entry.get(om.value, "")}
+                for entry in rows
+                if str(entry.get(om.key, "")).lower() == key.lower()
+            ][:1]
+        if rows:
             if key == "":
                 result = {}
-                for entry in resp.configuration_key:
+                for entry in rows:
                     entry_key = entry.get("key", "")
                     entry_value = entry.get(om.value, "")
                     result[entry_key] = entry_value
                 _LOGGER.debug("Get Configuration returned %d keys", len(result))
                 return result
-            value = resp.configuration_key[0][om.value]
+            value = rows[0][om.value]
             _LOGGER.debug("Get Configuration for %s: %s", key, value)
             self._metrics[0][cdet.config_response].value = datetime.now(tz=UTC)
             self._metrics[0][cdet.config_response].extra_attr = {key: value}
             return value
-        if resp.unknown_key:
+        unknown = resp.unknown_key
+        if unknown and key and match_key:
+            unknown = [k for k in unknown if str(k).lower() == key.lower()]
+        if unknown:
             _LOGGER.warning("Get Configuration returned unknown key for: %s", key)
             await self.notify_ha(f"Warning: charger reports {key} is unknown")
             return "Unknown"
