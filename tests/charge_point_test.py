@@ -7,7 +7,6 @@ from websockets import Subprotocol
 
 from custom_components.ocpp import CentralSystem
 from .const import CONF_PORT
-import contextlib
 from custom_components.ocpp.const import DOMAIN as OCPP_DOMAIN
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.button.const import SERVICE_PRESS
@@ -94,16 +93,6 @@ async def wait_ready(cp: ChargePoint):
         await asyncio.sleep(0.1)
 
 
-def _check_complete(
-    test_routine: Callable[[ChargePoint], Awaitable],
-) -> Callable[[ChargePoint, list[bool]], Awaitable]:
-    async def extended_routine(cp: ChargePoint, completed: list[bool]):
-        await test_routine(cp)
-        completed.append(True)
-
-    return extended_routine
-
-
 async def run_charge_point_test(
     config_entry: MockConfigEntry,
     identity: str,
@@ -112,7 +101,6 @@ async def run_charge_point_test(
     parallel_tests: list[Callable[[ChargePoint], Awaitable]],
 ) -> Any:
     """Connect web socket client to the CSMS and run a number of tests in parallel."""
-    completed: list[list[bool]] = [[] for _ in parallel_tests]
     async with connect(
         f"ws://127.0.0.1:{config_entry.data[CONF_PORT]}/{identity}",
         subprotocols=[Subprotocol(s) for s in subprotocols]
@@ -120,18 +108,26 @@ async def run_charge_point_test(
         else None,
     ) as ws:
         cp = charge_point(ws)
-        with contextlib.suppress(asyncio.TimeoutError):
-            test_results = [
-                _check_complete(parallel_tests[i])(cp, completed[i])
-                for i in range(len(parallel_tests))
-            ]
-            await asyncio.wait_for(
-                asyncio.gather(*([cp.start()] + test_results)),
-                timeout=30,
+        listener = asyncio.create_task(cp.start())
+        scenarios = asyncio.gather(*(scenario(cp) for scenario in parallel_tests))
+        try:
+            done, _ = await asyncio.wait(
+                {listener, scenarios}, timeout=30, return_when=asyncio.FIRST_COMPLETED
             )
-        await ws.close()
-    for test_completed in completed:
-        assert test_completed == [True]
+            if not done:
+                raise TimeoutError(
+                    "Charge point scenarios did not finish within 30 seconds"
+                )
+            if listener in done:
+                listener.result()
+                raise RuntimeError(
+                    "Charge point listener stopped before the scenarios completed"
+                )
+            scenarios.result()
+        finally:
+            scenarios.cancel()
+            listener.cancel()
+            await asyncio.gather(scenarios, listener, return_exceptions=True)
 
 
 run_charge_point_test.__test__ = False
