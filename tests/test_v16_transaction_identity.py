@@ -21,11 +21,12 @@ import asyncio
 import logging
 from datetime import datetime, UTC
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import HomeAssistant
 from ocpp.charge_point import ChargePoint as LibChargePoint
+from ocpp.messages import Call
 from ocpp.v16.enums import ChargePointStatus, RemoteStartStopStatus
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -34,6 +35,7 @@ from pytest_homeassistant_custom_component.common import (
 from websockets.protocol import State
 
 from custom_components.ocpp import ocppv16
+from custom_components.ocpp.api import CentralSystem
 from custom_components.ocpp.const import (
     DOMAIN,
     CentralSystemSettings,
@@ -52,6 +54,162 @@ from .test_charge_point_core import _mk_entry_data
 
 CP_ID = "CP_identity"
 NOW = 1_800_000_000.0  # a fixed "now", far from any id the tests seed
+
+
+async def test_start_reply_precedes_transaction_publication(hass, frozen_time):
+    """A blocked response must not expose a transaction to profile controls."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    other = cp.on_start_transaction(2, "other", 0).transaction_id
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def blocked_send(message):
+        sent.append(message)
+        entered.set()
+        await release.wait()
+
+    cp._send = blocked_send
+    central = object.__new__(CentralSystem)
+    central._get_metrics = Mock(return_value=(CP_ID, cp._metrics, cp, 2))
+    msg = Call(
+        "start-1",
+        "StartTransaction",
+        {
+            "connectorId": 1,
+            "idTag": "tag",
+            "meterStart": 1000,
+            "timestamp": "2026-12-07T21:20:54Z",
+        },
+    )
+    task = asyncio.create_task(cp._handle_call(msg))
+    await asyncio.wait_for(entered.wait(), 5)
+    try:
+        assert cp._active_tx[1] > 0
+        assert cp.session_transaction_id(1) is None
+        # CentralSystem.session_transaction_id reads this metric directly.
+        assert cp._metrics[(1, csess.transaction_id)].value is None
+        assert central.session_transaction_id(CP_ID, 1) is None
+        assert cp.session_transaction_id(2) == str(other)
+        assert '"start-1"' in sent[0]
+    finally:
+        release.set()
+        await task
+    assert cp.session_transaction_id(1) == str(cp._active_tx[1])
+    assert cp._metrics[(1, csess.transaction_id)].value == cp._active_tx[1]
+    assert central.session_transaction_id(CP_ID, 1) == str(cp._active_tx[1])
+    await hass.async_block_till_done()
+
+
+async def test_retried_start_reuses_id_and_does_not_reset_session(hass, frozen_time):
+    """A retry is idempotent, while a different start remains a new session."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    start = {"timestamp": "2026-12-07T21:20:54Z"}
+    first = cp.on_start_transaction(1, "tag", 1000, **start).transaction_id
+    cp._metrics[(1, csess.session_energy)].value = 2.5
+    retry = cp.on_start_transaction(1, "tag", 1000, **start).transaction_id
+    assert retry == first
+    assert cp._metrics[(1, csess.session_energy)].value == 2.5
+    other = cp.on_start_transaction(
+        1, "tag", 1000, timestamp="2026-12-07T21:21:00Z"
+    ).transaction_id
+    assert other != first
+    await hass.async_block_till_done()
+
+
+async def test_start_retry_after_failed_reply_reuses_id(hass, frozen_time):
+    """A failed reply keeps the transaction hidden until the retry is answered."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    payload = {
+        "connectorId": 1,
+        "idTag": "tag",
+        "meterStart": 1000,
+        "timestamp": "2026-12-07T21:20:54Z",
+    }
+
+    async def fail_send(message):
+        raise ConnectionError("connection lost")
+
+    cp._send = fail_send
+    with pytest.raises(ConnectionError):
+        await cp._handle_call(Call("start-1", "StartTransaction", payload))
+    first = cp._active_tx[1]
+    assert cp.session_transaction_id(1) is None
+    replies = []
+
+    async def capture_send(message):
+        replies.append(message)
+
+    cp._send = capture_send
+    await cp._handle_call(Call("start-2", "StartTransaction", payload))
+    assert cp._active_tx[1] == first
+    assert cp.session_transaction_id(1) == str(first)
+    assert str(first) in replies[0]
+    await hass.async_block_till_done()
+
+
+async def test_late_start_retry_does_not_revive_stopped_session(hass, frozen_time):
+    """A delayed retry acknowledges the old start without reopening it."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    timestamp = "2026-12-07T21:20:54Z"
+    first = cp.on_start_transaction(1, "tag", 1000, timestamp=timestamp).transaction_id
+    cp._clear_transaction_state(1, first, "Remote")
+    retry = cp.on_start_transaction(1, "tag", 1000, timestamp=timestamp).transaction_id
+    assert retry == first
+    assert cp._active_tx[1] == 0
+    second = cp.on_start_transaction(
+        1, "tag", 1100, timestamp="2026-12-07T21:22:00Z"
+    ).transaction_id
+    assert second != first
+    assert (
+        cp.on_start_transaction(1, "tag", 1000, timestamp=timestamp).transaction_id
+        == first
+    )
+    assert cp._active_tx[1] == second
+    await hass.async_block_till_done()
+
+
+async def test_late_retry_remains_idempotent_after_restart(hass, frozen_time):
+    """A completed start's identity survives an integration restart."""
+    entry = _mk_entry(hass)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    timestamp = "2026-12-07T21:20:54Z"
+    first = cp.on_start_transaction(1, "tag", 1000, timestamp=timestamp).transaction_id
+    cp._clear_transaction_state(1, first, "Remote")
+    snapshot = cp._tx_store_snapshot()
+    replacement = _mk_cp(hass, connectors=1, entry=entry)
+    replacement._tx_store.async_load = AsyncMock(return_value=snapshot)
+    await _settle(hass, replacement)
+    retry = replacement.on_start_transaction(
+        1, "tag", 1000, timestamp=timestamp
+    ).transaction_id
+    assert retry == first
+    assert not replacement._active_tx.get(1)
+    await hass.async_block_till_done()
+
+
+async def test_retry_after_store_restore_reuses_transaction(
+    hass, hass_storage, frozen_time
+):
+    """A persisted start identity survives a Home Assistant restart."""
+    entry = _mk_entry(hass)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    timestamp = "2026-12-07T21:20:54Z"
+    first = cp.on_start_transaction(1, "tag", 1000, timestamp=timestamp).transaction_id
+    snapshot = cp._tx_store_snapshot()
+    replacement = _mk_cp(hass, connectors=1, entry=entry)
+    replacement._tx_store.async_load = AsyncMock(return_value=snapshot)
+    await _settle(hass, replacement)
+    retry = replacement.on_start_transaction(
+        1, "tag", 1000, timestamp=timestamp
+    ).transaction_id
+    assert retry == first
+    await hass.async_block_till_done()
 
 
 def _store_key(entry: MockConfigEntry) -> str:
