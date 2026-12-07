@@ -240,7 +240,7 @@ class ChargePoint(cp):
 
     async def _handle_call(self, msg):
         """Publish a new transaction only after its protocol response is sent."""
-        if msg.action != "StartTransaction":
+        if getattr(msg, "action", None) != "StartTransaction":
             return await super()._handle_call(msg)
         try:
             connector = int(msg.payload["connectorId"])
