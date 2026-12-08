@@ -390,6 +390,34 @@ async def test_supported_features_and_device_info(hass):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service", "method"),
+    [
+        (csvcs.service_availability.name, "set_availability"),
+        (csvcs.service_charge_start.name, "start_transaction"),
+        (csvcs.service_charge_stop.name, "stop_transaction"),
+        (csvcs.service_reset.name, "reset"),
+        (csvcs.service_unlock.name, "unlock"),
+    ],
+)
+async def test_set_charger_state_reports_an_unanswered_request(
+    hass, monkeypatch, service, method
+):
+    """A charger that doesn't answer is a HomeAssistantError, not a TimeoutError."""
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG_DATA.copy())
+    cs = CentralSystem(hass, entry)
+    cp = _install_dummy_cp(cs)
+
+    async def no_answer(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(cp, method, no_answer)
+
+    with pytest.raises(HomeAssistantError, match="did not answer"):
+        await cs.set_charger_state("test_cpid", service)
+
+
+@pytest.mark.asyncio
 async def test_setters_when_missing_and_present(hass):
     """Test set_charger_state various conditions."""
 
