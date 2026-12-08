@@ -295,6 +295,47 @@ def test_get_energy_kwh_and_session_derive(hass):
     assert cp._metrics[(1, csess.session_energy)].unit == HA_ENERGY_UNIT
 
 
+def test_eair_zero_outside_transaction_is_ignored(hass):
+    """A lifetime EAIR of 0 outside a transaction must not reset the register."""
+    cp = _mk_cp(hass, version=OcppVersion.V16)
+    eair = "Energy.Active.Import.Register"
+
+    cp.process_measurands(
+        [[_mv(eair, 9345720.0, unit=DEFAULT_ENERGY_UNIT, context="Sample.Clock")]],
+        is_transaction=False,
+        connector_id=1,
+    )
+    assert cp._metrics[(1, eair)].value == pytest.approx(9345.72)
+
+    # Huawei SCharger: Sample.Clock EAIR of 0 while Preparing, no transaction
+    cp.process_measurands(
+        [[_mv(eair, 0.0, unit=DEFAULT_ENERGY_UNIT, context="Sample.Clock")]],
+        is_transaction=False,
+        connector_id=1,
+    )
+    assert cp._metrics[(1, eair)].value == pytest.approx(9345.72)
+
+    # A real reading still moves it
+    cp.process_measurands(
+        [[_mv(eair, 9351450.0, unit=DEFAULT_ENERGY_UNIT, context="Sample.Clock")]],
+        is_transaction=False,
+        connector_id=1,
+    )
+    assert cp._metrics[(1, eair)].value == pytest.approx(9351.45)
+
+
+def test_eair_zero_without_previous_value_is_written(hass):
+    """With nothing stored yet, a 0 is taken as is."""
+    cp = _mk_cp(hass, version=OcppVersion.V16)
+    eair = "Energy.Active.Import.Register"
+    cp.process_measurands(
+        [[_mv(eair, 0.0, unit=DEFAULT_ENERGY_UNIT, context="Sample.Clock")]],
+        is_transaction=False,
+        connector_id=1,
+    )
+    assert cp._metrics[(1, eair)].value == 0
+
+
 @pytest.mark.asyncio
 async def test_handle_call_wraps_notimplementederror_and_sends(hass):
     """Test _handle_call Path: NotImplementedError → _send(...)."""

@@ -1823,6 +1823,29 @@ class ChargePoint(cp):
                         and is_transaction
                     )
 
+                    # A lifetime register never returns to zero. Some chargers
+                    # (seen on a Huawei SCharger) send a Sample.Clock EAIR of 0
+                    # outside a transaction, e.g. while Preparing. Writing it
+                    # makes the total_increasing sensor look like a meter reset,
+                    # and the next real reading then adds the whole lifetime to
+                    # the long-term statistics again.
+                    if (
+                        is_eair
+                        and not is_transaction
+                        and not self._charger_reports_session_energy
+                        and value == 0
+                        and (self._metrics[(target_cid, measurand)].value or 0) > 0
+                    ):
+                        _LOGGER.debug(
+                            "%s[%s]: ignoring Energy.Active.Import.Register of 0 "
+                            "outside a transaction; keeping %s %s.",
+                            self.id,
+                            target_cid,
+                            self._metrics[(target_cid, measurand)].value,
+                            self._metrics[(target_cid, measurand)].unit,
+                        )
+                        skip_eair = True
+
                     if not skip_eair:
                         # Normal write
                         self._metrics[(target_cid, measurand)].value = value
