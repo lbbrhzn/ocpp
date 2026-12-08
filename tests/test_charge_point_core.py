@@ -324,6 +324,32 @@ def test_eair_zero_outside_transaction_is_ignored(hass):
     assert cp._metrics[(1, eair)].value == pytest.approx(9351.45)
 
 
+def test_eair_zero_per_phase_outside_transaction_is_ignored(hass):
+    """Per-phase EAIR summing to 0 outside a transaction keeps the register."""
+    cp = _mk_cp(hass, version=OcppVersion.V16)
+    eair = "Energy.Active.Import.Register"
+
+    def bucket(l1, l2, l3):
+        return [
+            [
+                _mv(eair, v, phase=p, unit=DEFAULT_ENERGY_UNIT, context="Sample.Clock")
+                for p, v in (("L1", l1), ("L2", l2), ("L3", l3))
+            ]
+        ]
+
+    cp.process_measurands(bucket(3000.0, 3000.0, 4000.0), False, connector_id=1)
+    assert cp._metrics[(1, eair)].value == pytest.approx(10.0)
+    assert cp._metrics[(1, eair)].unit == HA_ENERGY_UNIT
+
+    cp.process_measurands(bucket(0.0, 0.0, 0.0), False, connector_id=1)
+    assert cp._metrics[(1, eair)].value == pytest.approx(10.0)
+    assert cp._metrics[(1, eair)].unit == HA_ENERGY_UNIT
+
+    # Mixed phases (one at 0) still update
+    cp.process_measurands(bucket(3500.0, 0.0, 7000.0), False, connector_id=1)
+    assert cp._metrics[(1, eair)].value == pytest.approx(10.5)
+
+
 def test_eair_zero_without_previous_value_is_written(hass):
     """With nothing stored yet, a 0 is taken as is."""
     cp = _mk_cp(hass, version=OcppVersion.V16)
