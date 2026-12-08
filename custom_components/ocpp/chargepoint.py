@@ -1479,7 +1479,41 @@ class ChargePoint(cp):
             if key in self._metrics:
                 self._metrics[key].value = 0
 
-    def process_phases(self, data: list[MeasurandValue], connector_id: int = 0):
+    def _eair_zero_is_spurious(
+        self, connector_id: int, value: float, is_transaction: bool
+    ) -> bool:
+        """Return True for a lifetime EAIR of 0 that must not overwrite the register.
+
+        A lifetime register never returns to zero. Some chargers (seen on a
+        Huawei SCharger) send a Sample.Clock EAIR of 0 outside a transaction,
+        e.g. while Preparing. Writing it makes the total_increasing sensor look
+        like a meter reset, and the next real reading then adds the whole
+        lifetime to the long-term statistics again.
+        """
+        stored = self._metrics[(connector_id, DEFAULT_MEASURAND)]
+        if (
+            is_transaction
+            or self._charger_reports_session_energy
+            or value != 0
+            or not (stored.value or 0) > 0
+        ):
+            return False
+        _LOGGER.debug(
+            "%s[%s]: ignoring Energy.Active.Import.Register of 0 outside a "
+            "transaction; keeping %s %s.",
+            self.id,
+            connector_id,
+            stored.value,
+            stored.unit,
+        )
+        return True
+
+    def process_phases(
+        self,
+        data: list[MeasurandValue],
+        connector_id: int = 0,
+        is_transaction: bool = False,
+    ):
         """Process per-phase MeterValues and aggregate them into per-connector metrics.
 
         Rules:
@@ -1497,6 +1531,16 @@ class ChargePoint(cp):
                 target_cid = int(connector_id)
             except Exception:
                 target_cid = 1 if n_connectors == 1 else 0
+
+        # Per-phase lifetime EAIR summing to 0: drop it before anything
+        # (unit, per-phase attributes) is written to the register metric.
+        eair_items = [
+            i for i in data if i.measurand == DEFAULT_MEASURAND and i.phase is not None
+        ]
+        if eair_items and self._eair_zero_is_spurious(
+            target_cid, sum(i.value for i in eair_items), is_transaction
+        ):
+            data = [i for i in data if i.measurand != DEFAULT_MEASURAND]
 
         def average_of_nonzero(values: list[float]) -> float:
             """Average only non-zero values; return 0.0 if all are zero or list is empty."""
@@ -1823,6 +1867,11 @@ class ChargePoint(cp):
                         and is_transaction
                     )
 
+                    if is_eair and self._eair_zero_is_spurious(
+                        target_cid, value, is_transaction
+                    ):
+                        skip_eair = True
+
                     if not skip_eair:
                         # Normal write
                         self._metrics[(target_cid, measurand)].value = value
@@ -1876,7 +1925,9 @@ class ChargePoint(cp):
                     unprocessed.append(sampled_value)
 
             try:
-                self.process_phases(unprocessed, connector_id)
+                self.process_phases(
+                    unprocessed, connector_id, is_transaction=is_transaction
+                )
             except TypeError:
                 self.process_phases(unprocessed)
 
