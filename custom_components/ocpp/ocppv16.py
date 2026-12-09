@@ -797,7 +797,9 @@ class ChargePoint(cp):
             feature_list = [om.feature_profile_core]
         else:
             try:
-                feature_list = (resp.configuration_key[0][om.value]).split(",")
+                feature_list = (
+                    resp.configuration_key[0][om.value].replace(";", ",").split(",")
+                )
             except (IndexError, KeyError, TypeError):
                 feature_list = [""]
         if feature_list[0] == "":
