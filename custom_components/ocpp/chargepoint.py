@@ -905,7 +905,40 @@ class ChargePoint(cp):
                 _LOGGER.debug(f"monitor_connection stopping due to exception: {ex}")
                 break
 
+    @staticmethod
+    def _stringify_meter_sample_values(msg) -> None:
+        """Turn numeric MeterValues sample values into strings (OCPP 1.6J).
+
+        The 1.6 schema types ``sampledValue.value`` as a string, but some
+        firmware (e.g. XINYA NFOCPP29) sends a JSON number, so the library
+        rejects the whole message before the handler runs. Convert before
+        validation; anything malformed is left for the schema to reject.
+        """
+        if getattr(msg, "action", None) != "MeterValues":
+            return
+        meter_values = (
+            msg.payload.get("meterValue") if isinstance(msg.payload, dict) else None
+        )
+        if not isinstance(meter_values, list):
+            return
+        for meter_value in meter_values:
+            samples = (
+                meter_value.get("sampledValue")
+                if isinstance(meter_value, dict)
+                else None
+            )
+            if not isinstance(samples, list):
+                continue
+            for sample in samples:
+                if not isinstance(sample, dict):
+                    continue
+                value = sample.get("value")
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    sample["value"] = str(value)
+
     async def _handle_call(self, msg):
+        if self._ocpp_version == "1.6":
+            self._stringify_meter_sample_values(msg)
         try:
             await super()._handle_call(msg)
         except NotImplementedError as e:
