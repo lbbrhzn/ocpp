@@ -13,6 +13,7 @@ from custom_components.ocpp.const import (
     CONF_NUM_CONNECTORS,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE,
     CONF_STACK_LEVEL_BELOW_MAX,
+    CONF_RESPONSE_TIMEOUT,
     CONF_THREE_PHASE_SUPPLY,
     DEFAULT_NUM_CONNECTORS,
     DOMAIN,
@@ -684,17 +685,18 @@ async def test_reconfigure_does_not_schedule_second_reload(hass, bypass_get_data
 
 
 @pytest.mark.parametrize(
-    "option",
+    ("option", "changed", "default"),
     [
-        CONF_SESSION_LIMIT_DEFAULT_PROFILE,
-        CONF_STACK_LEVEL_BELOW_MAX,
-        CONF_THREE_PHASE_SUPPLY,
+        (CONF_SESSION_LIMIT_DEFAULT_PROFILE, True, False),
+        (CONF_STACK_LEVEL_BELOW_MAX, True, False),
+        (CONF_THREE_PHASE_SUPPLY, True, False),
+        (CONF_RESPONSE_TIMEOUT, 60, 10),
     ],
 )
-async def test_discovery_flow_stores_newer_options_only_when_on(
-    hass, bypass_get_data, option
+async def test_discovery_flow_stores_newer_options_only_when_changed(
+    hass, bypass_get_data, option, changed, default
 ):
-    """An enabled option is stored; the default (off) is not."""
+    """A changed option is stored; the default is not."""
     config_entry = MockConfigEntry(
         domain=DOMAIN,
         data=MOCK_CONFIG_CS,
@@ -723,14 +725,14 @@ async def test_discovery_flow_stores_newer_options_only_when_on(
         )
         assert result["type"] == data_entry_flow.FlowResultType.ABORT
 
-    await add("cp_on", "cpid_on", True)
-    await add("cp_off", "cpid_off", False)
+    await add("cp_on", "cpid_on", changed)
+    await add("cp_off", "cpid_off", default)
     await add("cp_default", "cpid_default", None)
     stored = {
         cp_id: settings
         for item in entry.data[CONF_CPIDS]
         for cp_id, settings in item.items()
     }
-    assert stored["cp_on"][option] is True
+    assert stored["cp_on"][option] == changed
     assert option not in stored["cp_off"]
     assert option not in stored["cp_default"]
