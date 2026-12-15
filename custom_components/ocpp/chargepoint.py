@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
@@ -282,7 +282,7 @@ class ChargePoint(cp):
     ):
         """Instantiate a ChargePoint."""
 
-        super().__init__(id, connection, 10)
+        super().__init__(id, connection, charger.response_timeout)
         if version == OcppVersion.V16:
             self._call = callv16
             self._call_result = call_resultv16
@@ -1337,6 +1337,10 @@ class ChargePoint(cp):
         )
         # get the authorization list
         auth_list = config.get(CONF_AUTH_LIST, {})
+        # The YAML schema makes it a mapping of entry name -> entry; a plain
+        # list of entries is accepted too.
+        if isinstance(auth_list, Mapping):
+            auth_list = auth_list.values()
         # search for the entry, based on the id_tag
         auth_status = None
         for auth_entry in auth_list:
