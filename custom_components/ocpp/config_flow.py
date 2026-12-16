@@ -9,6 +9,11 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 import voluptuous as vol
 
 from .const import (
@@ -28,6 +33,7 @@ from .const import (
     CONF_OCPP_VERSION,
     CONF_PORT,
     CONF_RESPONSE_TIMEOUT,
+    CONF_AUTHORIZATION_KEY,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE,
     CONF_SKIP_SCHEMA_VALIDATION,
     CONF_SSL,
@@ -55,6 +61,7 @@ from .const import (
     DEFAULT_OCPP_VERSION,
     DEFAULT_PORT,
     DEFAULT_RESPONSE_TIMEOUT,
+    DEFAULT_AUTHORIZATION_KEY,
     DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
     DEFAULT_SKIP_SCHEMA_VALIDATION,
     DEFAULT_SSL,
@@ -97,6 +104,8 @@ STEP_USER_CS_DATA_SCHEMA = vol.Schema(
     }
 )
 
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+
 STEP_USER_CP_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_CPID, default=DEFAULT_CPID): str,
@@ -128,6 +137,9 @@ STEP_USER_CP_DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_RESPONSE_TIMEOUT, default=DEFAULT_RESPONSE_TIMEOUT): vol.All(
             int, vol.Range(min=1)
         ),
+        vol.Optional(
+            CONF_AUTHORIZATION_KEY, default=DEFAULT_AUTHORIZATION_KEY
+        ): _PASSWORD_SELECTOR,
         vol.Required(
             CONF_ENABLE_HA_NOTIFICATIONS, default=DEFAULT_ENABLE_HA_NOTIFICATIONS
         ): bool,
@@ -148,6 +160,7 @@ _STORED_ONLY_WHEN_CHANGED = {
     CONF_STACK_LEVEL_BELOW_MAX: DEFAULT_STACK_LEVEL_BELOW_MAX,
     CONF_THREE_PHASE_SUPPLY: DEFAULT_THREE_PHASE_SUPPLY,
     CONF_RESPONSE_TIMEOUT: DEFAULT_RESPONSE_TIMEOUT,
+    CONF_AUTHORIZATION_KEY: DEFAULT_AUTHORIZATION_KEY,
 }
 
 
@@ -552,6 +565,12 @@ class OCPPOptionsFlow(OptionsFlow):
                         CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT
                     ),
                 ): vol.All(int, vol.Range(min=1)),
+                vol.Optional(
+                    CONF_AUTHORIZATION_KEY,
+                    default=current.get(
+                        CONF_AUTHORIZATION_KEY, DEFAULT_AUTHORIZATION_KEY
+                    ),
+                ): _PASSWORD_SELECTOR,
                 vol.Required(
                     CONF_ENABLE_HA_NOTIFICATIONS,
                     default=current.get(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hmac
+from http import HTTPStatus
 import json
 import logging
 import re
@@ -18,11 +20,16 @@ import voluptuous as vol
 from websockets import Subprotocol, NegotiationError
 import websockets.server
 from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import InvalidHeader
+from websockets.headers import build_www_authenticate_basic, parse_authorization_basic
+from websockets.http11 import Request, Response
 
 from .ocppv16 import ChargePoint as ChargePointv16
 from .ocppv201 import ChargePoint as ChargePointv201
 
 from .const import (
+    CONF_AUTHORIZATION_KEY,
+    DEFAULT_AUTHORIZATION_KEY,
     CentralSystemSettings,
     DOMAIN,
     FOUND_CONNECTORS,
@@ -274,6 +281,7 @@ class CentralSystem:
             ping_timeout=None,
             close_timeout=self.settings.websocket_close_timeout,
             ssl=self.ssl_context,
+            process_request=self.process_request,
         )
         self._server = server
         return self
@@ -367,6 +375,45 @@ class CentralSystem:
             cp_id, websocket, self.hass, self.entry, self.settings, cp_settings
         )
 
+    @staticmethod
+    def charger_id_from_path(path: str) -> str:
+        """Return the charger id, the last segment of the websocket path."""
+        cp_id = path.strip("/")
+        return cp_id[cp_id.rfind("/") + 1 :]
+
+    def authorization_key(self, cp_id: str) -> str:
+        """Return the authorization key configured for a charger, if any."""
+        for cfg in self.settings.cpids:
+            if settings := cfg.get(cp_id):
+                return settings.get(CONF_AUTHORIZATION_KEY, DEFAULT_AUTHORIZATION_KEY)
+        return DEFAULT_AUTHORIZATION_KEY
+
+    def process_request(
+        self, connection: ServerConnection, request: Request
+    ) -> Response | None:
+        """Check HTTP Basic authentication for chargers with an authorization key.
+
+        This is OCPP Security Profile 1 (ws) and 2 (wss): the username is the
+        charger id and the password its authorization key. It runs before the
+        websocket handshake, so a connection with missing or wrong credentials
+        never reaches on_connect and cannot replace the charger's session.
+        """
+        cp_id = self.charger_id_from_path(request.path)
+        if not (key := self.authorization_key(cp_id)):
+            return None
+        try:
+            username, password = parse_authorization_basic(
+                request.headers["Authorization"]
+            )
+        except (LookupError, InvalidHeader):
+            username, password = "", ""
+        if username == cp_id and hmac.compare_digest(password.encode(), key.encode()):
+            return None
+        _LOGGER.warning("Rejected charger %s: missing or wrong credentials", cp_id)
+        response = connection.respond(HTTPStatus.UNAUTHORIZED, "Invalid credentials\n")
+        response.headers["WWW-Authenticate"] = build_www_authenticate_basic("OCPP")
+        return response
+
     async def on_connect(self, websocket: ServerConnection):
         """Request handler executed for every new OCPP connection."""
         if websocket.subprotocol is not None:
@@ -377,8 +424,7 @@ class CentralSystem:
             )
 
         _LOGGER.info(f"Charger websocket path={websocket.request.path}")
-        cp_id = websocket.request.path.strip("/")
-        cp_id = cp_id[cp_id.rfind("/") + 1 :]
+        cp_id = self.charger_id_from_path(websocket.request.path)
         if cp_id not in self.charge_points:
             try:
                 config_flow = False

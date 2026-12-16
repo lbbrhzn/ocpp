@@ -1,0 +1,118 @@
+"""Test HTTP Basic authentication of chargers (OCPP Security Profile 1 and 2)."""
+
+import asyncio
+import contextlib
+
+import pytest
+import websockets
+from websockets.exceptions import InvalidStatus
+from websockets.headers import build_authorization_basic
+from websockets.protocol import State
+
+from custom_components.ocpp.const import CONF_AUTHORIZATION_KEY
+
+from .test_charge_point_v16 import ChargePoint, wait_ready
+
+CP_ID = "CP_auth"
+KEY = "0123456789abcdef"
+
+
+def config(port: int, cms: str) -> dict:
+    """Return setup_config_entry parameters for a charger with a key."""
+    return {
+        "port": port,
+        "cp_id": CP_ID,
+        "cms": cms,
+        "cp_settings": {CONF_AUTHORIZATION_KEY: KEY},
+    }
+
+
+def headers(username: str, password: str) -> dict[str, str]:
+    """Return an HTTP Basic Authorization header."""
+    return {"Authorization": build_authorization_basic(username, password)}
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "setup_config_entry", [config(9470, "cms_auth_refused")], indirect=True
+)
+@pytest.mark.parametrize("port", [9470])
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {},
+        headers(CP_ID, "wrong-key"),
+        headers("CP_other", KEY),
+        {"Authorization": "Bearer " + KEY},
+    ],
+    ids=["no_credentials", "wrong_key", "wrong_username", "not_basic"],
+)
+async def test_charger_with_bad_credentials_is_refused(
+    hass, socket_enabled, port, setup_config_entry, auth
+):
+    """Test a charger with a key cannot connect without the right credentials."""
+    cs = setup_config_entry
+    with pytest.raises(InvalidStatus) as err:
+        async with websockets.connect(
+            f"ws://127.0.0.1:{port}/{CP_ID}",
+            subprotocols=["ocpp1.6"],
+            additional_headers=auth,
+        ):
+            pass
+    assert err.value.response.status_code == 401
+    assert CP_ID not in cs.charge_points
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "setup_config_entry", [config(9471, "cms_auth_accepted")], indirect=True
+)
+@pytest.mark.parametrize("port", [9471])
+async def test_impostor_cannot_replace_authenticated_session(
+    hass, socket_enabled, port, setup_config_entry
+):
+    """Test a connection without the key leaves the charger's session alone."""
+    cs = setup_config_entry
+    async with websockets.connect(
+        f"ws://127.0.0.1:{port}/{CP_ID}",
+        subprotocols=["ocpp1.6"],
+        additional_headers=headers(CP_ID, KEY),
+    ) as ws:
+        cp = ChargePoint(f"{CP_ID}_client", ws)
+        task = asyncio.create_task(cp.start())
+        try:
+            await cp.send_boot_notification()
+            await wait_ready(cs.charge_points[CP_ID])
+            connection = cs.charge_points[CP_ID]._connection
+
+            with pytest.raises(InvalidStatus):
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/{CP_ID}", subprotocols=["ocpp1.6"]
+                ):
+                    pass
+
+            assert cs.charge_points[CP_ID]._connection is connection
+            assert ws.state is State.OPEN
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await ws.close()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "setup_config_entry", [config(9472, "cms_auth_unknown")], indirect=True
+)
+@pytest.mark.parametrize("port", [9472])
+async def test_unconfigured_charger_needs_no_credentials(
+    hass, socket_enabled, port, setup_config_entry
+):
+    """Test a charger that is not set up yet still connects and is discovered."""
+    async with websockets.connect(
+        f"ws://127.0.0.1:{port}/CP_new", subprotocols=["ocpp1.6"]
+    ) as ws:
+        await ws.wait_closed()
+    await hass.async_block_till_done()
+    flows = hass.config_entries.flow.async_progress()
+    assert any(flow["context"].get("unique_id") == "CP_new" for flow in flows)
