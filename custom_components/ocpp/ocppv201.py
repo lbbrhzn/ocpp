@@ -847,7 +847,8 @@ class ChargePoint(cp):
         """Map the HA connector to its EVSE, reserving zero for the station."""
         evse_id = 0
         if conn_id:
-            if not self._ensure_connector_map() or conn_id not in self._global_to_evse:
+            # Building a map between NotifyReport parts can freeze the wrong EVSE order.
+            if self._connector_map_is_pending() or conn_id not in self._global_to_evse:
                 raise ServiceValidationError(f"No known EVSE for connector {conn_id}")
             evse_id, _ = self._global_to_evse[conn_id]
         req = call.GetCompositeSchedule(

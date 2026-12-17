@@ -1,5 +1,6 @@
 """Read schedules through the HA action and OCPP serialization boundary."""
 
+import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -139,7 +140,10 @@ async def test_decimal_limits_are_json_numbers(station):
 async def test_evse_mapping(station):
     """Connector 3 belongs to EVSE 2 when EVSE 1 has two connectors."""
     cp, read, frames = station(V201)
-    cp._inventory = SimpleNamespace(evse_count=2, connector_count=[2, 1])
+    cp._wait_inventory = asyncio.Event()
+    cp.on_report(
+        1, START, 0, report_data=[_connector(1, 1), _connector(1, 2), _connector(2, 1)]
+    )
     result = await read(
         {
             "status": "Accepted",
@@ -239,3 +243,28 @@ async def test_mismatched_target(station, version):
         }
     with pytest.raises(HomeAssistantError, match="another"):
         await read(reply, conn_id=0)
+
+
+def _connector(evse_id, connector_id):
+    """Build a connector entry for a NotifyReport."""
+    return {
+        "component": {
+            "name": "Connector",
+            "evse": {"id": evse_id, "connector_id": connector_id},
+        },
+        "variable": {"name": "AvailabilityState"},
+    }
+
+
+async def test_partial_inventory(station):
+    """A read between report parts must not assign connector 1 to EVSE 2."""
+    cp, read, frames = station(V201)
+    cp._wait_inventory = asyncio.Event()
+    cp.on_report(1, START, 0, report_data=[_connector(2, 1)], tbc=True)
+    with pytest.raises(HomeAssistantError, match="EVSE"):
+        await read({"status": "Rejected"}, conn_id=1)
+    assert not frames
+    await read({"status": "Rejected"}, conn_id=0)
+    cp.on_report(1, START, 1, report_data=[_connector(1, 1)])
+    await read({"status": "Rejected"}, conn_id=1)
+    assert [payload["evseId"] for _, payload in frames] == [0, 1]
