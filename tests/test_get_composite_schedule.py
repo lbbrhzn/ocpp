@@ -18,7 +18,7 @@ from custom_components.ocpp.api import CentralSystem
 from custom_components.ocpp.const import DOMAIN, ChargerSystemSettings
 from custom_components.ocpp.ocppv16 import ChargePoint as V16
 from custom_components.ocpp.ocppv201 import ChargePoint as V201, InventoryReport
-from custom_components.ocpp.enums import Profiles
+from custom_components.ocpp.enums import HAChargerSession, Profiles
 
 from .const import MOCK_CONFIG_DATA
 
@@ -271,16 +271,29 @@ async def test_partial_inventory(station):
     assert [payload["evseId"] for _, payload in frames] == [0, 1]
 
 
-@pytest.mark.parametrize("version", [V16, V201])
-async def test_silent_read_releases_station_limit(station, version):
-    """Let a waiting reduction through and ignore a late schedule response."""
+@pytest.mark.parametrize(
+    ("version", "command"),
+    [
+        (V16, "SetChargingProfile"),
+        (V201, "SetChargingProfile"),
+        (V16, "RemoteStopTransaction"),
+        (V201, "RequestStopTransaction"),
+    ],
+)
+async def test_silent_read_releases_command(station, version, command):
+    """Release a waiting limit or stop on timeout and ignore a late reply."""
     cp, read, _ = station(version)
-    cp._attr_supported_features = Profiles.SMART
-    if version is V16:
-        cp._rate_units = (True, True)
-        cp._max_stack_level = 2
-    else:
+    if version is V201:
         cp._inventory = InventoryReport()
+    if command == "SetChargingProfile":
+        cp._attr_supported_features = Profiles.SMART
+        if version is V16:
+            cp._rate_units = (True, True)
+            cp._max_stack_level = 2
+    elif version is V16:
+        cp._active_tx[1] = 42
+    else:
+        cp._metrics[(1, HAChargerSession.transaction_id)].value = "42"
     sent = asyncio.Event()
     calls = []
 
@@ -290,7 +303,7 @@ async def test_silent_read_releases_station_limit(station, version):
         if action == "GetCompositeSchedule":
             sent.set()
             return
-        # The late Rejected reply must not be attributed to the reduction.
+        # The late Rejected reply must not be attributed to the waiting command.
         cp._response_queue.put_nowait(CallResult(calls[0][0], {"status": "Rejected"}))
         cp._response_queue.put_nowait(CallResult(key, {"status": "Accepted"}))
 
@@ -299,14 +312,15 @@ async def test_silent_read_releases_station_limit(station, version):
     async with asyncio.timeout(3):
         lookup = asyncio.create_task(read(None, conn_id=0))
         await sent.wait()
-        reduction = asyncio.create_task(cp.set_station_charge_rate(limit_amps=8))
+        pending = asyncio.create_task(
+            cp.set_station_charge_rate(limit_amps=8)
+            if command == "SetChargingProfile"
+            else cp.stop_transaction(connector_id=1)
+        )
         with pytest.raises(HomeAssistantError, match="timed out"):
             await lookup
-        assert await reduction
-    assert [action for _, action in calls] == [
-        "GetCompositeSchedule",
-        "SetChargingProfile",
-    ]
+        assert await pending
+    assert [action for _, action in calls] == ["GetCompositeSchedule", command]
     assert cp._response_timeout == original_timeout
 
 
