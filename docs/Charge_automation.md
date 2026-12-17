@@ -156,6 +156,68 @@ If the fallback ever ran on your charger, because the station profile was refuse
 
 It remains the right tool for an occasional limit change, and it handles the details below for you. A hand-written `TxProfile` gives session scope, but OCPP does **not** guarantee that a charger keeps it out of non-volatile storage. Confirm the charger's behaviour before updating any profile frequently.
 
+### Read the composite schedule
+
+Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits
+that apply over a time interval. The action sends one read-only request.
+It does not set or clear profiles, start charging, or poll the charger.
+
+A remote stop or a change to a charging limit cannot interrupt a schedule
+request already sent to the same charger. It may have to wait for the reply
+or for the read to time out. The one-second timeout covers the entire read,
+including time spent in the command queue. Other commands keep their configured
+timeouts.
+
+While a read is pending, a second schedule read for the same charger fails
+immediately. You can still query other chargers independently.
+
+In a Home Assistant script or automation, save the response in a variable:
+
+```yaml
+- action: ocpp.get_composite_schedule
+  data:
+    devid: charger
+    conn_id: 1
+    duration: 60
+    charging_rate_unit: W
+  response_variable: schedule
+```
+
+| Field | Meaning |
+| --- | --- |
+| `devid` | HA charger ID or OCPP ID. Specify it when you have more than one charger. |
+| `conn_id` | Connector number (default 1). Use 0 for the entire station. On OCPP 2.0.1 a positive number selects the connector's EVSE. The action fails if its mapping is unknown. |
+| `duration` | Requested interval in seconds (at least 1, default 3600). |
+| `charging_rate_unit` | Optional `A` or `W`. Omit it to let the charger select the unit. |
+
+For example, a charger might report the following schedule:
+
+```yaml
+status: Accepted
+connector_id: 1
+schedule_start: "2026-01-01T10:00:00Z"
+charging_schedule:
+  duration: 60
+  charging_rate_unit: W
+  charging_schedule_period:
+    - start_period: 0
+      limit: 14000
+    - start_period: 1
+      limit: 11040
+```
+
+Here the first second has a 14,000 W limit. The limit then drops to 11,040 W.
+Each `start_period` is an offset in seconds from `schedule_start`.
+Check the returned unit and time range before using the periods. This is the
+charger's calculation, not a measurement of power drawn by the vehicle.
+
+`connector_id` identifies the requested connector. OCPP 2.0.1 also returns
+`evse_id` and preserves any `status_info`, `custom_data` and EVSE schedule fields.
+A charger can reply with `status: Rejected` and no schedule. Check
+`schedule.status == 'Accepted'` and that `schedule.charging_schedule` contains
+periods before using them. A timeout, protocol error or unavailable charger
+raises an action error.
+
 ### Writing your own profile
 
 Everything below sends a raw profile through `custom_profile`, exactly as you write it. Pass `custom_profile` as a mapping, not as a JSON string under `custom_profile: |`. Keeping the profile structured preserves its field types and avoids reparsing charger-originated values as JSON.

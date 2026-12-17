@@ -615,6 +615,12 @@ class ChargePoint(cp):
         """
         pass
 
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Return the effective charging schedule reported by the charger."""
+        raise NotImplementedError
+
     async def set_station_charge_rate(
         self,
         limit_amps: int | float | None,
