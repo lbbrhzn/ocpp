@@ -267,6 +267,10 @@ class MeasurandValue:
     location: str | None
 
 
+class _DeferSchedule(Exception):
+    """Release the call lock before waiting for a pending control command."""
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -324,6 +328,10 @@ class ChargePoint(cp):
         self.tasks = None
         self._session = None
         self._start_pending = True
+        self._pending_controls = 0
+        self._controls_done = asyncio.Event()
+        self._controls_done.set()
+        self._schedule_connections = {}
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
         self._charger_reports_session_energy = False
@@ -614,6 +622,59 @@ class ChargePoint(cp):
         clears station-wide profiles regardless of connector.
         """
         pass
+
+    async def call(self, payload, *args, **kwargs):
+        """Give stops and profile changes precedence over unsent schedule reads."""
+        if isinstance(
+            payload,
+            (
+                callv16.RemoteStopTransaction,
+                callv201.RequestStopTransaction,
+                callv16.SetChargingProfile,
+                callv201.SetChargingProfile,
+            ),
+        ):
+            # Register before python-ocpp awaits schema validation.
+            self._pending_controls += 1
+            self._controls_done.clear()
+            try:
+                return await super().call(payload, *args, **kwargs)
+            finally:
+                self._pending_controls -= 1
+                if not self._pending_controls:
+                    self._controls_done.set()
+
+        if not isinstance(
+            payload, (callv16.GetCompositeSchedule, callv201.GetCompositeSchedule)
+        ):
+            return await super().call(payload, *args, **kwargs)
+
+        task = asyncio.current_task()
+        self._schedule_connections[task] = (self._connection, self._reconnect_token)
+        try:
+            # The HA action's original timeout covers every wait and attempt.
+            while True:
+                await self._controls_done.wait()
+                try:
+                    return await super().call(payload, *args, **kwargs)
+                except _DeferSchedule:
+                    continue
+        finally:
+            del self._schedule_connections[task]
+
+    async def _send(self, message):
+        """Recheck under python-ocpp's call lock before sending any read bytes."""
+        target = self._schedule_connections.get(asyncio.current_task())
+        if target is not None:
+            connection, token = target
+            if self._connection is not connection or self._reconnect_token is not token:
+                raise HomeAssistantError(
+                    "Charger connection changed during schedule read"
+                )
+            if self._pending_controls:
+                # Waiting here would deadlock the control that needs this lock.
+                raise _DeferSchedule
+        await super()._send(message)
 
     async def get_composite_schedule(
         self, conn_id: int, duration: int, charging_rate_unit: str | None
