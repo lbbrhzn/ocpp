@@ -854,6 +854,23 @@ class CentralSystem:
             return False
         return True
 
+    def session_limit_check(self, id: str, connector_id: int):
+        """Bind a queued slider change to its original OCPP 1.6 charger."""
+        cp_id = self.cpids.get(id, id)
+        cp = self.charge_points.get(cp_id)
+        if not isinstance(cp, ChargePointv16):
+            return None
+        check_session = cp.session_limit_check(connector_id)
+
+        def check() -> None:
+            if self.charge_points.get(self.cpids.get(id, id)) is not cp:
+                raise HomeAssistantError(
+                    "Charger changed while session limit was queued"
+                )
+            check_session()
+
+        return check
+
     async def set_session_charge_rate_amps(
         self,
         id: str,
