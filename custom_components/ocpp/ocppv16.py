@@ -94,6 +94,7 @@ def _to_message_trigger(name: str) -> MessageTrigger | None:
 # Charge-rate defaults plus conservative electrical conversion fallbacks.
 _DEFAULT_LIMIT_AMPS = DEFAULT_MAX_CURRENT
 _DEFAULT_LIMIT_WATTS = 22000
+_REMOTE_START_PROFILE_BASE_ID = 4000
 
 # Limit connectors to prevent OOM in case a corrupted charger reports an invalid number.
 _MAX_CONNECTORS = 10
@@ -1297,11 +1298,47 @@ class ChargePoint(cp):
             )
             return False
 
-    async def start_transaction(self, connector_id: int = 1):
-        """Remote start a transaction."""
+    async def start_transaction(
+        self,
+        connector_id: int = 1,
+        *,
+        limit_amps: float | None = None,
+        limit_watts: int | None = None,
+        duration: int | None = None,
+    ) -> bool:
+        """Optionally include a low-priority TxProfile in the remote start."""
+        profile = None
+        if limit_amps is not None or limit_watts is not None:
+            if not (int(self.supported_features or 0) & prof.SMART):
+                raise HomeAssistantError(
+                    "Smart charging is not supported by this charger"
+                )
+            unit, value, _ = await self._resolve_charge_rate(
+                limit_amps, limit_watts, connector_id
+            )
+            if not math.isfinite(value) or value <= 0:
+                raise HomeAssistantError("Invalid charging limit after unit conversion")
+            schedule = {
+                om.charging_rate_unit: unit,
+                om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],
+            }
+            if duration is not None:
+                schedule["duration"] = duration
+            # The charger binds this profile to the transaction it starts.
+            # Keep the Session Current Limit slider's id independent.
+            profile = {
+                om.charging_profile_id: _REMOTE_START_PROFILE_BASE_ID + connector_id,
+                om.stack_level: 0,
+                om.charging_profile_kind: ChargingProfileKindType.relative.value,
+                om.charging_profile_purpose: ChargingProfilePurposeType.tx_profile.value,
+                om.charging_schedule: schedule,
+            }
+
         _LOGGER.info("Start transaction with remote ID tag: %s", self._remote_id_tag)
         req = call.RemoteStartTransaction(
-            connector_id=connector_id, id_tag=self._remote_id_tag
+            connector_id=connector_id,
+            id_tag=self._remote_id_tag,
+            charging_profile=profile,
         )
         resp = await self.call(req)
         _LOGGER.debug(
