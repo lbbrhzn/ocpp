@@ -150,7 +150,7 @@ get_configuration:
 
 get_composite_schedule:
   name: Get composite charging schedule
-  description: Read the effective charging schedule from an OCPP 1.6 or 2.0.1 charger.
+  description: Read the effective charging schedule from an OCPP 1.6 or 2.0.1 charger. One request per charger at a time, with a one-second timeout.
   fields:
     devid:
       name: Charger identifier

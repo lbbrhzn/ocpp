@@ -17,7 +17,8 @@ from custom_components.ocpp import _register_domain_services
 from custom_components.ocpp.api import CentralSystem
 from custom_components.ocpp.const import DOMAIN, ChargerSystemSettings
 from custom_components.ocpp.ocppv16 import ChargePoint as V16
-from custom_components.ocpp.ocppv201 import ChargePoint as V201
+from custom_components.ocpp.ocppv201 import ChargePoint as V201, InventoryReport
+from custom_components.ocpp.enums import Profiles
 
 from .const import MOCK_CONFIG_DATA
 
@@ -33,15 +34,15 @@ def station(hass):
     hass.data[DOMAIN][entry.entry_id] = central
     _register_domain_services(hass)
 
-    def attach(version=V16):
+    def attach(version=V16, identity="CP", name="garage"):
         frames = []
         conn = SimpleNamespace(
             state=State.OPEN, subprotocol="ocpp2.0.1" if version is V201 else "ocpp1.6"
         )
-        settings = ChargerSystemSettings("garage", 32, 60, 60, "", False, False, False)
-        cp = version("CP", conn, hass, entry, central.settings, settings)
-        central.cpids["garage"] = "CP"
-        central.charge_points["CP"] = cp
+        settings = ChargerSystemSettings(name, 32, 60, 60, "", False, False, False)
+        cp = version(identity, conn, hass, entry, central.settings, settings)
+        central.cpids[name] = identity
+        central.charge_points[identity] = cp
 
         async def send(message):
             _, key, action, payload = json.loads(message)
@@ -61,7 +62,7 @@ def station(hass):
             return await hass.services.async_call(
                 DOMAIN,
                 "get_composite_schedule",
-                {"devid": "garage", **data},
+                {"devid": name, **data},
                 blocking=True,
                 return_response=True,
             )
@@ -268,3 +269,79 @@ async def test_partial_inventory(station):
     cp.on_report(1, START, 1, report_data=[_connector(1, 1)])
     await read({"status": "Rejected"}, conn_id=1)
     assert [payload["evseId"] for _, payload in frames] == [0, 1]
+
+
+@pytest.mark.parametrize("version", [V16, V201])
+async def test_silent_read_releases_station_limit(station, version):
+    """Let a waiting reduction through and ignore a late schedule response."""
+    cp, read, _ = station(version)
+    cp._attr_supported_features = Profiles.SMART
+    if version is V16:
+        cp._rate_units = (True, True)
+        cp._max_stack_level = 2
+    else:
+        cp._inventory = InventoryReport()
+    sent = asyncio.Event()
+    calls = []
+
+    async def send(message):
+        _, key, action, _ = json.loads(message)
+        calls.append((key, action))
+        if action == "GetCompositeSchedule":
+            sent.set()
+            return
+        # The late Rejected reply must not be attributed to the reduction.
+        cp._response_queue.put_nowait(CallResult(calls[0][0], {"status": "Rejected"}))
+        cp._response_queue.put_nowait(CallResult(key, {"status": "Accepted"}))
+
+    cp._connection.send = send
+    original_timeout = cp._response_timeout
+    async with asyncio.timeout(3):
+        lookup = asyncio.create_task(read(None, conn_id=0))
+        await sent.wait()
+        reduction = asyncio.create_task(cp.set_station_charge_rate(limit_amps=8))
+        with pytest.raises(HomeAssistantError, match="timed out"):
+            await lookup
+        assert await reduction
+    assert [action for _, action in calls] == [
+        "GetCompositeSchedule",
+        "SetChargingProfile",
+    ]
+    assert cp._response_timeout == original_timeout
+
+
+async def test_queued_read_expires_before_send(station):
+    """Include the wait for the command lock and free the read slot on timeout."""
+    cp, read, frames = station()
+    async with asyncio.timeout(3), cp._call_lock:
+        with pytest.raises(HomeAssistantError, match="timed out"):
+            await read({"status": "Rejected"})
+    assert not frames
+    assert (await read({"status": "Rejected"}))["status"] == "Rejected"
+
+
+async def test_one_pending_read_per_charger(station):
+    """Reject duplicate reads through aliases and free the slot on cancellation."""
+    cp, read, frames = station()
+    _, other, _ = station(identity="CP2", name="driveway")
+    sent = asyncio.Event()
+    original_send = cp._connection.send
+
+    async def silent(message):
+        sent.set()
+
+    cp._connection.send = silent
+    lookup = asyncio.create_task(read(None))
+    try:
+        async with asyncio.timeout(3):
+            await sent.wait()
+            with pytest.raises(HomeAssistantError, match="already in progress"):
+                await read(None, devid="CP", conn_id=0)
+            assert (await other({"status": "Rejected"}))["status"] == "Rejected"
+    finally:
+        lookup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+    cp._connection.send = original_send
+    assert (await read({"status": "Rejected"}))["status"] == "Rejected"
+    assert len(frames) == 1

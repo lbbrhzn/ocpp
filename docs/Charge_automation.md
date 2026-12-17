@@ -131,6 +131,12 @@ Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits
 that apply over a time interval. The action sends one read-only request.
 It does not set or clear profiles, start charging, or poll the charger.
 
+Schedule reads share the charger's command queue with changes to charging limits
+and remote stops. To limit delays, the action has a one-second timeout, including
+time in the queue. A second schedule read for the same charger fails immediately
+while the first is pending. Other chargers can still be queried independently.
+The configured timeout for other commands is unchanged.
+
 In a Home Assistant script or automation, save the response in a variable:
 
 ```yaml

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -46,6 +47,9 @@ _LOGGER: logging.Logger = logging.getLogger(__package__)
 # Uncomment these when Debugging
 # logging.getLogger("asyncio").setLevel(logging.DEBUG)
 # logging.getLogger("websockets").setLevel(logging.DEBUG)
+
+# Schedule reads share the OCPP call lock with stop and limit commands.
+_SCHEDULE_READ_TIMEOUT = 1.0
 
 UFW_SERVICE_DATA_SCHEMA = vol.Schema(
     {
@@ -233,6 +237,7 @@ class CentralSystem:
         self._server = None
         self.id = self.settings.csid
         self.charge_points = {}  # uses cp_id as reference to charger instance
+        self._schedule_reads: set[str] = set()
         self.cpids = {}  # dict of {cpid:cp_id}
         self.connections = 0
         # Whether async_setup_entry forwarded the entity platforms. Unload
@@ -1026,11 +1031,24 @@ class CentralSystem:
     @check_charger_available
     async def handle_get_composite_schedule(self, call, cp) -> ServiceResponse:
         """Handle the get composite schedule service call."""
-        try:
-            return await cp.get_composite_schedule(
-                conn_id=call.data["conn_id"],
-                duration=call.data["duration"],
-                charging_rate_unit=call.data.get("charging_rate_unit"),
+        # Key by the resolved charger so using a different alias cannot queue
+        # more reads. Check and reserve before the first await.
+        if cp.id in self._schedule_reads:
+            raise HomeAssistantError(
+                "GetCompositeSchedule already in progress for this charger"
             )
-        except (TimeoutError, OCPPError, ConnectionClosed) as ex:
+        self._schedule_reads.add(cp.id)
+        try:
+            # Include time queued behind another command in the read budget.
+            async with asyncio.timeout(_SCHEDULE_READ_TIMEOUT):
+                return await cp.get_composite_schedule(
+                    conn_id=call.data["conn_id"],
+                    duration=call.data["duration"],
+                    charging_rate_unit=call.data.get("charging_rate_unit"),
+                )
+        except TimeoutError as ex:
+            raise HomeAssistantError("GetCompositeSchedule timed out") from ex
+        except (OCPPError, ConnectionClosed) as ex:
             raise HomeAssistantError(f"GetCompositeSchedule failed: {ex}") from ex
+        finally:
+            self._schedule_reads.discard(cp.id)
