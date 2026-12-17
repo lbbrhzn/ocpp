@@ -1,7 +1,9 @@
 """Test HTTP Basic authentication of chargers (OCPP Security Profile 1 and 2)."""
 
 import asyncio
+import base64
 import contextlib
+import logging
 
 import pytest
 import websockets
@@ -44,8 +46,9 @@ def headers(username: str, password: str) -> dict[str, str]:
         headers(CP_ID, "wrong-key"),
         headers("CP_other", KEY),
         {"Authorization": "Bearer " + KEY},
+        {"Authorization": "Basic " + base64.b64encode(b"CP_auth:\xff").decode()},
     ],
-    ids=["no_credentials", "wrong_key", "wrong_username", "not_basic"],
+    ids=["no_credentials", "wrong_key", "wrong_username", "not_basic", "not_utf8"],
 )
 async def test_charger_with_bad_credentials_is_refused(
     hass, socket_enabled, port, setup_config_entry, auth
@@ -116,3 +119,39 @@ async def test_unconfigured_charger_needs_no_credentials(
     await hass.async_block_till_done()
     flows = hass.config_entries.flow.async_progress()
     assert any(flow["context"].get("unique_id") == "CP_new" for flow in flows)
+
+
+@pytest.fixture
+def debug_logs(caplog):
+    """Capture the integration's logs from setup onwards."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.ocpp")
+    return caplog
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "setup_config_entry", [config(9473, "cms_auth_logs")], indirect=True
+)
+@pytest.mark.parametrize("port", [9473])
+async def test_authorization_key_is_not_logged(
+    hass, debug_logs, socket_enabled, port, setup_config_entry
+):
+    """Test the key stays out of the setup and connection logs."""
+    cs = setup_config_entry
+    async with websockets.connect(
+        f"ws://127.0.0.1:{port}/{CP_ID}",
+        subprotocols=["ocpp1.6"],
+        additional_headers=headers(CP_ID, KEY),
+    ) as ws:
+        cp = ChargePoint(f"{CP_ID}_client", ws)
+        task = asyncio.create_task(cp.start())
+        try:
+            await cp.send_boot_notification()
+            await wait_ready(cs.charge_points[CP_ID])
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await ws.close()
+    assert "Central settings" in debug_logs.text
+    assert KEY not in debug_logs.text

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import hmac
 from http import HTTPStatus
 import json
@@ -159,6 +160,19 @@ def _invalid_custom_profile(message: str) -> HomeAssistantError:
 def _json_error_message(error: json.JSONDecodeError) -> str:
     """Describe a JSON syntax error without including the input document."""
     return f"invalid JSON: {error.msg} at line {error.lineno}, column {error.colno}"
+
+
+def redact_authorization_keys(cpids: list) -> list:
+    """Return the charger configs with each authorization key hidden, for logging."""
+    return [
+        {
+            cp_id: {**settings, CONF_AUTHORIZATION_KEY: "**REDACTED**"}
+            if settings.get(CONF_AUTHORIZATION_KEY)
+            else settings
+            for cp_id, settings in cpid.items()
+        }
+        for cpid in cpids
+    ]
 
 
 def _parse_custom_profile(custom_profile: dict | str, cp_id: str) -> dict:
@@ -405,9 +419,10 @@ class CentralSystem:
             username, password = parse_authorization_basic(
                 request.headers["Authorization"]
             )
-        except (LookupError, InvalidHeader):
-            username, password = "", ""
-        if username == cp_id and hmac.compare_digest(password.encode(), key.encode()):
+            password_bytes = password.encode()
+        except (LookupError, InvalidHeader, UnicodeEncodeError):
+            username, password_bytes = "", b""
+        if username == cp_id and hmac.compare_digest(password_bytes, key.encode()):
             return None
         _LOGGER.warning("Rejected charger %s: missing or wrong credentials", cp_id)
         response = connection.respond(HTTPStatus.UNAUTHORIZED, "Invalid credentials\n")
@@ -440,7 +455,11 @@ class CentralSystem:
                         _LOGGER.info(
                             f"Charger match found for {cp_settings.cpid}:{cp_id}"
                         )
-                        _LOGGER.debug(f"Central settings: {self.settings}")
+                        settings = replace(
+                            self.settings,
+                            cpids=redact_authorization_keys(self.settings.cpids),
+                        )
+                        _LOGGER.debug(f"Central settings: {settings}")
 
                 if not config_flow:
                     # discovery_info for flow

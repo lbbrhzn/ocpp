@@ -221,7 +221,7 @@ class ChargerSystemSettings:
     response_timeout: int = DEFAULT_RESPONSE_TIMEOUT
     # Password the charger must send with HTTP Basic authentication (OCPP
     # Security Profile 1 and 2); empty means the charger is not authenticated.
-    authorization_key: str = DEFAULT_AUTHORIZATION_KEY
+    authorization_key: str = field(default=DEFAULT_AUTHORIZATION_KEY, repr=False)
 
 
 @dataclass
