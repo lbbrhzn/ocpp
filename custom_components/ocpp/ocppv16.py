@@ -972,6 +972,37 @@ class ChargePoint(cp):
             )
         return rate_units, max_stack_level
 
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Read a connector or station schedule without changing profiles."""
+        req = call.GetCompositeSchedule(
+            connector_id=conn_id,
+            duration=duration,
+            charging_rate_unit=ChargingRateUnitType(charging_rate_unit)
+            if charging_rate_unit
+            else None,
+        )
+        resp = await self.call(req, suppress=False)
+        if resp.connector_id is not None and resp.connector_id != conn_id:
+            raise HomeAssistantError(
+                "The charger returned a schedule for another connector"
+            )
+        schedule = resp.charging_schedule
+        # The 1.6 schema validator parses fractional limits as Decimal.
+        # HA action responses need JSON numbers, including minChargingRate.
+        if schedule is not None:
+            if "min_charging_rate" in schedule:
+                schedule["min_charging_rate"] = float(schedule["min_charging_rate"])
+            for period in schedule["charging_schedule_period"]:
+                period["limit"] = float(period["limit"])
+        return {
+            "status": resp.status,
+            "connector_id": conn_id,
+            "schedule_start": resp.schedule_start,
+            "charging_schedule": schedule,
+        }
+
     async def _resolve_charge_rate(
         self,
         limit_amps: int | float | None,

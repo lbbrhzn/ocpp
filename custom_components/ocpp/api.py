@@ -15,6 +15,8 @@ from homeassistant.core import HomeAssistant, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
+from ocpp.exceptions import OCPPError
+from websockets.exceptions import ConnectionClosed
 from websockets import Subprotocol, NegotiationError
 import websockets.server
 from websockets.asyncio.server import ServerConnection
@@ -63,6 +65,19 @@ GCONF_SERVICE_DATA_SCHEMA = vol.Schema(
     {
         vol.Optional("devid"): cv.string,
         vol.Optional("ocpp_key"): cv.string,
+    }
+)
+
+# Reject fractional inputs instead of silently querying a different connector.
+_SCHEDULE_INTEGER = vol.All(cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int))
+GCS_SERVICE_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Optional("devid"): cv.string,
+        vol.Optional("conn_id", default=1): _SCHEDULE_INTEGER,
+        vol.Optional("duration", default=3600): vol.All(
+            _SCHEDULE_INTEGER, vol.Range(min=1)
+        ),
+        vol.Optional("charging_rate_unit"): vol.In(("A", "W")),
     }
 )
 GDIAG_SERVICE_DATA_SCHEMA = vol.Schema(
@@ -1007,3 +1022,15 @@ class CentralSystem:
         key = call.data.get("ocpp_key", "")
         value = await cp.get_configuration(key)
         return {"value": value}
+
+    @check_charger_available
+    async def handle_get_composite_schedule(self, call, cp) -> ServiceResponse:
+        """Handle the get composite schedule service call."""
+        try:
+            return await cp.get_composite_schedule(
+                conn_id=call.data["conn_id"],
+                duration=call.data["duration"],
+                charging_rate_unit=call.data.get("charging_rate_unit"),
+            )
+        except (TimeoutError, OCPPError, ConnectionClosed) as ex:
+            raise HomeAssistantError(f"GetCompositeSchedule failed: {ex}") from ex
