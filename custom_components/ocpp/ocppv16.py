@@ -1099,7 +1099,11 @@ class ChargePoint(cp):
                 or self._active_tx.get(connector_id)
                 not in (None, int(transaction or 0))
                 or self.session_transaction_id(connector_id) != transaction
-                or self._tx_started_at.get(connector_id) != started
+                # MeterValues can supply the first start time after a restart.
+                or (
+                    started is not None
+                    and self._tx_started_at.get(connector_id) != started
+                )
                 or self.transaction_is_unsafe(connector_id)
             ):
                 raise HomeAssistantError(

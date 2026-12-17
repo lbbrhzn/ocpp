@@ -1062,6 +1062,7 @@ async def test_default_profile_session_entity_saves_only_what_was_accepted(
         "boot",
         "held",
         "reuse",
+        "initialize",
         "retiring",
         "cancel",
         "mismatch",
@@ -1078,7 +1079,8 @@ async def test_queued_session_limit_stays_with_its_session(
     entity = _session_number(hass)
     cp = _attach_protocol(hass, flat_entry, central)
     _charging(cp, 1, 55)
-    cp._tx_started_at[1] = 100
+    if change != "initialize":
+        cp._tx_started_at[1] = 100
     cp._rate_units = (True, True)
     cp._max_stack_level = 2
     frames = []
@@ -1122,8 +1124,21 @@ async def test_queued_session_limit_stays_with_its_session(
                 cp.charger_generation += 1
             elif change == "held":
                 cp._tx_indeterminate.add(1)
+            elif change == "initialize":
+                cp._ensure_session_start(1, 55)
+                assert cp._tx_started_at[1] is not None
             else:
                 cp._tx_started_at[1] = 200
+        if change == "initialize":
+            await pending
+            assert not cp._limit_checks
+            assert len(frames) == 1
+            action, payload = frames[0]
+            assert action == "SetChargingProfile"
+            assert payload["connectorId"] == 1
+            assert payload["csChargingProfiles"]["transactionId"] == 55
+            assert entity.native_value == 8
+            return
         error = asyncio.CancelledError if change == "cancel" else HomeAssistantError
         with pytest.raises(error):
             await pending
@@ -1140,3 +1155,24 @@ async def test_queued_session_limit_stays_with_its_session(
     assert payload["connectorId"] == 1
     assert payload["csChargingProfiles"]["transactionId"] == 57
     assert entity.native_value == 9
+
+
+async def test_queued_session_limit_rejects_replaced_charger(
+    hass, flat_entry, setup_flat
+):
+    """A rebuilt charger with the same name and transaction is a different target."""
+    _configure(hass, flat_entry, num_connectors=1)
+    central = await setup_flat()
+    entity = _session_number(hass)
+    original = _attach_protocol(hass, flat_entry, central)
+    _charging(original, 1, 55)
+    async with entity._operation_lock:
+        pending = asyncio.create_task(entity.async_set_native_value(8))
+        await asyncio.sleep(0)
+        replacement = _attach_protocol(hass, flat_entry, central)
+        _charging(replacement, 1, 55)
+        replacement.set_session_limit = AsyncMock(return_value=True)
+    with pytest.raises(HomeAssistantError, match="Charger changed"):
+        await pending
+    replacement.set_session_limit.assert_not_awaited()
+    assert entity.native_value is None
