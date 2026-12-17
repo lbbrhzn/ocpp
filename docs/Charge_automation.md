@@ -50,6 +50,37 @@ The upgrade does not clear stored charging profiles. Moving the master updates o
 
 For session-scoped control, use a profile that is active exclusively during the current charging session. This allows you to adjust the charge current downwards while still respecting the upper limit defined by the ChargePointMaxProfile.
 
+### Starting with a limit (OCPP 1.6)
+
+Use `ocpp.start_transaction` to send a limit **in** the remote start request. This avoids waiting for a transaction id before requesting a limit. The Charge Control switch keeps its existing behavior.
+
+For example, request a 6,900 W limit for the entire transaction:
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage_charger
+  conn_id: 1
+  limit_watts: 6900
+```
+
+Or request 10 A for the first minute:
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage_charger
+  limit_amps: 10
+  duration: 60
+```
+
+* Identify the charger with `devid`. The connector defaults to 1. Without either limit the action sends a plain remote start.
+* Supply at most one positive limit, in whole watts or amps with up to one decimal place. The integration uses the same [unit conversion](#what-ocppset_charge_rate-does-with-limit_amps) as managed limits.
+* A limit requires Smart Charging. Its optional `duration` is a positive whole number of seconds from transaction start. **Charging can continue at a higher rate after expiry.** Keep an independent station ceiling where needed.
+* The action sends a relative `TxProfile` at stack level 0 with id `4000+n` for connector `n`. The charger associates it with the new transaction. The [Session Current Limit](#session-current-limit) slider does not display the initial limit. A later slider adjustment uses its own profile id and takes priority at a higher stack level, or replaces the profile at the same level.
+
+A rejection or missing reply fails the action. The integration never retries without the limit. A timeout leaves the outcome unknown, so check the connector before retrying. Acceptance alone does not confirm that charging started or that the charger is enforcing the limit.
+
 ### Session Current Limit
 
 `Session Current Limit` is a number per connector that limits only the transaction the connector is running. It is available while the charger is connected with SmartCharging, the connector reads Charging or Suspended, and a transaction id is displayed for it; on OCPP 1.6 it is also withheld for the few seconds after a StopTransaction the integration could not attribute (#2128), until the charger's next report settles the connector. Its value is the last limit the charger accepted for the displayed transaction and nothing else: it starts unknown, it is not restored across a restart, and it goes back to unknown when the transaction id changes, because the charger discards a `TxProfile` when its transaction ends.
@@ -131,7 +162,7 @@ Everything below sends a raw profile through `custom_profile`, exactly as you wr
 
 That escape hatch hands you three things the managed path was handling:
 
-* **The profile id.** A charger replaces an existing profile that has the same id. On OCPP 1.6 the integration uses `1000` for ChargePointMaxProfile, `2000+n` for TxDefaultProfile and `3000+n` for TxProfile, where `n` is the connector. On 2.0.1 it uses id `1` for the `ChargingStationMaxProfile` the slider writes. **Reusing `1` on 2.0.1 can replace the slider's ceiling with your session profile, which then disappears when the transaction ends.** Maintain your own charger-wide inventory and use a different integer for every connector and purpose.
+* **The profile id.** A charger replaces an existing profile that has the same id. On OCPP 1.6 the integration uses `1000` for ChargePointMaxProfile, `2000+n` for TxDefaultProfile, `3000+n` for the session slider and `4000+n` for a remote start limit, where `n` is the connector. On 2.0.1 it uses id `1` for the `ChargingStationMaxProfile` the slider writes. **Reusing `1` on 2.0.1 can replace the slider's ceiling with your session profile, which then disappears when the transaction ends.** Maintain your own charger-wide inventory and use a different integer for every connector and purpose.
 * **The stack level.** Among overlapping profiles of the same purpose, a higher supported level takes precedence. A profile can therefore be accepted but have no effect when another profile is above it. Do not assume that level 2 is valid or sufficient. On OCPP 1.6, query `ChargeProfileMaxStackLevel`; on 2.0.1, inspect the charger's smart-charging device-model variables. Coordinate the chosen level with every other system that writes profiles, and keep it within the maximum the charger reports.
 * **The rate unit and phase count.** See below.
 

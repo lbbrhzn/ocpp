@@ -193,3 +193,30 @@ data_transfer:
       required: false
       advanced: true
       example: "ABC"
+
+start_transaction:
+  name: Start transaction
+  description: Request a remote start on OCPP 1.6. Optionally supply one limit in amps or watts. A limited start requires Smart Charging.
+  fields:
+    devid:
+      name: Charger identifier
+      description: Home Assistant charger ID or OCPP identity.
+      required: true
+      example: charger
+    conn_id:
+      name: Connector ID
+      description: Physical connector to start, numbered from 1.
+      default: 1
+      example: 1
+    limit_watts:
+      name: Power limit
+      description: Maximum power in whole watts. Leave empty when specifying current.
+      example: 6900
+    limit_amps:
+      name: Current limit
+      description: Maximum current in amps, with up to one decimal place. Leave empty when specifying power.
+      example: 10
+    duration:
+      name: Limit duration
+      description: Positive whole seconds from transaction start. Omit for the entire transaction. Expiry does not stop charging.
+      example: 60

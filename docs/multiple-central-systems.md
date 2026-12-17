@@ -27,7 +27,7 @@ The **cpid is the one to use.** Home Assistant keeps it unique across every char
 
 ## What happens with one central system
 
-`devid` stays optional. An action that **omits** it is delivered to a charger of that central system, exactly as before, so existing automations written for a single charger keep working untouched.
+The new `ocpp.start_transaction` action requires `devid`. For existing actions `devid` stays optional. An action that **omits** it is delivered to a charger of that central system, exactly as before, so existing automations written for a single charger keep working untouched.
 
 What did change: a `devid` that **is** given but matches no charger now fails, where it used to fall through to a charger anyway. If an id in an automation went stale — after a rename or a re-pair — that automation was quietly acting on whichever charger came first, and now says so instead.
 
