@@ -1,0 +1,245 @@
+"""Read-only HA action and synthetic OCPP 1.6 transaction measurements."""
+
+from datetime import UTC, datetime, timedelta
+import json
+from unittest.mock import AsyncMock
+
+from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.exceptions import HomeAssistantError
+import pytest
+import voluptuous as vol
+
+from custom_components.ocpp import _register_domain_services
+from custom_components.ocpp.api import CentralSystem
+from custom_components.ocpp.const import DOMAIN
+from custom_components.ocpp.transaction_meter import TransactionMeterValues
+
+from .test_v16_transaction_identity import _mk_cp, _mk_entry, _settle
+
+ACTION = "get_transaction_meter_values"
+
+
+@pytest.fixture
+async def meter(hass):
+    """Use a real central system and fail on any outbound charger query."""
+    entry = _mk_entry(hass)
+    central = CentralSystem(hass, entry)
+    hass.data[DOMAIN][entry.entry_id] = central
+    _register_domain_services(hass)
+    cp = _mk_cp(hass, entry=entry)
+    await _settle(hass, cp)
+    cp._connection.send = AsyncMock()
+    central.cpids["garage"] = cp.id
+    central.charge_points[cp.id] = cp
+
+    async def read(**data):
+        return await hass.services.async_call(
+            DOMAIN,
+            ACTION,
+            {"devid": "garage", **data},
+            blocking=True,
+            return_response=True,
+        )
+
+    yield cp, read
+    await hass.async_block_till_done()
+
+
+def _group(timestamp, value="11040"):
+    return {
+        "timestamp": timestamp,
+        "sampled_value": [
+            {"value": value, "unit": "W", "measurand": "Power.Active.Import"}
+        ],
+    }
+
+
+async def test_transaction_meter_action(meter):
+    """Keep distinct groups and a stable key before and after the first sample."""
+    cp, read = meter
+    assert (await read())["status"] == "no_transaction"
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    before = await read()
+    assert before["status"] == "no_matching_sample"
+    assert before["transaction_id"] == str(tx)
+    assert before["session_key"]
+    assert before["meter_values"] == []
+    a = datetime.now(UTC).isoformat()
+    b = (datetime.now(UTC) + timedelta(microseconds=1)).isoformat()
+    payload = {
+        "connectorId": 1,
+        "transactionId": tx,
+        "meterValue": [
+            {
+                "timestamp": b,
+                "sampledValue": [
+                    {
+                        "value": "16",
+                        "unit": "A",
+                        "measurand": "Current.Import",
+                        "phase": "L1",
+                        "location": "Outlet",
+                        "context": "Sample.Periodic",
+                        "format": "Raw",
+                    }
+                ],
+            },
+            {
+                "timestamp": a,
+                "sampledValue": [
+                    {"value": "11040", "unit": "W", "measurand": "Power.Active.Import"}
+                ],
+            },
+        ],
+    }
+    await cp.route_message(json.dumps([2, "meter", "MeterValues", payload]))
+    cp._connection.send.assert_awaited_once()
+    assert json.loads(cp._connection.send.await_args.args[0]) == [3, "meter", {}]
+    cp._connection.send.reset_mock()
+    result = await read(devid=cp.id)
+    assert result["status"] == "available"
+    assert result["session_key"] == before["session_key"]
+    assert datetime.fromisoformat(
+        result["transaction_started_at"]
+    ) <= datetime.fromisoformat(a)
+    assert datetime.fromisoformat(result["received_at"]) >= datetime.fromisoformat(b)
+    assert result["meter_values"] == [
+        _group(a, 11040.0),
+        {
+            "timestamp": b,
+            "sampled_value": [
+                {**payload["meterValue"][0]["sampledValue"][0], "value": 16.0}
+            ],
+        },
+    ]
+    json.dumps(result, allow_nan=False)
+    result["meter_values"][0]["sampled_value"][0]["value"] = 0
+    assert (await read())["meter_values"][0] == _group(a, 11040.0)
+    assert (await read(conn_id=2))["status"] == "no_transaction"
+    cp._connection.send.assert_not_awaited()
+
+
+async def test_matching_and_lifecycle(meter):
+    """Do not reuse a foreign, untagged, closing or delayed measurement."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    stamp = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(stamp)], transaction_id=tx)
+    current = await read()
+    assert current["status"] == "available"
+    later = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(later)])
+    cp.on_meter_values(1, [_group(later)], transaction_id=tx + 1)
+    cp.on_meter_values(0, [_group(later)], transaction_id=tx)
+    cp.on_meter_values(1, [_group(stamp, "4")], transaction_id=tx)
+    assert await read() == current
+    cp._tx_indeterminate.add(1)
+    assert (await read())["status"] == "no_matching_sample"
+    cp._tx_indeterminate.clear()
+    cp.on_status_notification(1, "NoError", "SuspendedEV")
+    cp.on_status_notification(1, "NoError", "Charging")
+    cp.on_meter_values(1, [_group(stamp)], transaction_id=tx)
+    assert (await read())["status"] == "no_matching_sample"
+    cp.on_meter_values(1, [_group(later, "200")], transaction_id=tx)
+    assert (await read())["meter_values"] == [_group(later, 200)]
+    cp.on_stop_transaction(1, later, tx)
+    assert (await read())["status"] == "no_transaction"
+    cp.on_meter_values(1, [_group(later)], transaction_id=tx)
+    assert (await read())["status"] == "no_transaction"
+    cp.on_start_transaction(1, "tag", 0)
+    new = await read()
+    assert new["session_key"] != current["session_key"]
+    assert new["status"] == "no_matching_sample"
+    cp._connection.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("boot", [False, True])
+async def test_reconnect_boundary(meter, boot):
+    """A retained transaction id cannot carry readings across a connection."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
+    old = await read()
+    if boot:
+        cp.triggered_boot_notification = True
+        cp._register_boot_notification()
+    else:
+        cp._reset_protocol_generation_state()
+    new = await read()
+    assert new["session_key"] != old["session_key"]
+    assert new["status"] == "no_matching_sample"
+    assert not new["meter_values"]
+
+
+async def test_validation(meter):
+    """Reject invalid connector numbers and offline or unknown chargers."""
+    cp, read = meter
+    for value in (0, -1, 1.5, True):
+        with pytest.raises(vol.Invalid):
+            await read(conn_id=value)
+    with pytest.raises(HomeAssistantError):
+        await read(devid="unknown")
+    cp.status = STATE_UNAVAILABLE
+    with pytest.raises(HomeAssistantError):
+        await read()
+    cp._connection.send.assert_not_awaited()
+
+
+def test_filter_groups():
+    """Exclude future, invalid, pre-session and closing data without mixing groups."""
+    cache = TransactionMeterValues("tx")
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+
+    def stamp(n):
+        return (start + timedelta(seconds=n)).isoformat()
+
+    bad = _group(stamp(1))
+    bad["sampled_value"] = [
+        {"value": "nan"},
+        {"value": "oops"},
+        {"value": True},
+        {"value": "22", "format": "SignedData"},
+        {"value": "1", "context": "Transaction.End"},
+    ]
+    cache.record(
+        [
+            _group("bad"),
+            _group("2025-01-01"),
+            _group(stamp(-1)),
+            _group(stamp(3)),
+            bad,
+            _group(stamp(2)),
+        ],
+        start.timestamp() + 2,
+        start.timestamp(),
+    )
+    assert cache.meter_values == [_group(stamp(2), 11040)]
+    cache.record([_group(stamp(1))], start.timestamp() + 5, start.timestamp())
+    assert cache.received_at == start.timestamp() + 2
+
+
+async def test_adopted_transaction(meter):
+    """A first observation after restart does not prove a session start time."""
+    cp, read = meter
+    stamp = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(stamp)], transaction_id=55)
+    data = await read()
+    assert data["status"] == "available"
+    assert data["transaction_started_at"] is None
+    assert data["transaction_id"] == "55"
+    end = _group(datetime.now(UTC).isoformat())
+    end["sampled_value"][0]["context"] = "Transaction.End"
+    cp.on_meter_values(1, [end], transaction_id=55)
+    assert not (await read())["meter_values"]
+
+
+async def test_two_connectors(meter):
+    """Keep simultaneous measurements independent even with identical timestamps."""
+    cp, read = meter
+    first = cp.on_start_transaction(1, "a", 0).transaction_id
+    second = cp.on_start_transaction(2, "b", 0).transaction_id
+    stamp = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(stamp, "100")], transaction_id=first)
+    cp.on_meter_values(2, [_group(stamp, "200")], transaction_id=second)
+    assert (await read())["meter_values"] == [_group(stamp, 100)]
+    assert (await read(conn_id=2))["meter_values"] == [_group(stamp, 200)]

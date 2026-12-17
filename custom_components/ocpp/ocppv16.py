@@ -1666,10 +1666,19 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
+    def _meter_session_start(self, connector_id: int) -> float | None:
+        """Exclude estimated starts based on first sighting after a restart."""
+        if self._metrics[(connector_id, csess.session_time)].extra_attr.get(
+            "start_time_estimated"
+        ):
+            return None
+        return self._tx_started_at.get(connector_id)
+
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
 
+        received_at = time.time()
         self._ensure_tx_store_loaded()
         transaction_id: int = int(kwargs.get(om.transaction_id.name, 0) or 0)
         if transaction_id:
@@ -1849,6 +1858,7 @@ class ChargePoint(cp):
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
+            self._transaction_meter_values.pop(connector_id, None)
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
@@ -1867,6 +1877,12 @@ class ChargePoint(cp):
         # timer stands still until the charger says something about it.
         if tx_has_id and transaction_matches and not tx_ended:
             started_at = self._ensure_session_start(connector_id, transaction_id)
+            self._record_transaction_meter_values(
+                connector_id,
+                transaction_id,
+                meter_value,
+                received_at=received_at,
+            )
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)
             )

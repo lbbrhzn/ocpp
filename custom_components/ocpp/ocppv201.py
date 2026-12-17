@@ -148,6 +148,7 @@ class ChargePoint(cp):
 
     def _reset_protocol_generation_state(self) -> None:
         """Demote buffered events at a websocket connection boundary."""
+        super()._reset_protocol_generation_state()
         self._pending_transaction_overflow_logged = False
         # A reconnect without a BootNotification does not restart transaction
         # ids or seqNo. Keep the ordering guard so a charger cannot replay an
@@ -458,6 +459,7 @@ class ChargePoint(cp):
         seq_no: int,
         transaction_info: dict[str, Any],
         kwargs: dict[str, Any],
+        received_at: float,
     ) -> None:
         """Hold an event until its EVSE pair can be mapped without guessing."""
         if len(self._pending_transaction_events) >= _MAX_PENDING_TRANSACTION_EVENTS:
@@ -482,6 +484,7 @@ class ChargePoint(cp):
             for key in ("evse", "offline", "meter_value", "id_token")
             if key in kwargs
         }
+        buffered_kwargs["_received_at"] = received_at
         self._pending_transaction_events.append(
             (
                 (
@@ -1435,6 +1438,11 @@ class ChargePoint(cp):
         """Perform OCPP callback."""
         return call_result.FirmwareStatusNotification()
 
+    def _meter_session_start(self, connector_id: int) -> float | None:
+        """Use the source time of the transaction's Started event."""
+        started = self._tx_start_time.get(connector_id)
+        return started.timestamp() if started is not None else None
+
     @on(Action.meter_values)
     def on_meter_values(self, **kwargs):
         """Perform OCPP callback."""
@@ -1731,6 +1739,12 @@ class ChargePoint(cp):
         """Apply only advancing, online events to live connector state."""
         response = call_result.TransactionEvent()
         from_pending = bool(kwargs.pop("_from_pending_transaction_event", False))
+        # Replaying a buffered message must not refresh its receipt time.
+        received_at = (
+            kwargs["_received_at"]
+            if self._replaying_transaction_events and from_pending
+            else datetime.now(tz=UTC).timestamp()
+        )
         tx_id = str(transaction_info.get("transaction_id", ""))
         try:
             sequence = int(seq_no)
@@ -1754,6 +1768,7 @@ class ChargePoint(cp):
                 seq_no,
                 transaction_info,
                 kwargs,
+                received_at,
             )
             if kwargs.get("id_token"):
                 # The reply cannot wait for the replay, and a response must
@@ -1938,6 +1953,9 @@ class ChargePoint(cp):
             state = transaction_info["charging_state"]
             evse_status_v16 = self._charging_state_v16(state)
             if evse_status_v16:
+                if state != ChargingStateEnumType.charging and not offline:
+                    if current := self._transaction_meter_values.get(global_idx):
+                        current.clear_samples()
                 if state == ChargingStateEnumType.idle:
                     # Idle means no session, not an empty connector, so its
                     # Available must not reach the connector. Nor may the
@@ -2003,6 +2021,25 @@ class ChargePoint(cp):
             previous_seen = self._tx_last_seen.get(global_idx)
             if previous_seen is None or t > previous_seen:
                 self._tx_last_seen[global_idx] = t
+
+        # Standalone MeterValues have no transaction ID in 2.0.1. Only
+        # associate online TransactionEvent samples after ordering, mapping
+        # and adoption. Never use the sensor path's fallback to EVSE 1.
+        if (
+            meter_values
+            and not offline
+            and applies_to_current_transaction
+            and not is_ended
+            and transaction_info.get("transaction_id")
+            and (kwargs.get("evse") or {}).get("id") is not None
+            and self._global_to_evse.get(global_idx) == (evse_id, evse_conn_id)
+        ):
+            self._record_transaction_meter_values(
+                global_idx,
+                tx_id,
+                meter_values,
+                received_at=received_at,
+            )
 
         if offline and applies_to_current_transaction:
             _LOGGER.debug(
