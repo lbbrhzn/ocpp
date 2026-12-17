@@ -298,8 +298,8 @@ async def test_silent_read_releases_command(station, version, command):
     calls = []
 
     async def send(message):
-        _, key, action, _ = json.loads(message)
-        calls.append((key, action))
+        _, key, action, payload = json.loads(message)
+        calls.append((key, action, payload))
         if action == "GetCompositeSchedule":
             sent.set()
             return
@@ -320,7 +320,22 @@ async def test_silent_read_releases_command(station, version, command):
         with pytest.raises(HomeAssistantError, match="timed out"):
             await lookup
         assert await pending
-    assert [action for _, action in calls] == ["GetCompositeSchedule", command]
+    assert [action for _, action, _ in calls] == ["GetCompositeSchedule", command]
+    payload = calls[1][2]
+    if command != "SetChargingProfile":
+        assert payload["transactionId"] == (42 if version is V16 else "42")
+    elif version is V16:
+        assert payload["connectorId"] == 0
+        assert (
+            payload["csChargingProfiles"]["chargingProfilePurpose"]
+            == "ChargePointMaxProfile"
+        )
+    else:
+        assert payload["evseId"] == 0
+        assert (
+            payload["chargingProfile"]["chargingProfilePurpose"]
+            == "ChargingStationMaxProfile"
+        )
     assert cp._response_timeout == original_timeout
 
 
