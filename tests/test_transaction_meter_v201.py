@@ -179,3 +179,78 @@ async def test_suspended_transaction(hass):
     )
     _event(cp, 4)
     assert cp.get_transaction_meter_values(1)["status"] == "available"
+
+
+async def test_reconnect_preserves_suspension(hass):
+    """An update without charging state is not evidence of resumption."""
+    cp = _mk_cp(hass)
+    _event(cp, 0, kind="Started")
+    previous = cp.get_transaction_meter_values(1)
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:01Z",
+        "ChargingStateChanged",
+        1,
+        {"transaction_id": "T", "charging_state": "SuspendedEV"},
+        evse={"id": 1},
+    )
+    cp._reset_protocol_generation_state()
+    _event(cp, 2)
+    result = cp.get_transaction_meter_values(1)
+    assert result["status"] == "no_matching_sample"
+    assert result["session_key"] != previous["session_key"]
+    assert not result["start_observed"]
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:03Z",
+        "ChargingStateChanged",
+        3,
+        {"transaction_id": "T", "charging_state": "Charging"},
+        evse={"id": 1},
+    )
+    _event(cp, 4)
+    assert cp.get_transaction_meter_values(1)["status"] == "available"
+
+
+def _two_active_evses(hass):
+    """Start an independent transaction on each EVSE."""
+    cp = _mk_cp(hass)
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._global_to_evse.clear()
+    cp._evse_to_global.clear()
+    cp._build_connector_map()
+    _event(cp, 0, tx="A", evse=1, kind="Started")
+    _event(cp, 0, tx="B", evse=2, kind="Started")
+    return cp
+
+
+@pytest.mark.parametrize("kind", ["Updated", "Ended"])
+async def test_missing_evse_does_not_change_other_transaction(hass, kind):
+    """A station may omit EVSE details when reporting a known transaction."""
+    cp = _two_active_evses(hass)
+    a, b = (cp.get_transaction_meter_values(n) for n in (1, 2))
+    assert a["transaction_id"] == "A" and b["transaction_id"] == "B"
+    _event(cp, 1, tx="unknown", evse=None)
+    assert cp.get_transaction_meter_values(1) == a
+    assert cp.get_transaction_meter_values(2) == b
+    _event(cp, 2, tx="B", evse=None, kind=kind)
+    assert cp.get_transaction_meter_values(1) == a
+    if kind == "Ended":
+        assert cp.get_transaction_meter_values(2)["status"] == "no_transaction"
+    else:
+        assert cp.get_transaction_meter_values(2) == b
+
+
+async def test_missing_evse_suspends_only_the_matching_transaction(hass):
+    """Use a unique transaction match for a state change, never EVSE 1 by default."""
+    cp = _two_active_evses(hass)
+    first = cp.get_transaction_meter_values(1)
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:01Z",
+        "ChargingStateChanged",
+        1,
+        {"transaction_id": "B", "charging_state": "SuspendedEV"},
+    )
+    assert cp.get_transaction_meter_values(1) == first
+    assert cp.get_transaction_meter_values(2)["status"] == "no_matching_sample"

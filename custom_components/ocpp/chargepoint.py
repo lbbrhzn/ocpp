@@ -1211,7 +1211,17 @@ class ChargePoint(cp):
         Protocol ordering guards therefore survive it and are reset only by a
         subsequent BootNotification.
         """
-        self._transaction_meter_values.clear()
+        # No sample or start evidence crosses sockets. A continuing
+        # transaction still owns its suspension and replay cutoff.
+        self._transaction_meter_values = {
+            connector: TransactionMeterValues(
+                previous.transaction_id,
+                suspended=previous.suspended,
+                latest=previous.latest,
+            )
+            for connector, previous in self._transaction_meter_values.items()
+            if self.session_transaction_id(connector) == previous.transaction_id
+        }
 
     def _report_transaction_start(
         self, connector_id: int, transaction_id: int | str, target=None

@@ -174,7 +174,9 @@ This action reads memory in Home Assistant. It sends no OCPP request.
 Supply the Home Assistant charger ID or OCPP ID in `devid`. The positive
 `conn_id` defaults to 1 and uses Home Assistant's connector numbering.
 A station-wide query (`0`) is invalid. An unknown or unavailable charger
-raises an action error.
+raises an action error. A configured Home Assistant charger ID remains
+reserved while its charger is offline, even if another charger uses the
+same text as its raw OCPP ID.
 
 | Status | Meaning |
 | --- | --- |
@@ -218,7 +220,11 @@ matching transaction ID in `MeterValues`. On 2.0.1 only online `TransactionEvent
 an identifiable EVSE and connector qualify. Standalone 2.0.1 `MeterValues`
 cannot identify the transaction. An explicit non-charging state suppresses
 2.0.1 readings until the charger reports `Charging` again. Closing samples
-are excluded.
+are excluded. A reconnect clears the readings and changes the session key.
+For a continuing transaction the timestamp cutoff and any known suspension
+survive the reconnect. On stations with multiple connectors, events without
+an EVSE can update a uniquely identified ongoing transaction but cannot
+supply new readings to this action.
 
 **Test coverage:** This action has been tested with simulated OCPP 1.6 and
 2.0.1 messages. No physical OCPP 2.0.1 charger was available for validation.

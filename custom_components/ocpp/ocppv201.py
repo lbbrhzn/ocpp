@@ -1778,6 +1778,26 @@ class ChargePoint(cp):
                     "status": AuthorizationStatusEnumType.accepted
                 }
             return response
+        # Resolve an omitted EVSE before changing transaction state, including
+        # end and suspension hooks. Never publish unattributed meter data.
+        if (kwargs.get("evse") or {}).get("id") is None:
+            matches = [
+                pair
+                for index, pair in self._global_to_evse.items()
+                if tx_id and self.session_transaction_id(index) == tx_id
+            ]
+            if len(matches) == 1:
+                evse_id, raw_connector = matches[0]
+            elif (
+                len(self._global_to_evse) > 1
+                or self._total_connectors() > 1
+                or int(self.settings.num_connectors or 0) > 1
+            ):
+                if kwargs.get("id_token"):
+                    response.id_token_info = {
+                        "status": AuthorizationStatusEnumType.accepted
+                    }
+                return response
         if raw_connector is None:
             connector_count = 0
             if self._inventory is not None and 0 < evse_id <= len(

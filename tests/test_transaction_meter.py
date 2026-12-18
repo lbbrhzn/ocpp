@@ -289,3 +289,44 @@ async def test_invalid_duplicate(meter, split):
     cp.on_meter_values(1, groups, transaction_id=tx)
     cp.on_meter_values(1, [_group(stamp)], transaction_id=tx)
     assert (await read())["status"] == "no_matching_sample"
+
+
+async def test_offline_alias_cannot_select_another_charger(hass, meter):
+    """A configured HA name remains reserved while its owner is offline."""
+    cp, read = meter
+    hass.config_entries.async_update_entry(
+        cp.entry,
+        data={
+            **cp.entry.data,
+            "cpids": [{"offline": {"cpid": cp.id}}, {cp.id: {"cpid": "garage"}}],
+        },
+    )
+    cp.on_start_transaction(1, "tag", 0)
+    assert (await read())["start_observed"]
+    with pytest.raises(HomeAssistantError):
+        await read(devid=cp.id)
+    owner = _mk_cp(hass, entry=cp.entry)
+    await _settle(hass, owner)
+    central = hass.data[DOMAIN][cp.entry.entry_id]
+    central.cpids[cp.id] = "offline"
+    central.charge_points["offline"] = owner
+    assert (await read(devid=cp.id))["status"] == "no_transaction"
+
+
+async def test_reconnect_keeps_rejected_timestamp(meter):
+    """A pause reading cannot be made fresh by retrying it on a new socket."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    before = await read()
+    cp.on_status_notification(1, "NoError", "SuspendedEV")
+    group = _group(datetime.now(UTC).isoformat())
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    cp._reset_protocol_generation_state()
+    cp.on_status_notification(1, "NoError", "Charging")
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    after = await read()
+    assert after["status"] == "no_matching_sample"
+    assert after["session_key"] != before["session_key"]
+    assert not after["start_observed"]
+    cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
+    assert (await read())["status"] == "available"

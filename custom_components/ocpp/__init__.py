@@ -215,7 +215,26 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         return await _route("handle_get_configuration", call)
 
     async def _route_transaction_meter(call: ServiceCall) -> ServiceResponse:
-        return await _route("handle_transaction_meter", call)
+        devid = call.data["devid"]
+        # Live maps are populated as chargers connect. A configured HA name
+        # must not silently become another charger's raw ID during startup.
+        configured = [
+            (entry.entry_id, raw_id)
+            for entry in hass.config_entries.async_entries(DOMAIN)
+            for group in entry.data.get(CONF_CPIDS, [])
+            for raw_id, settings in group.items()
+            if settings.get(CONF_CPID) == devid
+        ]
+        cs = _resolve_central_system(hass, devid)
+        if configured and configured != [(cs.entry.entry_id, cs.cpids.get(devid))]:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="ambiguous_devid"
+                if len(configured) > 1
+                else "not_found",
+                translation_placeholders={"message": devid},
+            )
+        return await cs.handle_transaction_meter(call)
 
     async def _route_get_composite_schedule(call: ServiceCall) -> ServiceResponse:
         return await _route("handle_get_composite_schedule", call)
