@@ -224,7 +224,14 @@ are excluded. A reconnect clears the readings and changes the session key.
 For a continuing transaction the timestamp cutoff and any known suspension
 survive the reconnect. On stations with multiple connectors, events without
 an EVSE can update a uniquely identified ongoing transaction but cannot
-supply new readings to this action.
+supply new readings to this action. After a charger reboot the displayed
+ID alone cannot establish connector ownership. A transaction with an
+unknown target cannot be stopped through a specific connector until
+the charger supplies sufficient information. When only the connector
+number is missing, a unique current transaction on that EVSE can still
+be identified. A connector fault clears the current readings. An offline
+pause also suppresses readings for a continuing transaction until the
+charger reports charging again.
 
 **Test coverage:** This action has been tested with simulated OCPP 1.6 and
 2.0.1 messages. No physical OCPP 2.0.1 charger was available for validation.

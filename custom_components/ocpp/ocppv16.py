@@ -7,6 +7,7 @@ import logging
 import math
 
 import time
+from typing import cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -45,6 +46,7 @@ from ocpp.v16.enums import (
 )
 
 from .chargepoint import (
+    Metric,
     OcppVersion,
     MeasurandValue,
     SetVariableResult,
@@ -1668,14 +1670,13 @@ class ChargePoint(cp):
 
     def _meter_session_start(self, connector_id: int) -> float | None:
         """Exclude estimated starts based on first sighting after a restart."""
-        if self._metrics[(connector_id, csess.session_time)].extra_attr.get(
-            "start_time_estimated"
-        ):
+        metric = cast(Metric, self._metrics[(connector_id, csess.session_time)])
+        if metric.extra_attr.get("start_time_estimated"):
             return None
         return self._tx_started_at.get(connector_id)
 
     @on(Action.meter_values)
-    def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
+    def on_meter_values(self, connector_id: int, meter_value: list[dict], **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
 
         received_at = time.time()
@@ -1877,10 +1878,8 @@ class ChargePoint(cp):
         if tx_has_id and transaction_matches and not tx_ended:
             started_at = self._ensure_session_start(connector_id, transaction_id)
             session = self._meter_session(connector_id, str(transaction_id))
-            session.suspended = (
-                self._metrics[(connector_id, cstat.status_connector)].value
-                != ChargePointStatus.charging.value
-            )
+            status = cast(Metric, self._metrics[(connector_id, cstat.status_connector)])
+            session.suspended = status.value != ChargePointStatus.charging.value
             self._record_transaction_meter_values(
                 connector_id,
                 transaction_id,

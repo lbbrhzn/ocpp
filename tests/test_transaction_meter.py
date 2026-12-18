@@ -350,3 +350,26 @@ async def test_adopted_session_rejects_foreign_and_malformed_data(hass):
     group["sampled_value"].append(None)
     cp._record_transaction_meter_values(1, "current", [group], received_at=received)
     assert cp.get_transaction_meter_values(1) == initial
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"value": "nan"},
+        {"value": "oops"},
+        {"value": True},
+        {"value": "22", "format": "SignedData"},
+        {"value": "1", "context": "Transaction.End"},
+        {"value": "2", "unit_of_measure": "W"},
+    ],
+)
+def test_bad_sample_invalidates_timestamp(bad):
+    """Each invalid sample alone invalidates its group and later duplicates."""
+    cache = TransactionMeterValues("tx")
+    timestamp = "2025-01-01T00:00:00Z"
+    group = _group(timestamp)
+    group["sampled_value"].append(bad)
+    cache.record([group], 1735689601, None)
+    assert cache.meter_values == []
+    cache.record([_group(timestamp)], 1735689602, None)
+    assert cache.meter_values == []

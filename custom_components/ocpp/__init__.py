@@ -1,6 +1,8 @@
 """Custom integration for Chargers that support the Open Charge Point Protocol."""
 
+from functools import partial
 import logging
+from typing import TYPE_CHECKING, cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
@@ -88,6 +90,9 @@ from .const import (
     FOUND_CONNECTORS,
     PLATFORMS,
 )
+
+if TYPE_CHECKING:
+    from homeassistant.helpers.typing import VolSchemaType
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -191,6 +196,35 @@ def _resolve_central_system(hass: HomeAssistant, devid: str):
     )
 
 
+async def _route_transaction_meter(
+    hass: HomeAssistant, call: ServiceCall
+) -> ServiceResponse:
+    """Read from the one configured charger named by the caller."""
+    cs = _resolve_meter_system(hass, call.data["devid"])
+    return await cs.handle_transaction_meter(call)
+
+
+def _resolve_meter_system(hass: HomeAssistant, devid: str) -> CentralSystem:
+    """Check configured aliases as well as connected chargers."""
+    # Live maps are populated as chargers connect. A configured HA name
+    # must not silently become another charger's raw ID during startup.
+    configured = [
+        (entry.entry_id, raw_id)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        for group in entry.data.get(CONF_CPIDS, [])
+        for raw_id, settings in group.items()
+        if settings.get(CONF_CPID) == devid
+    ]
+    cs = _resolve_central_system(hass, devid)
+    if configured and configured != [(cs.entry.entry_id, cs.cpids.get(devid))]:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="ambiguous_devid" if len(configured) > 1 else "not_found",
+            translation_placeholders={"message": devid},
+        )
+    return cs
+
+
 def _register_domain_services(hass: HomeAssistant) -> list[str]:
     """Register global domain services that route to the correct CentralSystem.
 
@@ -213,28 +247,6 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
 
     async def _route_get_configuration(call: ServiceCall) -> ServiceResponse:
         return await _route("handle_get_configuration", call)
-
-    async def _route_transaction_meter(call: ServiceCall) -> ServiceResponse:
-        devid = call.data["devid"]
-        # Live maps are populated as chargers connect. A configured HA name
-        # must not silently become another charger's raw ID during startup.
-        configured = [
-            (entry.entry_id, raw_id)
-            for entry in hass.config_entries.async_entries(DOMAIN)
-            for group in entry.data.get(CONF_CPIDS, [])
-            for raw_id, settings in group.items()
-            if settings.get(CONF_CPID) == devid
-        ]
-        cs = _resolve_central_system(hass, devid)
-        if configured and configured != [(cs.entry.entry_id, cs.cpids.get(devid))]:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="ambiguous_devid"
-                if len(configured) > 1
-                else "not_found",
-                translation_placeholders={"message": devid},
-            )
-        return await cs.handle_transaction_meter(call)
 
     async def _route_get_composite_schedule(call: ServiceCall) -> ServiceResponse:
         return await _route("handle_get_composite_schedule", call)
@@ -291,8 +303,9 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
     hass.services.async_register(
         DOMAIN,
         csvcs.service_get_transaction_meter_values,
-        _route_transaction_meter,
-        TRANSACTION_METER_SCHEMA,
+        partial(_route_transaction_meter, hass),
+        # HA also accepts the Voluptuous schemas used by older releases.
+        cast("VolSchemaType", TRANSACTION_METER_SCHEMA),
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(

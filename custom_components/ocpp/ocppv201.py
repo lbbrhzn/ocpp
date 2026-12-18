@@ -145,6 +145,8 @@ class ChargePoint(cp):
         self._connector_status = []
         self._evse_status_v16: dict[int, ChargePointStatusv16] = {}
         self._tx_event_state: dict[str, dict[str, Any]] = {}
+        # A backlog without a connector must not evict mapped replay guards.
+        self._unmapped_events: dict[str, dict[str, Any]] = {}
 
     def _reset_protocol_generation_state(self) -> None:
         """Demote buffered events at a websocket connection boundary."""
@@ -413,6 +415,8 @@ class ChargePoint(cp):
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
         if translated == ChargePointStatusv16.faulted:
             self._zero_flow_measurands(global_idx)
+            if tx := self.session_transaction_id(global_idx):
+                self._meter_session(global_idx, tx).suspended = True
 
         evse_status = self._aggregate_evse_status(evse_id)
         if evse_status is not None:
@@ -430,20 +434,8 @@ class ChargePoint(cp):
                 self._report_evse_status(evse_id, aggregate)
 
     def _drain_pending_status_notifications(self):
-        """Apply and clear buffered status notifications, then notify HA.
-
-        The HA update must be scheduled here rather than left to
-        _apply_status_notification: that only schedules one via
-        _report_evse_status, which is skipped while any connector in the EVSE
-        still has no known status, so a drained entry could change a metric
-        without the sensor ever refreshing.
-        """
-        pending = self._pending_status_notifications
-        self._pending_status_notifications = []
-        for t, st, evse_id, conn_id in pending:
-            self._apply_status_notification(t, st, evse_id, conn_id)
-        if pending:
-            self.hass.async_create_task(self.update(self.settings.cpid))
+        """Drain both message types together to retain their arrival order."""
+        self._drain_pending_transaction_events()
 
     def _flush_pending_status_notifications(self):
         """Flush buffered status notifications when the map is ready."""
@@ -484,6 +476,9 @@ class ChargePoint(cp):
             for key in ("evse", "offline", "meter_value", "id_token")
             if key in kwargs
         }
+        # Statuses and transactions have independent retention policies.
+        # Record the position in the status queue, not the charger's clock.
+        buffered_kwargs["_status_count"] = len(self._pending_status_notifications)
         buffered_kwargs["_received_at"] = received_at
         self._pending_transaction_events.append(
             (
@@ -500,17 +495,26 @@ class ChargePoint(cp):
 
     def _drain_pending_transaction_events(self) -> None:
         """Replay buffered events after inventory settles, even without a map."""
+        statuses = self._pending_status_notifications
+        self._pending_status_notifications = []
+        applied = 0
         pending = self._pending_transaction_events
         self._pending_transaction_events = []
         self._pending_transaction_overflow_logged = False
         self._replaying_transaction_events = True
         try:
             for args, kwargs in pending:
+                stop = kwargs.pop("_status_count")
+                for status in statuses[applied:stop]:
+                    self._apply_status_notification(*status)
+                applied = stop
                 kwargs["_from_pending_transaction_event"] = True
                 self.on_transaction_event(*args, **kwargs)
+            for status in statuses[applied:]:
+                self._apply_status_notification(*status)
         finally:
             self._replaying_transaction_events = False
-        if pending:
+        if pending or statuses:
             # One refresh for the whole replay; the events themselves are
             # kept from scheduling their own.
             self.hass.async_create_task(self.update(self.settings.cpid))
@@ -531,7 +535,6 @@ class ChargePoint(cp):
         self._inventory_mapping_pending = False
         if self._inventory:
             self._build_connector_map()
-        self._drain_pending_status_notifications()
         self._drain_pending_transaction_events()
 
     def _total_connectors(self) -> int:
@@ -1310,6 +1313,7 @@ class ChargePoint(cp):
         # a boot. Ordering history from the preceding charger generation must
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
+        self._unmapped_events.clear()
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
             transaction = self._metrics.get((connector_id, csess.transaction_id))
@@ -1726,11 +1730,33 @@ class ChargePoint(cp):
                     ):
                         self._metrics[(global_idx, measurand)].value = 0
 
+    def _transaction_owner(self, tx_id: str, evse: int | None):
+        """Only evidence since boot may bind a partial address to a live ID."""
+        matches = [
+            pair
+            for index, pair in self._global_to_evse.items()
+            if index in self._tx_last_seen
+            and (evse is None or pair[0] == evse)
+            and self.session_transaction_id(index) == tx_id
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _remember_unmapped(self, tx_id, sequence, event_type, info):
+        """Keep ordering and pause evidence without choosing a connector."""
+        if not self._advance_transaction_event(
+            tx_id, sequence, event_type, mapped=False
+        ):
+            return False
+        if "charging_state" in info:
+            record = self._tx_event_state.get(tx_id) or self._unmapped_events[tx_id]
+            record["paused"] = info["charging_state"] != ChargingStateEnumType.charging
+        return True
+
     def _advance_transaction_event(
-        self, tx_id: str, sequence: int, event_type: str
+        self, tx_id: str, sequence: int, event_type: str, *, mapped: bool = True
     ) -> bool:
         """Track transaction ordering independently of connector attribution."""
-        previous = self._tx_event_state.get(tx_id)
+        previous = self._tx_event_state.get(tx_id) or self._unmapped_events.get(tx_id)
         if previous and (sequence <= previous["seq"] or previous["ended"]):
             _LOGGER.debug(
                 "%s: ignored stale TransactionEvent tx=%s seq=%s (last=%s ended=%s)",
@@ -1741,6 +1767,18 @@ class ChargePoint(cp):
                 previous["ended"],
             )
             return False
+        record = {
+            **(previous or {}),
+            "seq": sequence,
+            "ended": event_type == TransactionEventEnumType.ended.value,
+        }
+        if not mapped and tx_id not in self._tx_event_state:
+            if previous is None and len(self._unmapped_events) >= 1024:
+                self._unmapped_events.pop(next(iter(self._unmapped_events)))
+            self._unmapped_events[tx_id] = record
+            return True
+
+        self._unmapped_events.pop(tx_id, None)
         if tx_id not in self._tx_event_state and len(self._tx_event_state) >= 1024:
             ended = next(
                 (key for key, state in self._tx_event_state.items() if state["ended"]),
@@ -1756,11 +1794,88 @@ class ChargePoint(cp):
                 self._tx_event_state.pop(next(iter(self._tx_event_state)))
             else:
                 self._tx_event_state.pop(ended)
-        self._tx_event_state[tx_id] = {
-            "seq": sequence,
-            "ended": event_type == TransactionEventEnumType.ended.value,
-        }
+        self._tx_event_state[tx_id] = record
         return True
+
+    def _connector_count_for_event(self, evse_id: int) -> int:
+        """Resolve omitted connector IDs only against known topology."""
+        if self._inventory is not None and 0 < evse_id <= len(
+            self._inventory.connector_count
+        ):
+            count = int(self._inventory.connector_count[evse_id - 1] or 0)
+            if count:
+                return count
+        configured = int(self.settings.num_connectors or 0)
+        if configured == 1:
+            return 1
+        if len(self._evse_to_global) < configured:
+            return 0
+        return sum(mapped == evse_id for mapped, _ in self._evse_to_global)
+
+    def _report_unattributed_state(self, evse_id, info):
+        """Keep known EVSE status even when a connector cannot be selected."""
+        state = self._charging_state_v16(info.get("charging_state"))
+        if state and evse_id > 0:
+            self._report_evse_status(evse_id, state)
+
+    def _transaction_target(
+        self,
+        tx_id,
+        sequence,
+        event_type,
+        transaction_info,
+        explicit_evse,
+        evse_id,
+        raw_connector,
+    ) -> tuple[int, int] | None:
+        """Resolve a partial address without guessing on multi-connector stations."""
+        if not explicit_evse or raw_connector is None:
+            owner = self._transaction_owner(tx_id, evse_id if explicit_evse else None)
+            if owner:
+                evse_id, raw_connector = owner
+            elif not explicit_evse and (
+                len(self._global_to_evse) > 1
+                or self._total_connectors() > 1
+                or int(self.settings.num_connectors or 0) > 1
+            ):
+                self._remember_unmapped(tx_id, sequence, event_type, transaction_info)
+                return None
+        if raw_connector is None:
+            connector_count = self._connector_count_for_event(evse_id)
+            if connector_count == 1:
+                evse_conn_id = 1
+            else:
+                _LOGGER.warning(
+                    "%s: TransactionEvent tx=%s omitted connectorId for EVSE %s "
+                    "with %s known connectors; connector state was not attributed",
+                    self.id,
+                    tx_id,
+                    evse_id,
+                    connector_count or "an unknown number of",
+                )
+                if not self._remember_unmapped(
+                    tx_id, sequence, event_type, transaction_info
+                ):
+                    return None
+                self._report_unattributed_state(evse_id, transaction_info)
+                return None
+        else:
+            try:
+                evse_conn_id = int(raw_connector)
+            except (TypeError, ValueError):
+                evse_conn_id = 0
+
+        if evse_id < 1 or evse_conn_id < 1:
+            _LOGGER.debug(
+                "Ignoring connector-scoped data from a TransactionEvent with "
+                "a malformed pair (evse_id=%s, connector_id=%s)",
+                evse_id,
+                evse_conn_id,
+            )
+            self._report_unattributed_state(evse_id, transaction_info)
+            return None
+
+        return evse_id, evse_conn_id
 
     @on(Action.transaction_event)
     def on_transaction_event(
@@ -1774,6 +1889,11 @@ class ChargePoint(cp):
     ):
         """Apply only advancing, online events to live connector state."""
         response = call_result.TransactionEvent()
+        id_token = kwargs.get("id_token")
+        if id_token:
+            # Even buffered, invalid and stale events need a token reply.
+            # Updating the displayed tag still requires an accepted event.
+            response.id_token_info = {"status": AuthorizationStatusEnumType.accepted}
         from_pending = bool(kwargs.pop("_from_pending_transaction_event", False))
         # Replaying a buffered message must not refresh its receipt time.
         received_at = (
@@ -1806,97 +1926,20 @@ class ChargePoint(cp):
                 kwargs,
                 received_at,
             )
-            if kwargs.get("id_token"):
-                # The reply cannot wait for the replay, and a response must
-                # carry idTokenInfo whenever the request carried an idToken.
-                # The live path always answers Accepted; answer the same here.
-                response.id_token_info = {
-                    "status": AuthorizationStatusEnumType.accepted
-                }
             return response
-        # Resolve an omitted EVSE before changing transaction state, including
-        # end and suspension hooks. Never publish unattributed meter data.
-        if (kwargs.get("evse") or {}).get("id") is None:
-            matches = [
-                pair
-                for index, pair in self._global_to_evse.items()
-                if tx_id and self.session_transaction_id(index) == tx_id
-            ]
-            if len(matches) == 1:
-                evse_id, raw_connector = matches[0]
-            elif (
-                len(self._global_to_evse) > 1
-                or self._total_connectors() > 1
-                or int(self.settings.num_connectors or 0) > 1
-            ):
-                # An older Started replay must not displace a live session.
-                self._advance_transaction_event(tx_id, sequence, event_type)
-                if kwargs.get("id_token"):
-                    response.id_token_info = {
-                        "status": AuthorizationStatusEnumType.accepted
-                    }
-                return response
-        if raw_connector is None:
-            connector_count = 0
-            if self._inventory is not None and 0 < evse_id <= len(
-                self._inventory.connector_count
-            ):
-                connector_count = int(self._inventory.connector_count[evse_id - 1] or 0)
-            if connector_count:
-                pass
-            elif int(self.settings.num_connectors or 0) == 1:
-                # No report yet, or one that names no connector for this
-                # EVSE: the configured total of one connector, which is also
-                # what the charger is exposed as, still makes the omitted
-                # connector id unambiguous.
-                connector_count = 1
-            elif len(self._evse_to_global) >= int(self.settings.num_connectors or 0):
-                # Once the existing map covers the configured topology it is
-                # also usable as an early-inventory source of ambiguity.
-                connector_count = len(
-                    {
-                        connector
-                        for mapped_evse, connector in self._evse_to_global
-                        if mapped_evse == evse_id
-                    }
-                )
-            if connector_count == 1:
-                evse_conn_id = 1
-            else:
-                _LOGGER.warning(
-                    "%s: TransactionEvent tx=%s omitted connectorId for EVSE %s "
-                    "with %s known connectors; connector state was not attributed",
-                    self.id,
-                    tx_id,
-                    evse_id,
-                    connector_count or "an unknown number of",
-                )
-                station_v16 = self._charging_state_v16(
-                    transaction_info.get("charging_state")
-                )
-                if station_v16 and evse_id > 0:
-                    self._report_evse_status(evse_id, station_v16)
-                return response
-        else:
-            try:
-                evse_conn_id = int(raw_connector)
-            except (TypeError, ValueError):
-                evse_conn_id = 0
-
-        if evse_id < 1 or evse_conn_id < 1:
-            _LOGGER.debug(
-                "Ignoring connector-scoped data from a TransactionEvent with "
-                "a malformed pair (evse_id=%s, connector_id=%s)",
-                evse_id,
-                evse_conn_id,
-            )
-            station_v16 = self._charging_state_v16(
-                transaction_info.get("charging_state")
-            )
-            if station_v16 and evse_id > 0:
-                self._report_evse_status(evse_id, station_v16)
+        explicit_evse = (kwargs.get("evse") or {}).get("id") is not None
+        target = self._transaction_target(
+            tx_id,
+            sequence,
+            event_type,
+            transaction_info,
+            explicit_evse,
+            evse_id,
+            raw_connector,
+        )
+        if target is None:
             return response
-
+        evse_id, evse_conn_id = target
         if not self._advance_transaction_event(tx_id, sequence, event_type):
             return response
 
@@ -2006,12 +2049,9 @@ class ChargePoint(cp):
                         evse_id, evse_status_v16, connector_id=evse_conn_id
                     )
 
-        id_token = kwargs.get("id_token")
-        if id_token:
-            response.id_token_info = {"status": AuthorizationStatusEnumType.accepted}
-            if applies_to_current_transaction:
-                id_tag_string: str = id_token["type"] + ":" + id_token["id_token"]
-                self._metrics[(global_idx, cstat.id_tag)].value = id_tag_string
+        if id_token and applies_to_current_transaction:
+            id_tag_string: str = id_token["type"] + ":" + id_token["id_token"]
+            self._metrics[(global_idx, cstat.id_tag)].value = id_tag_string
 
         if is_started and applies_to_current_transaction:
             self._tx_start_time[global_idx] = t
@@ -2049,19 +2089,19 @@ class ChargePoint(cp):
             if previous_seen is None or t > previous_seen:
                 self._tx_last_seen[global_idx] = t
 
-        if (
-            not offline
-            and applies_to_current_transaction
-            and not is_ended
-            and tx_id
-            and "charging_state" in transaction_info
-        ):
-            session = self._meter_session(global_idx, str(tx_id))
-            session.suspended = (
-                transaction_info["charging_state"] != ChargingStateEnumType.charging
-            )
-            if session.suspended:
-                session.clear_samples()
+        if applies_to_current_transaction and not is_ended and tx_id:
+            # Only online samples qualify, but an offline update can carry
+            # the latest charging state of the continuing transaction.
+            paused = self._tx_event_state[tx_id].pop("paused", None)
+            if "charging_state" in transaction_info:
+                paused = (
+                    transaction_info["charging_state"] != ChargingStateEnumType.charging
+                )
+            if paused is not None:
+                session = self._meter_session(global_idx, tx_id)
+                session.suspended = paused
+                if paused:
+                    session.clear_samples()
 
         # Standalone MeterValues have no transaction ID in 2.0.1. Only
         # associate online TransactionEvent samples after ordering, mapping
@@ -2072,7 +2112,7 @@ class ChargePoint(cp):
             and applies_to_current_transaction
             and not is_ended
             and transaction_info.get("transaction_id")
-            and (kwargs.get("evse") or {}).get("id") is not None
+            and explicit_evse
             and self._global_to_evse.get(global_idx) == (evse_id, evse_conn_id)
         ):
             self._record_transaction_meter_values(
