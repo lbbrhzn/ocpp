@@ -398,3 +398,125 @@ async def test_one_pending_read_per_charger(station):
     cp._connection.send = original_send
     assert (await read({"status": "Rejected"}))["status"] == "Rejected"
     assert len(frames) == 1
+
+
+@pytest.mark.parametrize("version", [V16, V201])
+@pytest.mark.parametrize("case", ["both", "cancel", "reconnect", "expiry"])
+async def test_unsent_schedule_yields_to_control(station, version, case):
+    """Queue the read first and observe the actual order at the transport."""
+    cp, read, _ = station(version)
+    cp._attr_supported_features = Profiles.SMART
+    if version is V16:
+        cp._active_tx[1] = 42
+        cp._rate_units = (True, True)
+        cp._max_stack_level = 2
+        stop_action = "RemoteStopTransaction"
+    else:
+        cp._metrics[(1, HAChargerSession.transaction_id)].value = "42"
+        cp._inventory = InventoryReport()
+        stop_action = "RequestStopTransaction"
+
+    queued = asyncio.Event()
+    release = asyncio.Event()
+    sent = asyncio.Event()
+    frames = []
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    async def send(message):
+        _, key, action, _ = json.loads(message)
+        frames.append(action)
+        if action == stop_action:
+            sent.set()
+            await release.wait()
+        status = "Rejected" if action == "GetCompositeSchedule" else "Accepted"
+        cp._response_queue.put_nowait(CallResult(key, {"status": status}))
+
+    cp._connection.send = send
+    cp._call_lock = ObservedLock()
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            lookup = asyncio.create_task(read(None, conn_id=0))
+            await queued.wait()
+            queued.clear()
+            stop = asyncio.create_task(cp.stop_transaction(connector_id=1))
+            await queued.wait()
+            if case == "both":
+                queued.clear()
+                limit = asyncio.create_task(
+                    cp.set_station_charge_rate(limit_amps=None, limit_watts=5500)
+                )
+                await queued.wait()
+            if case == "cancel":
+                stop.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await stop
+        if case == "cancel":
+            assert (await lookup)["status"] == "Rejected"
+            assert frames == ["GetCompositeSchedule"]
+            return
+        await sent.wait()
+        if case == "expiry":
+            await asyncio.wait({lookup}, timeout=2)
+        if case == "reconnect":
+            cp._connection = SimpleNamespace(**vars(cp._connection))
+        release.set()
+        assert await stop
+        if case == "both":
+            assert await limit
+            assert (await lookup)["status"] == "Rejected"
+            assert frames == [stop_action, "SetChargingProfile", "GetCompositeSchedule"]
+        else:
+            error = "connection" if case == "reconnect" else "timed out"
+            with pytest.raises(HomeAssistantError, match=error):
+                await lookup
+            assert frames == [stop_action]
+            assert (await read(None, conn_id=0))["status"] == "Rejected"
+
+
+@pytest.mark.parametrize("version", [V16, V201])
+async def test_control_validation_only_delays_its_own_schedule(
+    station, version, monkeypatch
+):
+    """Count a pending stop before it takes the lock, even if it is cancelled."""
+    import ocpp.charge_point as library
+
+    cp, read, frames = station(version)
+    _, other, _ = station(version, identity="CP2", name="driveway")
+    if version is V16:
+        cp._active_tx[1] = 42
+    else:
+        cp._inventory = InventoryReport()
+        cp._metrics[(1, HAChargerSession.transaction_id)].value = "42"
+    validating = asyncio.Event()
+    original = library.validate_payload
+
+    async def validate(message, *args, **kwargs):
+        if getattr(message, "action", None) in (
+            "RemoteStopTransaction",
+            "RequestStopTransaction",
+        ):
+            validating.set()
+            await asyncio.Event().wait()
+        return await original(message, *args, **kwargs)
+
+    monkeypatch.setattr(library, "validate_payload", validate)
+    async with asyncio.timeout(3):
+        stop = asyncio.create_task(cp.stop_transaction(connector_id=1))
+        try:
+            await validating.wait()
+            lookup = asyncio.create_task(read({"status": "Rejected"}, conn_id=0))
+            assert (await other({"status": "Rejected"}, conn_id=0))[
+                "status"
+            ] == "Rejected"
+            assert not frames
+        finally:
+            stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop
+        assert (await lookup)["status"] == "Rejected"
+        assert [action for action, _ in frames] == ["GetCompositeSchedule"]

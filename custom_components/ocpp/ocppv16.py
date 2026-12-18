@@ -1085,6 +1085,54 @@ class ChargePoint(cp):
             },
         )
 
+    def session_limit_check(self, connector_id: int) -> Callable[[], None]:
+        """Capture the connection and transaction before a limit can queue."""
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+        transaction = self.session_transaction_id(connector_id)
+        started = self._tx_started_at.get(connector_id)
+
+        def check() -> None:
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.status == STATE_UNAVAILABLE
+                or self.charger_generation != generation
+                or self._active_tx.get(connector_id)
+                not in (None, int(transaction or 0))
+                or self.session_transaction_id(connector_id) != transaction
+                # MeterValues can supply the first start time after a restart.
+                or (
+                    started is not None
+                    and self._tx_started_at.get(connector_id) != started
+                )
+                or self.transaction_is_unsafe(connector_id)
+            ):
+                raise HomeAssistantError(
+                    f"Session limit not sent: connection or transaction on "
+                    f"connector {connector_id} changed or is no longer safe"
+                )
+
+        return check
+
+    async def set_session_limit(self, connector_id: int, limit_amps: float) -> bool:
+        """Keep the original session across preparation and the OCPP call queue."""
+        # python-ocpp awaits _send in the calling task. Other calls on this
+        # charger, including replies to incoming messages, keep their own task.
+        task = asyncio.current_task()
+        self._send_checks[task] = self.session_limit_check(connector_id)
+        try:
+            return await super().set_session_limit(connector_id, limit_amps)
+        finally:
+            del self._send_checks[task]
+
+    async def _send(self, message):
+        """python-ocpp calls this under its call lock, after schema validation."""
+        if check := self._send_checks.get(asyncio.current_task()):
+            check()
+        await super()._send(message)
+
     async def prepare_session_limit(
         self,
         connector_id: int,
@@ -1451,12 +1499,6 @@ class ChargePoint(cp):
                 )
 
         return check
-
-    async def _send(self, message):
-        """Check under python-ocpp's call lock, after payload validation."""
-        if check := self._send_checks.get(asyncio.current_task()):
-            check()
-        await super()._send(message)
 
     async def stop_transaction(self, connector_id: int | None = None):
         """Request remote stop of current transaction.
