@@ -13,7 +13,7 @@ def _sample(raw: dict) -> dict | None:
         return None
     if raw.get("format", "Raw") != "Raw" or raw.get("context") == "Transaction.End":
         return None
-    unit = raw.get("unit_of_measure") or {}
+    unit = raw.get("unit_of_measure", {})
     if not isinstance(unit, dict) or isinstance(raw.get("value"), bool):
         return None
     try:

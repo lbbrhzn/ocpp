@@ -302,7 +302,8 @@ async def test_bad_id(hass, tx):
     assert cp.session_transaction_id(1) == "A"
 
 
-async def test_bad_unit(hass):
+@pytest.mark.parametrize("unit", ["W", [], {"unit": "W", "multiplier": "invalid"}])
+async def test_bad_unit(hass, unit):
     """Malformed unit data cannot leave a previous reading available."""
     cp = _mk_cp(hass)
     _event(cp, "A", 0, 0, "Started")
@@ -317,7 +318,7 @@ async def test_bad_unit(hass):
         meter_value=[
             {
                 "timestamp": timestamp,
-                "sampled_value": [{"value": 100, "unit_of_measure": "W"}],
+                "sampled_value": [{"value": 100, "unit_of_measure": unit}],
             }
         ],
     )
@@ -330,3 +331,154 @@ async def test_incomplete_token(hass):
     _event(cp, "A", 0, 0, "Started")
     _event(cp, "B", 0, 1, "Started", id_token={"type": "Local"})
     assert cp.session_transaction_id(1) == "A"
+
+
+async def test_partial_conflict(hass):
+    """Missing EVSE id must not override a conflicting connector number."""
+    cp = _station(hass, 2)
+    _event(cp, "A", 0, 0, "Started", (1, 2))
+    cp.on_transaction_event(
+        "Ended",
+        "2025-01-01T00:00:02Z",
+        "EVDeparted",
+        1,
+        {"transaction_id": "A"},
+        evse={"connector_id": 1},
+    )
+    assert cp.session_transaction_id(2) == "A"
+
+
+async def test_single_dynamic_evse(hass):
+    """A sole discovered EVSE need not be numbered one."""
+    cp = _mk_cp(hass)
+    cp._inventory = None
+    cp._inventory_mapping_pending = False
+    cp.settings.num_connectors = 1
+    cp._evse_to_global = {(2, 1): 1}
+    cp._global_to_evse = {1: (2, 1)}
+    _event(cp, "C", 1, 1, port=None)
+    assert cp.session_transaction_id(1) == "C"
+    assert cp._global_to_evse == {1: (2, 1)}
+
+
+@pytest.mark.parametrize("kind", ["unmapped", "offline", "neighbour"])
+async def test_other_connector_pressure(hass, kind):
+    """Bounded history on one connector must not let old events replace another."""
+    cp = _station(hass, 1, 1)
+    if kind == "unmapped":
+        _event(cp, "C", 1, 1, "Ended", None)
+    elif kind == "neighbour":
+        _event(cp, "C", 1, 1, "Ended")
+    _event(cp, "A", 0, 3, "Started")
+    _event(cp, "A", 5, 5)
+    before = cp.get_transaction_meter_values(1)
+    for i in range(1025):
+        if kind == "neighbour":
+            _event(cp, f"old{i}", 0, 1, "Started", (2, 1))
+            _event(cp, f"old{i}", 1, 2, "Ended", (2, 1))
+        elif kind == "unmapped":
+            _event(cp, f"old{i}", 1, 1, "Ended", None)
+        else:
+            _event(cp, f"old{i}", 1, 1, port=(2, 1), offline=True)
+    if kind == "offline":
+        _event(cp, "A", 4, 4, "Ended")
+    else:
+        _event(cp, "C", 0, 0, "Started")
+    assert cp.get_transaction_meter_values(1) == before
+
+
+async def test_boot_history_cannot_reclaim_id(hass):
+    """An old offline event is insufficient proof of ownership after boot."""
+    cp = _station(hass, 1, 1)
+    _event(cp, "T", 0, 0, "Started", (2, 1))
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 1, 1, port=(2, 1), offline=True)
+    _event(cp, "T", 0, 2, "Started")
+    assert cp.session_transaction_id(1) == "T"
+    assert not cp.session_transaction_id(2)
+
+
+async def test_stale_pair_does_not_allocate(hass):
+    """Reject before allocating a connector from stale historical data."""
+    cp = _mk_cp(hass)
+    cp._inventory = None
+    cp._inventory_mapping_pending = False
+    cp.settings.num_connectors = 2
+    cp._evse_to_global.clear()
+    cp._global_to_evse.clear()
+    _event(cp, "C", 5, 5, "Ended", None)
+    _event(cp, "C", 0, 0, "Started", (2, 1))
+    assert not cp._global_to_evse
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_fault_before_adoption(hass, buffered):
+    """Adopting a transaction does not cancel an outstanding fault."""
+    from unittest.mock import patch
+
+    cp = _mk_cp(hass)
+    if buffered:
+        cp._inventory = None
+        cp._global_to_evse.clear()
+        cp._evse_to_global.clear()
+        _event(cp, "A", 0, 0, state="Charging")
+    cp.on_status_notification("2025-01-01T00:00:01Z", "Faulted", 1, 1)
+    with patch("custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 1):
+        _event(cp, "A", 1, 2)
+    if buffered:
+        cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+        cp._settle_inventory_boundary()
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+    _event(cp, "A", 2, 3, state="Charging")
+    assert cp.get_transaction_meter_values(1)["status"] == "available"
+
+
+async def test_ambiguous_status_does_not_replace_active(hass):
+    """Unknown transactions cannot supersede the state of a live connector."""
+    cp = _station(hass, 2)
+    _event(cp, "A", 0, 3, "Started", state="Charging")
+    _event(cp, "B", 1, 1, port=(1,), state="SuspendedEV")
+    assert cp._evse_status_v16[1].value == "Charging"
+
+
+async def test_invalid_pair_status_is_ordered(hass):
+    """Protect EVSE-only state from out-of-order status on malformed pairs."""
+    cp = _mk_cp(hass)
+    _event(cp, "B", 5, 5, port=(1, 0), state="SuspendedEV")
+    _event(cp, "B", 4, 4, port=(1, 0), state="Charging")
+    assert cp._evse_status_v16[1].value == "SuspendedEV"
+
+
+async def test_live_records_are_not_evicted(hass):
+    """Refuse overflow when no inactive ordering record can be reclaimed."""
+    from unittest.mock import patch
+
+    cp = _station(hass, 1, 1)
+    _event(cp, "A", 0, 0, "Started")
+    with patch("custom_components.ocpp.ocppv201._MAX_ORDERING_RECORDS", 1):
+        _event(cp, "B", 0, 1, "Started", (2, 1))
+    assert cp.session_transaction_id(1) == "A"
+    assert not cp.session_transaction_id(2)
+
+
+async def test_elapsed_time_and_idle(hass):
+    """An advancing sequence may carry an older clock and an explicit idle state."""
+    from custom_components.ocpp.enums import HAChargerSession as session
+
+    cp = _mk_cp(hass)
+    _event(cp, "A", 0, 0, "Started", state="Charging")
+    for seq, minute in ((1, 2), (2, 1)):
+        cp.on_transaction_event(
+            "Updated",
+            f"2025-01-01T00:0{minute}:00Z",
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": "A"},
+            evse={"id": 1},
+        )
+        assert cp._metrics[(1, session.session_time)].value == 2
+    _event(cp, "A", 3, 5, state="Idle")
+    assert _connector_status(cp) not in ("Charging", "Available")
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"

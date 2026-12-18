@@ -2,7 +2,7 @@
 
 from functools import partial
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
@@ -14,7 +14,7 @@ from homeassistant.core import (
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import slugify
-from homeassistant.helpers.typing import ConfigType
+from homeassistant.helpers import typing as ha_typing
 from homeassistant.helpers import device_registry
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -91,9 +91,6 @@ from .const import (
     PLATFORMS,
 )
 
-if TYPE_CHECKING:
-    from homeassistant.helpers.typing import VolSchemaType
-
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
 # Key used to track domain-level services registered by this integration.
@@ -123,7 +120,7 @@ CONFIG_SCHEMA = vol.Schema(
 )
 
 
-async def async_setup(hass: HomeAssistant, config: ConfigType):
+async def async_setup(hass: HomeAssistant, config: ha_typing.ConfigType):
     """Read configuration from yaml."""
 
     ocpp_config = config.get(DOMAIN, {})
@@ -305,7 +302,7 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         csvcs.service_get_transaction_meter_values,
         partial(_route_transaction_meter, hass),
         # HA also accepts the Voluptuous schemas used by older releases.
-        cast("VolSchemaType", TRANSACTION_METER_SCHEMA),
+        cast("ha_typing.VolSchemaType", TRANSACTION_METER_SCHEMA),
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
