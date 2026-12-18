@@ -35,6 +35,8 @@ def _event(cp, tx, seq, second, kind="Updated", port=(1, 1), state=None, **kwarg
 
 def _station(hass, *counts):
     cp = _mk_cp(hass)
+    cp._evse_to_global.clear()
+    cp._global_to_evse.clear()
     cp._inventory = InventoryReport(
         evse_count=len(counts), connector_count=list(counts)
     )
@@ -175,3 +177,156 @@ async def test_interleaved_inventory_status(hass):
     cp._settle_inventory_boundary()
     assert cp.get_transaction_meter_values(1)["status"] == "available"
     assert _connector_status(cp) == "Charging"
+
+
+@pytest.mark.parametrize("kind", ["Ended", "Updated"])
+async def test_offline_history_pressure(hass, kind):
+    """Mapped offline history must not evict active or recently ended guards."""
+    cp = _mk_cp(hass)
+    _event(cp, "C", 0, 0, "Started")
+    _event(cp, "C", 1, 1, "Ended")
+    _event(cp, "A", 0, 2, "Started")
+    _event(cp, "A", 5, 5)
+    before = cp.get_transaction_meter_values(1)
+    for i in range(1025):
+        _event(cp, f"history{i}", 1, 1, kind, offline=True)
+    if kind == "Ended":
+        _event(cp, "C", 0, 0, "Started")
+    else:
+        _event(cp, "A", 4, 4, "Ended")
+    assert cp.get_transaction_meter_values(1) == before
+
+
+async def test_conflicting_address(hass):
+    """An event for another EVSE cannot consume the real owner's end."""
+    cp = _station(hass, 1, 2)
+    _event(cp, "T", 0, 0, "Started")
+    _event(cp, "T", 1, 1, "Ended", (2,))
+    assert cp.session_transaction_id(1) == "T"
+    _event(cp, "T", 2, 2, "Ended")
+    assert not cp.session_transaction_id(1)
+
+
+async def test_reused_id_retires_old_display(hass):
+    """A retained ID must no longer target another connector after reuse."""
+    cp = _station(hass, 1, 1)
+    _event(cp, "T", 0, 0, "Started", (2, 1))
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    assert cp.session_transaction_id(2) == "T"
+    _event(cp, "T", 0, 1, "Started")
+    assert not cp.session_transaction_id(2)
+    assert cp.session_transaction_id(1) == "T"
+
+
+async def test_retained_map(hass):
+    """A configured floor cannot override two discovered connectors on reboot."""
+    cp = _station(hass, 2)
+    cp.settings.num_connectors = 1
+    cp.post_connect_success = True
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 0, 0, "Started", (1,))
+    assert not cp.session_transaction_id(1)
+
+
+async def test_sole_evse(hass):
+    """A known EVSE may report charging without identifying a connector."""
+    cp = _station(hass, 2)
+    _event(cp, "B", 0, 0, "Started", None, "Charging")
+    assert not cp.session_transaction_id(1)
+    assert cp._evse_status_v16[1].value == "Charging"
+
+
+async def test_partial_offline_history(hass):
+    """An unrelated historical event must not change live station status."""
+    cp = _station(hass, 2)
+    _event(cp, "A", 0, 0, "Started", state="Charging")
+    _event(cp, "B", 1, 1, "Started", (1,), "SuspendedEV", offline=True)
+    assert cp._evse_status_v16[1].value == "Charging"
+
+
+async def test_stale_malformed_update(hass):
+    """A malformed replay may require a response but cannot publish a status."""
+    cp = _mk_cp(hass)
+    _event(cp, "A", 5, 5, state="SuspendedEV")
+    result = _event(
+        cp,
+        "A",
+        4,
+        4,
+        "Updated",
+        (1, 0),
+        "Charging",
+        id_token={"type": "Local", "id_token": "id"},
+    )
+    assert result.id_token_info == {"status": "Accepted"}
+    assert cp._evse_status_v16[1].value == "SuspendedEV"
+
+
+async def test_adopt_paused_status(hass):
+    """Transfer the actual pending state, not just a cache flag."""
+    cp = _station(hass, 1, 1)
+    _event(cp, "A", 0, 0, "Started", state="Charging")
+    _event(cp, "B", 1, 1, port=None, state="SuspendedEV")
+    _event(cp, "B", 2, 2)
+    assert _connector_status(cp) == "SuspendedEV"
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+async def test_buffer_eviction(hass):
+    """Dropping the oldest buffered event must not discard the only pause."""
+    from unittest.mock import patch
+
+    cp = _mk_cp(hass)
+    cp._inventory = None
+    cp._global_to_evse.clear()
+    cp._evse_to_global.clear()
+    with patch("custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 2):
+        _event(cp, "A", 0, 0, state="SuspendedEV")
+        _event(cp, "A", 1, 1)
+        _event(cp, "A", 2, 2)
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._settle_inventory_boundary()
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+@pytest.mark.parametrize("tx", ["", None])
+async def test_bad_id(hass, tx):
+    """Do not retire a real transaction in favour of a missing ID."""
+    cp = _mk_cp(hass)
+    _event(cp, "A", 0, 0, "Started")
+    _event(cp, tx, 0, 1, "Started")
+    assert cp.session_transaction_id(1) == "A"
+
+
+async def test_bad_unit(hass):
+    """Malformed unit data cannot leave a previous reading available."""
+    cp = _mk_cp(hass)
+    _event(cp, "A", 0, 0, "Started")
+    timestamp = "2025-01-01T00:00:02Z"
+    cp.on_transaction_event(
+        "Updated",
+        timestamp,
+        "MeterValuePeriodic",
+        1,
+        {"transaction_id": "A"},
+        evse={"id": 1},
+        meter_value=[
+            {
+                "timestamp": timestamp,
+                "sampled_value": [{"value": 100, "unit_of_measure": "W"}],
+            }
+        ],
+    )
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+async def test_incomplete_token(hass):
+    """A malformed token must not partly apply a transaction."""
+    cp = _mk_cp(hass)
+    _event(cp, "A", 0, 0, "Started")
+    _event(cp, "B", 0, 1, "Started", id_token={"type": "Local"})
+    assert cp.session_transaction_id(1) == "A"
