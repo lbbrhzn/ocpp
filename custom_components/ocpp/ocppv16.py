@@ -181,7 +181,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._send_checks: dict[asyncio.Task, Callable[[], None]] = {}
+        self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
@@ -1392,7 +1392,7 @@ class ChargePoint(cp):
             )
             return False
 
-    def _stop_owner(self, tx_id: int) -> int | None:
+    def _stop_owner(self, tx_id: int, *, allow_legacy: bool) -> int | None:
         """Resolve an outbound ID without the inbound stop's single-live fallback."""
         live = self._live_connectors()
         owners = {
@@ -1400,7 +1400,12 @@ class ChargePoint(cp):
             for c in live
             if tx_id in (self._active_tx.get(c), self._metric_transaction(c))
         }
-        if not owners and self.num_connectors == 1 and not live:
+        if (
+            not live
+            and allow_legacy
+            and self.num_connectors == 1
+            and self.active_transaction_id == tx_id
+        ):
             # Older single-port stations may only have a global ID.
             owners.add(1)
         if len(owners) != 1 or tx_id in self._unsafe_transaction_ids():
@@ -1410,14 +1415,14 @@ class ChargePoint(cp):
             self._ended_tx.get(owner) == tx_id
             or owner in self._tx_indeterminate
             or self._metric_transaction(owner) not in (0, tx_id)
-            or (self._active_tx.get(owner) or self.active_transaction_id) != tx_id
+            or self._active_tx.get(owner) not in (None, 0, tx_id)
         ):
             return None
         return owner
 
     def _remote_stop_check(self, connector_id, tx_id: int) -> Callable[[], None]:
         """Capture the selected owner, even for a global stop."""
-        owner = self._stop_owner(tx_id)
+        owner = self._stop_owner(tx_id, allow_legacy=True)
         if owner is None or connector_id not in (None, 0, owner):
             raise HomeAssistantError("Remote stop not sent: transaction owner unclear")
         connection = self._connection
@@ -1426,6 +1431,8 @@ class ChargePoint(cp):
         token = self._session_tokens.get(owner)
         started = self._tx_started_at.get(owner)
         mapped = bool(self._active_tx.get(owner))
+        # Never downgrade connector-specific evidence to a station-wide ID.
+        legacy = not mapped and not self._metric_transaction(owner)
 
         def check() -> None:
             if (
@@ -1434,7 +1441,7 @@ class ChargePoint(cp):
                 or self.status == STATE_UNAVAILABLE
                 or self.charger_generation != generation
                 or self._session_tokens.get(owner) is not token
-                or self._stop_owner(tx_id) != owner
+                or self._stop_owner(tx_id, allow_legacy=legacy) != owner
                 or (mapped and not self._active_tx.get(owner))
                 # A first meter reading can supply a missing start time.
                 or (started is not None and self._tx_started_at.get(owner) != started)

@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
@@ -10,6 +11,7 @@ import pytest
 from custom_components.ocpp.enums import HAChargerSession as Session
 
 from .test_get_composite_schedule import station  # noqa: F401
+from .test_v16_transaction_identity import _meter_values
 
 
 @pytest.fixture
@@ -28,6 +30,7 @@ def charger(station):  # noqa: F811
     [
         "ended",
         "lost_mapping",
+        "map_to_metric",
         "moved",
         "replaced",
         "connection",
@@ -70,6 +73,9 @@ async def test_queued_stop(charger, connector, change):
                 pytest.fail(f"Stop bypassed the queue: {pending.result()}")
             if change == "ended":
                 cp._clear_transaction_state(1, 42)
+            elif change == "map_to_metric":
+                cp._metrics[(1, Session.transaction_id)].value = 42
+                cp._active_tx.clear()
             elif change == "lost_mapping":
                 cp.num_connectors = 1
                 cp._active_tx.clear()
@@ -96,13 +102,16 @@ async def test_queued_stop(charger, connector, change):
                 cp._metrics[(1, Session.transaction_id)].value = 43
             elif change == "reused":
                 cp._clear_transaction_state(1, 42)
+                cp._ended_tx.clear()
                 cp._active_tx[1] = 42
             elif change == "new_start":
                 cp._tx_started_at[1] = 200
             elif change == "paused":
                 cp.on_status_notification(1, "NoError", "SuspendedEV")
             elif change == "reading":
-                cp._ensure_session_start(1, 42)
+                with patch.object(cp, "get_ha_metric", return_value=None):
+                    cp.on_meter_values(**_meter_values(42))
+                assert cp._tx_started_at[1] is not None
             elif change == "neighbour":
                 cp._active_tx[2] = cp.active_transaction_id = 43
             elif change == "cancel":
@@ -150,7 +159,7 @@ async def test_independent_stops(charger):
         first = asyncio.create_task(cp.stop_transaction(1))
         second = asyncio.create_task(cp.stop_transaction(2))
         async with asyncio.timeout(3):
-            while len(cp._send_checks) < 2:
+            while len(cp._send_checks) < 2 and not (first.done() or second.done()):
                 await asyncio.sleep(0)
         cp._clear_transaction_state(1, 42)
     with pytest.raises(HomeAssistantError, match="Remote stop not sent"):
@@ -170,3 +179,33 @@ async def test_stale_global_id(charger):
     cp.active_transaction_id = 0
     assert await cp.stop_transaction(1)
     assert not frames
+
+
+@pytest.mark.parametrize("change", ["neighbour", "lost_metric", "legacy_changed"])
+async def test_global_stop_evidence(charger, change):
+    """Preserve a unique metric owner and reject a weaker or changed target."""
+    cp, frames = charger
+    cp._active_tx.clear()
+    if change == "legacy_changed":
+        cp.num_connectors = 1
+    else:
+        cp._metrics[(1, Session.transaction_id)].value = 42
+    async with cp._call_lock:
+        pending = asyncio.create_task(cp.stop_transaction())
+        async with asyncio.timeout(3):
+            while not cp._send_checks and not pending.done():
+                await asyncio.sleep(0)
+        if change == "neighbour":
+            cp._active_tx[2] = cp.active_transaction_id = 43
+        elif change == "lost_metric":
+            cp._metrics[(1, Session.transaction_id)].value = 0
+            cp.num_connectors = 1
+        else:
+            cp.active_transaction_id = 43
+    if change == "neighbour":
+        assert await pending
+        assert frames == [("RemoteStopTransaction", {"transactionId": 42})]
+    else:
+        with pytest.raises(HomeAssistantError, match="Remote stop not sent"):
+            await pending
+        assert not frames
