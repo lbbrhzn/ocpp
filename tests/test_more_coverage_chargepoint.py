@@ -471,7 +471,7 @@ async def test_process_measurands_defaults_and_session_energy_v2x(hass, monkeypa
         websocket_ping_timeout=0,
         websocket_ping_tries=0,
     )
-    fake_settings = SimpleNamespace(cpid="cpid_dummy")
+    fake_settings = SimpleNamespace(cpid="cpid_dummy", response_timeout=10)
     fake_conn = SimpleNamespace(state=State.CLOSED)
 
     srv = BaseCP(
@@ -539,7 +539,7 @@ async def test_session_and_lifetime_eair_distinction(hass):
         websocket_ping_timeout=0,
         websocket_ping_tries=0,
     )
-    fake_settings = SimpleNamespace(cpid="cpid_dummy")
+    fake_settings = SimpleNamespace(cpid="cpid_dummy", response_timeout=10)
     fake_conn = SimpleNamespace(state=State.CLOSED)
 
     srv = BaseCP(

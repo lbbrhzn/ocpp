@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -15,6 +16,8 @@ from homeassistant.core import HomeAssistant, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
+from ocpp.exceptions import OCPPError
+from websockets.exceptions import ConnectionClosed
 from websockets import Subprotocol, NegotiationError
 import websockets.server
 from websockets.asyncio.server import ServerConnection
@@ -45,6 +48,9 @@ _LOGGER: logging.Logger = logging.getLogger(__package__)
 # logging.getLogger("asyncio").setLevel(logging.DEBUG)
 # logging.getLogger("websockets").setLevel(logging.DEBUG)
 
+# Schedule reads share the OCPP call lock with stop and limit commands.
+_SCHEDULE_READ_TIMEOUT = 1.0
+
 UFW_SERVICE_DATA_SCHEMA = vol.Schema(
     {
         vol.Optional("devid"): cv.string,
@@ -65,6 +71,19 @@ GCONF_SERVICE_DATA_SCHEMA = vol.Schema(
         vol.Optional("ocpp_key"): cv.string,
     }
 )
+
+# Reject fractional inputs instead of silently querying a different connector.
+_SCHEDULE_INTEGER = vol.All(cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int))
+GCS_SERVICE_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Optional("devid"): cv.string,
+        vol.Optional("conn_id", default=1): _SCHEDULE_INTEGER,
+        vol.Optional("duration", default=3600): vol.All(
+            _SCHEDULE_INTEGER, vol.Range(min=1)
+        ),
+        vol.Optional("charging_rate_unit"): vol.In(("A", "W")),
+    }
+)
 GDIAG_SERVICE_DATA_SCHEMA = vol.Schema(
     {
         vol.Optional("devid"): cv.string,
@@ -78,6 +97,36 @@ TRANS_SERVICE_DATA_SCHEMA = vol.Schema(
         vol.Optional("message_id"): cv.string,
         vol.Optional("data"): cv.string,
     }
+)
+# Avoid truncating a fractional connector, duration or watt limit.
+_START_INTEGER = vol.All(
+    cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int), vol.Range(min=1)
+)
+
+
+def _validate_start(data: dict) -> dict:
+    """Require a charging limit when a schedule duration is supplied."""
+    if "duration" in data and not ("limit_amps" in data or "limit_watts" in data):
+        raise vol.Invalid("duration requires limit_amps or limit_watts")
+    return data
+
+
+START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
+    vol.All(
+        {
+            vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
+            vol.Optional("conn_id", default=1): _START_INTEGER,
+            vol.Exclusive("limit_amps", "limit"): vol.All(
+                cv.string,
+                vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
+                vol.Coerce(float),
+                vol.Range(min=0.1, max=float("inf"), max_included=False),
+            ),
+            vol.Exclusive("limit_watts", "limit"): _START_INTEGER,
+            vol.Optional("duration"): _START_INTEGER,
+        },
+        _validate_start,
+    )
 )
 CHRGR_SERVICE_DATA_SCHEMA = vol.Schema(
     {
@@ -218,6 +267,7 @@ class CentralSystem:
         self._server = None
         self.id = self.settings.csid
         self.charge_points = {}  # uses cp_id as reference to charger instance
+        self._schedule_reads: set[str] = set()
         self.cpids = {}  # dict of {cpid:cp_id}
         self.connections = 0
         # Whether async_setup_entry forwarded the entity platforms. Unload
@@ -804,6 +854,23 @@ class CentralSystem:
             return False
         return True
 
+    def session_limit_check(self, id: str, connector_id: int):
+        """Bind a queued slider change to its original OCPP 1.6 charger."""
+        cp_id = self.cpids.get(id, id)
+        cp = self.charge_points.get(cp_id)
+        if not isinstance(cp, ChargePointv16):
+            return None
+        check_session = cp.session_limit_check(connector_id)
+
+        def check() -> None:
+            if self.charge_points.get(self.cpids.get(id, id)) is not cp:
+                raise HomeAssistantError(
+                    "Charger changed while session limit was queued"
+                )
+            check_session()
+
+        return check
+
     async def set_session_charge_rate_amps(
         self,
         id: str,
@@ -879,22 +946,31 @@ class CentralSystem:
 
         resp = False
         if cp_id in self.charge_points:
-            if service_name == csvcs.service_availability.name:
-                resp = await self.charge_points[cp_id].set_availability(
-                    state, connector_id=connector_id
-                )
-            if service_name == csvcs.service_charge_start.name:
-                resp = await self.charge_points[cp_id].start_transaction(
-                    connector_id=connector_id
-                )
-            if service_name == csvcs.service_charge_stop.name:
-                resp = await self.charge_points[cp_id].stop_transaction(
-                    connector_id=connector_id
-                )
-            if service_name == csvcs.service_reset.name:
-                resp = await self.charge_points[cp_id].reset()
-            if service_name == csvcs.service_unlock.name:
-                resp = await self.charge_points[cp_id].unlock(connector_id=connector_id)
+            try:
+                if service_name == csvcs.service_availability.name:
+                    resp = await self.charge_points[cp_id].set_availability(
+                        state, connector_id=connector_id
+                    )
+                if service_name == csvcs.service_charge_start.name:
+                    resp = await self.charge_points[cp_id].start_transaction(
+                        connector_id=connector_id
+                    )
+                if service_name == csvcs.service_charge_stop.name:
+                    resp = await self.charge_points[cp_id].stop_transaction(
+                        connector_id=connector_id
+                    )
+                if service_name == csvcs.service_reset.name:
+                    resp = await self.charge_points[cp_id].reset()
+                if service_name == csvcs.service_unlock.name:
+                    resp = await self.charge_points[cp_id].unlock(
+                        connector_id=connector_id
+                    )
+            except TimeoutError as ex:
+                # A charger that doesn't answer is reported to the caller instead
+                # of surfacing as an unexpected exception in Home Assistant.
+                raise HomeAssistantError(
+                    f"the charger did not answer the {service_name} request"
+                ) from ex
         return resp
 
     def device_info(self):
@@ -970,6 +1046,29 @@ class CentralSystem:
         await cp.data_transfer(vendor, message, data)
 
     @check_charger_available
+    async def handle_start_transaction(self, call, cp):
+        """Send one start request and surface failures to the caller."""
+        if not isinstance(cp, ChargePointv16):
+            raise HomeAssistantError("start_transaction requires OCPP 1.6")
+        try:
+            accepted = await cp.start_transaction(
+                connector_id=call.data["conn_id"],
+                limit_amps=call.data.get("limit_amps"),
+                limit_watts=call.data.get("limit_watts"),
+                duration=call.data.get("duration"),
+            )
+        except TimeoutError as ex:
+            raise HomeAssistantError(
+                "The charger did not answer RemoteStartTransaction"
+            ) from ex
+        except HomeAssistantError:
+            raise
+        except Exception as ex:
+            raise HomeAssistantError("RemoteStartTransaction failed") from ex
+        if not accepted:
+            raise HomeAssistantError("The charger rejected RemoteStartTransaction")
+
+    @check_charger_available
     async def handle_set_charge_rate(self, call, cp):
         """Handle the charge-rate service call."""
         amps = call.data.get("limit_amps", None)
@@ -998,3 +1097,28 @@ class CentralSystem:
         key = call.data.get("ocpp_key", "")
         value = await cp.get_configuration(key)
         return {"value": value}
+
+    @check_charger_available
+    async def handle_get_composite_schedule(self, call, cp) -> ServiceResponse:
+        """Handle the get composite schedule service call."""
+        # Key by the resolved charger so using a different alias cannot queue
+        # more reads. Check and reserve before the first await.
+        if cp.id in self._schedule_reads:
+            raise HomeAssistantError(
+                "GetCompositeSchedule already in progress for this charger"
+            )
+        self._schedule_reads.add(cp.id)
+        try:
+            # Include time queued behind another command in the read budget.
+            async with asyncio.timeout(_SCHEDULE_READ_TIMEOUT):
+                return await cp.get_composite_schedule(
+                    conn_id=call.data["conn_id"],
+                    duration=call.data["duration"],
+                    charging_rate_unit=call.data.get("charging_rate_unit"),
+                )
+        except TimeoutError as ex:
+            raise HomeAssistantError("GetCompositeSchedule timed out") from ex
+        except (OCPPError, ConnectionClosed) as ex:
+            raise HomeAssistantError(f"GetCompositeSchedule failed: {ex}") from ex
+        finally:
+            self._schedule_reads.discard(cp.id)

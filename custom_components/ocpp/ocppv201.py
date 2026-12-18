@@ -841,6 +841,37 @@ class ChargePoint(cp):
             ClearChargingProfileStatusEnumType.unknown,
         )
 
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Map the HA connector to its EVSE, reserving zero for the station."""
+        evse_id = 0
+        if conn_id:
+            # Building a map between NotifyReport parts can freeze the wrong EVSE order.
+            if self._connector_map_is_pending() or conn_id not in self._global_to_evse:
+                raise ServiceValidationError(f"No known EVSE for connector {conn_id}")
+            evse_id, _ = self._global_to_evse[conn_id]
+        req = call.GetCompositeSchedule(
+            evse_id=evse_id,
+            duration=duration,
+            charging_rate_unit=ChargingRateUnitEnumType(charging_rate_unit)
+            if charging_rate_unit
+            else None,
+        )
+        resp = await self.call(req, suppress=False)
+        schedule = resp.schedule
+        if schedule is not None and schedule["evse_id"] != evse_id:
+            raise HomeAssistantError("The charger returned a schedule for another EVSE")
+        return {
+            "status": resp.status,
+            "connector_id": conn_id,
+            "evse_id": evse_id,
+            "schedule_start": schedule["schedule_start"] if schedule else None,
+            "charging_schedule": schedule,
+            "status_info": resp.status_info,
+            "custom_data": resp.custom_data,
+        }
+
     async def prepare_session_limit(
         self,
         connector_id: int,

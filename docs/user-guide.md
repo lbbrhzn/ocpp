@@ -72,6 +72,35 @@ If your integration shows extra attributes on the connector status sensor like a
 
 
 
+## Authorization list
+
+Tags can be accepted or rejected from `configuration.yaml`. `default_authorization_status` is the answer for tags that are not in the list (`Accepted` if not set). `authorization_list` is a mapping: each key is a name of your choice for the entry, and each entry has an `id_tag`, an optional `name` and an optional `authorization_status` (the default status if not set).
+
+```yaml
+ocpp:
+  default_authorization_status: Invalid
+  authorization_list:
+    guest_room:
+      id_tag: "46aa1ad9"
+      name: Guest Room
+      authorization_status: Accepted
+    old_card:
+      id_tag: "12345678"
+      authorization_status: Blocked
+```
+
+Before configuration validation was added in 0.12.0, `authorization_list` was read as a list of entries:
+
+```yaml
+ocpp:
+  authorization_list:
+    - id_tag: "46aa1ad9"
+      name: Guest Room
+      authorization_status: Accepted
+```
+
+The configuration schema now only accepts the mapping, so convert such a list by giving each entry a key, as above.
+
 ## Authorization events
 
 Every authorization decision fires an `ocpp_authorization` event, so automations can react to accepted and rejected tags, for example to notify you when an unknown card is presented. With OCPP 1.6 this includes tags the charger accepts from its own list, which skip Authorize and only arrive with StartTransaction.

@@ -27,6 +27,7 @@ from .const import (
     CONF_NUM_CONNECTORS,
     CONF_OCPP_VERSION,
     CONF_PORT,
+    CONF_RESPONSE_TIMEOUT,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE,
     CONF_SKIP_SCHEMA_VALIDATION,
     CONF_SSL,
@@ -53,6 +54,7 @@ from .const import (
     DEFAULT_NUM_CONNECTORS,
     DEFAULT_OCPP_VERSION,
     DEFAULT_PORT,
+    DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
     DEFAULT_SKIP_SCHEMA_VALIDATION,
     DEFAULT_SSL,
@@ -123,6 +125,9 @@ STEP_USER_CP_DATA_SCHEMA = vol.Schema(
             CONF_STACK_LEVEL_BELOW_MAX, default=DEFAULT_STACK_LEVEL_BELOW_MAX
         ): bool,
         vol.Required(CONF_THREE_PHASE_SUPPLY, default=DEFAULT_THREE_PHASE_SUPPLY): bool,
+        vol.Required(CONF_RESPONSE_TIMEOUT, default=DEFAULT_RESPONSE_TIMEOUT): vol.All(
+            int, vol.Range(min=1)
+        ),
         vol.Required(
             CONF_ENABLE_HA_NOTIFICATIONS, default=DEFAULT_ENABLE_HA_NOTIFICATIONS
         ): bool,
@@ -137,25 +142,28 @@ STEP_USER_MEASURANDS_SCHEMA = vol.Schema(
 )
 
 
-# Options added after 0.12.0, stored only while they are on.
-_STORED_ONLY_WHEN_ON = (
-    CONF_SESSION_LIMIT_DEFAULT_PROFILE,
-    CONF_STACK_LEVEL_BELOW_MAX,
-    CONF_THREE_PHASE_SUPPLY,
-)
+# Options added after 0.12.0, stored only while they differ from their default.
+_STORED_ONLY_WHEN_CHANGED = {
+    CONF_SESSION_LIMIT_DEFAULT_PROFILE: DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
+    CONF_STACK_LEVEL_BELOW_MAX: DEFAULT_STACK_LEVEL_BELOW_MAX,
+    CONF_THREE_PHASE_SUPPLY: DEFAULT_THREE_PHASE_SUPPLY,
+    CONF_RESPONSE_TIMEOUT: DEFAULT_RESPONSE_TIMEOUT,
+}
 
 
-def _store_only_when_on(settings: dict[str, Any]) -> dict[str, Any]:
-    """Drop the _STORED_ONLY_WHEN_ON options from a charger record while off.
+def _store_only_when_changed(settings: dict[str, Any]) -> dict[str, Any]:
+    """Drop the _STORED_ONLY_WHEN_CHANGED options from a record while at default.
 
     Releases up to 0.12.0 expand the record into ChargerSystemSettings and
     fail on a key they do not know. Leaving the options out while they are
-    off keeps a rollback safe for every charger that never enabled them.
+    at their default keeps a rollback safe for every charger that never
+    changed them.
     """
     return {
         key: value
         for key, value in settings.items()
-        if key not in _STORED_ONLY_WHEN_ON or value
+        if key not in _STORED_ONLY_WHEN_CHANGED
+        or value != _STORED_ONLY_WHEN_CHANGED[key]
     }
 
 
@@ -297,7 +305,7 @@ class ConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "duplicate_cpid"
 
             if not errors:
-                cp_data = _store_only_when_on(
+                cp_data = _store_only_when_changed(
                     {
                         **user_input,
                         CONF_NUM_CONNECTORS: self._detected_num_connectors,
@@ -420,7 +428,7 @@ class OCPPOptionsFlow(OptionsFlow):
         cpids = [
             {
                 cp_id: (
-                    _store_only_when_on({**stored, **self._settings})
+                    _store_only_when_changed({**stored, **self._settings})
                     if cp_id == self._cp_id
                     else stored
                 )
@@ -538,6 +546,12 @@ class OCPPOptionsFlow(OptionsFlow):
                         CONF_THREE_PHASE_SUPPLY, DEFAULT_THREE_PHASE_SUPPLY
                     ),
                 ): bool,
+                vol.Required(
+                    CONF_RESPONSE_TIMEOUT,
+                    default=current.get(
+                        CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT
+                    ),
+                ): vol.All(int, vol.Range(min=1)),
                 vol.Required(
                     CONF_ENABLE_HA_NOTIFICATIONS,
                     default=current.get(
