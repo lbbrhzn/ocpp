@@ -263,7 +263,7 @@ async def test_bounded_pending(hass, monkeypatch):
     cp.on_status_notification(2, "NoError", "Charging")
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value != 5
-    assert not cp._overflow_candidates
+    assert not cp._discarded_candidates
 
 
 async def test_unowned_retry_reused_local_id(hass):
