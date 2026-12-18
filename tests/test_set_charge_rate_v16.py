@@ -49,6 +49,12 @@ def cp_v16():
     cp._attr_supported_features = prof.SMART  # can be overridden in tests
     cp._ocpp_version = "1.6"
     cp.active_transaction_id = 0
+    cp._limit_checks = {}
+    cp._connection = object()
+    cp._reconnect_token = None
+    cp.status = "ok"
+    cp.charger_generation = 0
+    cp._tx_started_at = {}
     cp._active_tx = {}
     cp._tx_indeterminate = set()
     cp._accepted_stack_levels = set()
