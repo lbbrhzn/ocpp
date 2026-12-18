@@ -18,6 +18,7 @@ messages would, without a websocket.
 """
 
 import asyncio
+from copy import deepcopy
 import logging
 from datetime import datetime, UTC
 from types import SimpleNamespace
@@ -996,7 +997,7 @@ async def test_foreign_closing_values_do_not_settle_a_held_connector(
     cp.on_stop_transaction(
         meter_stop=5000, timestamp=None, transaction_id=9999, reason="EVDisconnected"
     )
-    pending = cp._pending_stops.copy()
+    pending = deepcopy(cp._pending_stops)
 
     cp.on_meter_values(
         **_meter_values(first + 500, context="Transaction.End", value="9000")
@@ -1061,7 +1062,7 @@ async def test_old_ended_id_does_not_settle_a_new_adopted_held_session(
         meter_stop=3000, timestamp=None, transaction_id=9999, reason="Remote"
     )
     assert cp._tx_indeterminate == {1, 2}
-    pending = cp._pending_stops.copy()
+    pending = deepcopy(cp._pending_stops)
 
     cp.on_meter_values(**_meter_values(old, context="Transaction.End"))
     await hass.async_block_till_done()

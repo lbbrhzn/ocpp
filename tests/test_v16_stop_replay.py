@@ -104,8 +104,10 @@ async def test_pending_stop_outlives_recent_history(hass):
         cp.on_stop_transaction(5000, STOPPED, tx)
     assert len(cp._recent_stops) == 64
     assert len(cp._pending_stops) == 65
+    before = tuple(cp._recent_stops)
     cp.on_stop_transaction(5000, STOPPED, 1)
     await hass.async_block_till_done()
+    assert tuple(cp._recent_stops) == before
     assert len(cp._pending_stops) == 65
 
 
@@ -198,4 +200,33 @@ async def test_retry_after_energy_failure(hass, monkeypatch):
     await hass.async_block_till_done()
     assert response.id_tag_info["status"] == "Accepted"
     assert cp._metrics[(1, Session.session_energy)].value == 4.0
+    assert cp._active_tx == {1: 0, 2: second}
+
+
+async def test_quiet_connector_outlives_busy_neighbour(hass):
+    """Traffic on another connector cannot evict this connector's last stop."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOPPED, first)
+    for tx in range(1, 65):
+        cp._active_tx[2] = tx
+        cp._metrics[(2, Session.transaction_id)].value = tx
+        cp.on_stop_transaction(6000, STOPPED, tx)
+    current = cp.on_start_transaction(2, "tag-b", 7000).transaction_id
+    cp.on_stop_transaction(5000, STOPPED, first)
+    await hass.async_block_till_done()
+    assert cp._active_tx == {1: 0, 2: current}
+
+
+async def test_invalid_meter_value_with_validation_disabled(hass):
+    """A malformed meter reading must not break the existing stop response."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    second = cp.on_start_transaction(2, "tag-b", 2000).transaction_id
+    for _ in range(2):
+        response = cp.on_stop_transaction([], STOPPED, first)
+        assert response.id_tag_info["status"] == "Accepted"
+    await hass.async_block_till_done()
     assert cp._active_tx == {1: 0, 2: second}

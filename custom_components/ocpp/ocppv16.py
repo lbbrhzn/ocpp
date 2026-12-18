@@ -101,6 +101,9 @@ _REMOTE_START_PROFILE_BASE_ID = 4000
 # Limit connectors to prevent OOM in case a corrupted charger reports an invalid number.
 _MAX_CONNECTORS = 10
 
+# StopTransaction identity: transaction ID, timestamp and final reading.
+_StopKey = tuple[int, str, str]
+
 # Persisted transaction identity: the last id handed out (so ids stay unique
 # across restarts) and each running transaction's start time (so a session
 # adopted after a restart keeps its real duration). Best effort by design: a
@@ -200,10 +203,11 @@ class ChargePoint(cp):
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
         # figures are omitted rather than knowingly cross-applied.
-        self._pending_stops: dict[tuple[int, str, int], dict] = {}
+        self._pending_stops: dict[_StopKey, dict] = {}
         # Retries may arrive after a new start has replaced _ended_tx.
         # Keep only the three mandatory stop fields, never tags or samples.
-        self._recent_stops: deque[tuple[int, str, int]] = deque(maxlen=64)
+        self._recent_stops: deque[_StopKey] = deque(maxlen=64)
+        self._last_stop_by_connector: dict[int, _StopKey] = {}
         # Not atomic on purpose: Home Assistant's atomic writes fsync, which it
         # documents as able to block for seconds, and this state is best
         # effort - the loader tolerates a torn file and the clock still bounds
@@ -516,6 +520,7 @@ class ChargePoint(cp):
         if len(mine) == 1:
             key, pending = mine[0]
             self._pending_stops.pop(key, None)
+            self._last_stop_by_connector[connector_id] = key
             return pending
         if mine:
             _LOGGER.warning(
@@ -2102,17 +2107,23 @@ class ChargePoint(cp):
 
         # A retry can have a new CALL id. Resolve it before the fallback
         # can attribute the old stop to a different live connector.
-        key = (transaction_id, timestamp, meter_stop)
-        if key not in self._recent_stops and key not in self._pending_stops:
-            self._apply_transaction_stop(key, kwargs.get(om.reason.name))
+        # Keep the lookup hashable even when validation is disabled and
+        # the charger supplied a malformed reading. Process the original.
+        key = (int(transaction_id or 0), str(timestamp), str(meter_stop))
+        if (
+            key not in self._recent_stops
+            and key not in self._pending_stops
+            and key not in self._last_stop_by_connector.values()
+        ):
+            self._apply_transaction_stop(key, meter_stop, kwargs.get(om.reason.name))
             self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StopTransaction(
             id_tag_info={om.status: AuthorizationStatus.accepted.value}
         )
 
-    def _apply_transaction_stop(self, key, reason) -> None:
+    def _apply_transaction_stop(self, key: _StopKey, meter_stop, reason) -> None:
         """Apply one new stop or hold it until ownership can be resolved."""
-        transaction_id, _, meter_stop = key
+        transaction_id = key[0]
         self._ensure_tx_store_loaded()
         conn = self._resolve_stop_connector(transaction_id)
         if conn is None:
@@ -2157,6 +2168,7 @@ class ChargePoint(cp):
         # Once the owner is cleared a retry can no longer be attributed
         # safely, even if scheduling persistence fails.
         self._recent_stops.append(key)
+        self._last_stop_by_connector[conn] = key
         self.active_transaction_id = 0
         self._schedule_tx_store_save()
 

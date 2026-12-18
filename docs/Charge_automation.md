@@ -128,8 +128,8 @@ compares the transaction ID, timestamp and final meter reading as received,
 even if the OCPP message ID changes. A change to any of these three fields
 is treated as a distinct stop.
 
-Each charge point remembers the last 64 distinct stops in memory and also
-checks stops still awaiting connector attribution. This history does not
+Each charge point remembers the last 64 distinct stops, the latest stop per
+connector and stops still awaiting connector attribution. This history does not
 survive a reload of the integration or a Home Assistant restart.
 
 ### Session Current Limit as a default profile
