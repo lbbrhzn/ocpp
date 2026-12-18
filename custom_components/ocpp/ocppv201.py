@@ -1677,15 +1677,15 @@ class ChargePoint(cp):
                 "measurand", MeasurandEnumType.energy_active_import_register.value
             )
             value: float = sampled_value["value"]
-            context: str = sampled_value.get("context", None)
-            phase: str = sampled_value.get("phase", None)
-            location: str = sampled_value.get("location", None)
+            context: str | None = sampled_value.get("context", None)
+            phase: str | None = sampled_value.get("phase", None)
+            location: str | None = sampled_value.get("location", None)
             unit_struct: dict = sampled_value.get("unit_of_measure", {})
             if not isinstance(unit_struct, dict):
                 # The action rejects the entire timestamp. Do not let a
                 # malformed unit interrupt the rest of inventory replay.
                 continue
-            unit: str = unit_struct.get("unit", None)
+            unit: str | None = unit_struct.get("unit", None)
             multiplier: int = unit_struct.get("multiplier", 0)
             if type(multiplier) is not int:
                 continue
