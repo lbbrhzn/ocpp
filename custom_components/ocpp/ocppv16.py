@@ -2098,7 +2098,6 @@ class ChargePoint(cp):
             pending["key"] == key for pending in self._pending_stops
         ):
             self._apply_transaction_stop(key, kwargs.get(om.reason.name))
-            self._recent_stops.append(key)
             self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StopTransaction(
             id_tag_info={om.status: AuthorizationStatus.accepted.value}
@@ -2143,6 +2142,7 @@ class ChargePoint(cp):
                     self.id,
                     transaction_id,
                 )
+            self._recent_stops.append(key)
             return
 
         # Reset active transaction (global + per-connector). A stop that names
@@ -2151,6 +2151,9 @@ class ChargePoint(cp):
         # another connector to claim.
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
         self._clear_transaction_state(conn, transaction_id, reason)
+        # Once the owner is cleared a retry can no longer be attributed
+        # safely, even if a later metric or persistence update fails.
+        self._recent_stops.append(key)
         self.active_transaction_id = 0
         self._apply_stop_energy(conn, meter_stop)
 

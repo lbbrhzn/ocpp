@@ -144,3 +144,40 @@ async def test_stop_retry_after_failed_processing(hass, monkeypatch):
     cp.on_stop_transaction(5000, STOPPED, tx)
     await hass.async_block_till_done()
     assert cp._active_tx[1] == 0
+
+
+async def test_retry_after_owner_cleared(hass, monkeypatch):
+    """A failure after attribution must not allow the same stop to end B."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    second = cp.on_start_transaction(2, "tag-b", 2000).transaction_id
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "_schedule_tx_store_save", Mock(side_effect=RuntimeError))
+        with pytest.raises(RuntimeError):
+            cp.on_stop_transaction(5000, STOPPED, first)
+    assert cp._metrics[(1, Session.session_energy)].value == 4.0
+    third = cp.on_start_transaction(1, "tag-c", 6000).transaction_id
+    response = cp.on_stop_transaction(5000, STOPPED, first)
+    await hass.async_block_till_done()
+    assert response.id_tag_info["status"] == "Accepted"
+    assert cp._active_tx == {1: third, 2: second}
+    assert cp.active_transaction_id == third
+    assert not cp._tx_indeterminate
+    assert not cp._pending_stops
+
+
+async def test_oldest_recent_stop_at_capacity(hass):
+    """Retain 64 distinct stops even if the latest stop is retried."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    for tx in range(1, 65):
+        cp._active_tx[1] = tx
+        cp._metrics[(1, Session.transaction_id)].value = tx
+        cp.on_stop_transaction(5000, STOPPED, tx)
+    cp.on_stop_transaction(5000, STOPPED, 64)
+    current = cp.on_start_transaction(1, "tag", 7000).transaction_id
+    cp.on_stop_transaction(5000, STOPPED, 1)
+    await hass.async_block_till_done()
+    assert cp._active_tx == {1: current}
+    assert cp.active_transaction_id == current
