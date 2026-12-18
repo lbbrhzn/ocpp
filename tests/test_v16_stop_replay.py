@@ -386,3 +386,39 @@ async def test_pending_completion_refreshes_retention(hass, traffic):
         end.assert_not_called()
     await hass.async_block_till_done()
     assert cp._active_tx[1] == current
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_invalid_retry_evidence(hass, conflict):
+    """Neither an invalid stop timestamp nor conflicting IDs prove ownership."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    timestamp = STOPPED if conflict else "invalid"
+    cp.on_stop_transaction(5000, timestamp, 4242)
+    _adopt(cp)
+    if conflict:
+        cp._metrics[(1, Session.transaction_id)].value = 4243
+    with patch.object(cp, "_report_transaction_end") as end:
+        response = cp.on_stop_transaction(5000, timestamp, 4242)
+        assert response.id_tag_info["status"] == "Accepted"
+        end.assert_not_called()
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4242
+    assert cp._metrics[(1, Session.transaction_id)].value == (
+        4243 if conflict else 4242
+    )
+
+
+async def test_unrelated_meter_cannot_authorize_stop(hass):
+    """Keep a different adopted session running when the original stop repeats."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    cp.on_meter_values(**_meter_values(43))
+    assert cp._active_tx[1] == 43
+    with patch.object(cp, "_report_transaction_end") as end:
+        response = cp.on_stop_transaction(5000, STOPPED, 4242)
+        assert response.id_tag_info["status"] == "Accepted"
+        end.assert_not_called()
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 43
