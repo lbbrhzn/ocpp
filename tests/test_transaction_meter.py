@@ -8,6 +8,7 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
 import pytest
 import voluptuous as vol
+from websockets.protocol import State
 
 from custom_components.ocpp import _register_domain_services
 from custom_components.ocpp.api import CentralSystem
@@ -29,6 +30,9 @@ async def meter(hass):
     cp = _mk_cp(hass, entry=entry)
     await _settle(hass, cp)
     cp._connection.send = AsyncMock()
+    cp._connection.state = State.OPEN
+    for connector in (1, 2):
+        cp.on_status_notification(connector, "NoError", "Charging")
     central.cpids["garage"] = cp.id
     central.charge_points[cp.id] = cp
 
@@ -62,6 +66,7 @@ async def test_transaction_meter_action(meter):
     before = await read()
     assert before["status"] == "no_matching_sample"
     assert before["transaction_id"] == str(tx)
+    assert before["start_observed"] and before["connection_open"]
     assert before["session_key"]
     assert before["meter_values"] == []
     a = datetime.now(UTC).isoformat()
@@ -166,6 +171,7 @@ async def test_reconnect_boundary(meter, boot):
     else:
         cp._reset_protocol_generation_state()
     new = await read()
+    assert not new["start_observed"]
     assert new["session_key"] != old["session_key"]
     assert new["status"] == "no_matching_sample"
     assert not new["meter_values"]
@@ -226,6 +232,7 @@ async def test_adopted_transaction(meter):
     data = await read()
     assert data["status"] == "available"
     assert data["transaction_started_at"] is None
+    assert not data["start_observed"]
     assert data["transaction_id"] == "55"
     end = _group(datetime.now(UTC).isoformat())
     end["sampled_value"][0]["context"] = "Transaction.End"
@@ -243,3 +250,42 @@ async def test_two_connectors(meter):
     cp.on_meter_values(2, [_group(stamp, "200")], transaction_id=second)
     assert (await read())["meter_values"] == [_group(stamp, 100)]
     assert (await read(conn_id=2))["meter_values"] == [_group(stamp, 200)]
+
+
+@pytest.mark.parametrize(
+    "status", ["Preparing", "SuspendedEV", "Available", "Finishing"]
+)
+async def test_non_charging_readings(meter, status):
+    """Neither a cached reading nor a replay from a pause proves fresh current."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
+    assert (await read())["status"] == "available"
+    cp.on_status_notification(1, "NoError", status)
+    assert (await read())["status"] == "no_matching_sample"
+    paused = _group(datetime.now(UTC).isoformat())
+    cp.on_meter_values(1, [paused], transaction_id=tx)
+    cp.on_status_notification(1, "NoError", "Charging")
+    cp.on_meter_values(1, [paused], transaction_id=tx)
+    assert (await read())["status"] == "no_matching_sample"
+    cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
+    assert (await read())["status"] == "available"
+    cp._connection.state = State.CLOSED
+    assert not (await read())["connection_open"]
+
+
+@pytest.mark.parametrize("split", [True, False])
+async def test_invalid_duplicate(meter, split):
+    """A broken duplicate must not leave a plausible partial or previous reading."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "tag", 0).transaction_id
+    cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
+    stamp = datetime.now(UTC).isoformat()
+    groups = [_group(stamp)]
+    if split:
+        groups.append(_group(stamp, "nan"))
+    else:
+        groups[0]["sampled_value"].append({"value": "nan"})
+    cp.on_meter_values(1, groups, transaction_id=tx)
+    cp.on_meter_values(1, [_group(stamp)], transaction_id=tx)
+    assert (await read())["status"] == "no_matching_sample"

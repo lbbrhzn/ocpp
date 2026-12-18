@@ -685,15 +685,18 @@ class ChargePoint(cp):
             if (connector_id, csess.transaction_id) in self._metrics
             else None
         )
+        connection_open = getattr(self._connection, "state", None) is State.OPEN
         if tx is not None and not self.transaction_is_unsafe(connector_id):
             return self._meter_session(connector_id, tx).response(
-                connector_id, self._meter_session_start(connector_id)
+                connector_id, self._meter_session_start(connector_id), connection_open
             )
         return {
             "status": "no_transaction" if tx is None else "no_matching_sample",
             "connector_id": connector_id,
             "transaction_id": tx,
             "session_key": None,
+            "connection_open": connection_open,
+            "start_observed": False,
             "transaction_started_at": None,
             "received_at": None,
             "meter_values": [],
@@ -1219,7 +1222,9 @@ class ChargePoint(cp):
         logged and must not turn the charger's request into an error reply
         or skip the state changes that follow.
         """
-        self._transaction_meter_values.pop(connector_id, None)
+        self._transaction_meter_values[connector_id] = TransactionMeterValues(
+            str(transaction_id), start_observed=True
+        )
         if self.session_controller is None:
             return
         try:

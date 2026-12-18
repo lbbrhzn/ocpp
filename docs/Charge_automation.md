@@ -188,6 +188,8 @@ Example response with one time group
 status: available
 connector_id: 1
 transaction_id: "102"
+connection_open: true
+start_observed: true
 session_key: "c23e5c4dffc4bbf9a87cb0210464db9d"
 transaction_started_at: "2026-12-17T20:00:00+00:00"
 received_at: "2026-12-17T20:01:01.123000+00:00"
@@ -205,10 +207,18 @@ measurement and changes on a new session, reconnect or reboot. Unknown
 fields are null. In particular, an estimated start is reported as null.
 Without measurements, `meter_values` is empty and `received_at` is null.
 
-OCPP 1.6 readings require an explicit matching transaction ID in
-`MeterValues`. On 2.0.1 only online `TransactionEvent` measurements with
+`connection_open` reports the websocket state at read time. `start_observed`
+indicates an online start seen on this connection since the last reset.
+A transaction adopted after reconnect may provide measurements with
+`start_observed: false`. Use these flags when your automation requires
+an uninterrupted session.
+
+OCPP 1.6 readings require a connector in `Charging` and an explicit
+matching transaction ID in `MeterValues`. On 2.0.1 only online `TransactionEvent` measurements with
 an identifiable EVSE and connector qualify. Standalone 2.0.1 `MeterValues`
-cannot identify the transaction. Closing samples are excluded.
+cannot identify the transaction. An explicit non-charging state suppresses
+2.0.1 readings until the charger reports `Charging` again. Closing samples
+are excluded.
 
 **Test coverage:** This action has been tested with simulated OCPP 1.6 and
 2.0.1 messages. No physical OCPP 2.0.1 charger was available for validation.
@@ -217,8 +227,10 @@ The action retains newly dated groups from the latest qualifying message,
 ordered by charger timestamp. Each group contains its own numeric samples.
 The 2.0.1 unit multiplier is applied to the value. Readings without a time
 zone, before a known start, after receipt, or no newer than the previous
-message's latest accepted group are skipped. A charger clock ahead of Home
-Assistant can therefore prevent updates.
+message's latest observed group are skipped. A non-numeric, signed or
+otherwise unusable sample invalidates its whole timestamp, including
+duplicates. A newer invalid group cannot refresh an older message.
+A charger clock ahead of Home Assistant can therefore prevent updates.
 
 **Check freshness separately.** An available reading may be old. Compare
 the source `timestamp` and Home Assistant's `received_at` against your

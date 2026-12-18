@@ -168,4 +168,14 @@ async def test_suspended_transaction(hass):
     assert paused["session_key"] == previous["session_key"]
     assert paused["status"] == "no_matching_sample"
     _event(cp, 2)
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:03Z",
+        "ChargingStateChanged",
+        3,
+        {"transaction_id": "T", "charging_state": "Charging"},
+        evse={"id": 1},
+    )
+    _event(cp, 4)
     assert cp.get_transaction_meter_values(1)["status"] == "available"

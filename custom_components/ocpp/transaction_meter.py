@@ -38,6 +38,8 @@ class TransactionMeterValues:
     """Keep the latest message and a stable key even before the first sample."""
 
     transaction_id: str
+    start_observed: bool = False
+    suspended: bool = False
     session_key: str = field(default_factory=lambda: secrets.token_hex(16))
     latest: float | None = None
     received_at: float | None = None
@@ -53,6 +55,7 @@ class TransactionMeterValues:
     ) -> None:
         """Keep newer groups from a single message, in source time order."""
         groups = []
+        invalid = set()
         for group in meter_values:
             try:
                 stamp = datetime.fromisoformat(group["timestamp"])
@@ -65,27 +68,35 @@ class TransactionMeterValues:
                 continue
             if self.latest is not None and ts <= self.latest:
                 continue
-            samples = [
-                sample
-                for raw in group.get("sampled_value", [])
-                if (sample := _sample(raw)) is not None
-            ]
-            if samples:
+            # Reject the entire timestamp if any sample is unusable, even
+            # when a duplicate timestamp occurs later in the same frame.
+            samples = [_sample(raw) for raw in group.get("sampled_value", [])]
+            if not samples or None in samples:
+                invalid.add(ts)
+            else:
                 groups.append(
                     (ts, {"timestamp": group["timestamp"], "sampled_value": samples})
                 )
-        if groups:
+        if not groups and not invalid:
+            return
+        self.latest = max(invalid.union(ts for ts, _ in groups))
+        self.clear_samples()
+        groups = [pair for pair in groups if pair[0] not in invalid]
+        if groups and not self.suspended:
             groups.sort(key=lambda pair: pair[0])
-            self.latest = groups[-1][0]
             self.received_at = received_at
             self.meter_values = [group for _, group in groups]
 
-    def response(self, connector_id: int, started_at: float | None) -> dict:
+    def response(
+        self, connector_id: int, started_at: float | None, connection_open: bool
+    ) -> dict:
         """Return an independent JSON response for each caller."""
         return {
             "status": "available" if self.meter_values else "no_matching_sample",
             "connector_id": connector_id,
             "transaction_id": self.transaction_id,
+            "connection_open": connection_open,
+            "start_observed": self.start_observed,
             "session_key": self.session_key,
             "transaction_started_at": datetime.fromtimestamp(
                 started_at, UTC

@@ -1858,7 +1858,6 @@ class ChargePoint(cp):
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
-            self._transaction_meter_values.pop(connector_id, None)
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
@@ -1877,6 +1876,11 @@ class ChargePoint(cp):
         # timer stands still until the charger says something about it.
         if tx_has_id and transaction_matches and not tx_ended:
             started_at = self._ensure_session_start(connector_id, transaction_id)
+            session = self._meter_session(connector_id, str(transaction_id))
+            session.suspended = (
+                self._metrics[(connector_id, cstat.status_connector)].value
+                != ChargePointStatus.charging.value
+            )
             self._record_transaction_meter_values(
                 connector_id,
                 transaction_id,
@@ -1924,6 +1928,10 @@ class ChargePoint(cp):
         else:
             self._metrics[(connector_id, cstat.status_connector)].value = status
             self._metrics[(connector_id, cstat.error_code_connector)].value = error_code
+
+            if status != ChargePointStatus.charging.value:
+                if current := self._transaction_meter_values.get(connector_id):
+                    current.clear_samples()
 
             if status in (
                 ChargePointStatus.suspended_ev.value,

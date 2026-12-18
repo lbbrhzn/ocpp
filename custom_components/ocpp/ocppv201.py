@@ -1953,9 +1953,6 @@ class ChargePoint(cp):
             state = transaction_info["charging_state"]
             evse_status_v16 = self._charging_state_v16(state)
             if evse_status_v16:
-                if state != ChargingStateEnumType.charging and not offline:
-                    if current := self._transaction_meter_values.get(global_idx):
-                        current.clear_samples()
                 if state == ChargingStateEnumType.idle:
                     # Idle means no session, not an empty connector, so its
                     # Available must not reach the connector. Nor may the
@@ -2021,6 +2018,20 @@ class ChargePoint(cp):
             previous_seen = self._tx_last_seen.get(global_idx)
             if previous_seen is None or t > previous_seen:
                 self._tx_last_seen[global_idx] = t
+
+        if (
+            not offline
+            and applies_to_current_transaction
+            and not is_ended
+            and tx_id
+            and "charging_state" in transaction_info
+        ):
+            session = self._meter_session(global_idx, str(tx_id))
+            session.suspended = (
+                transaction_info["charging_state"] != ChargingStateEnumType.charging
+            )
+            if session.suspended:
+                session.clear_samples()
 
         # Standalone MeterValues have no transaction ID in 2.0.1. Only
         # associate online TransactionEvent samples after ordering, mapping
