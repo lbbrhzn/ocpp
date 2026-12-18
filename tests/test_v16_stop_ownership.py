@@ -291,3 +291,16 @@ async def test_rejected_meter_report_cannot_prove_ownership(hass):
     await _stop(call, 4242)
     assert cp._tx_indeterminate == {1, 2}
     assert cp._active_tx[3] == 4242
+
+
+async def test_invalid_stop_time_preserves_holds(hass):
+    """A valid reading cannot compensate for a non-RFC 3339 stop time."""
+    cp, call = await _station(hass, 3, True)
+    for port in (1, 2):
+        cp.on_start_transaction(port, "tag", 0)
+    stamp = STOP.replace("T", "X")
+    await _stop(call, 4242, stamp)
+    await _sample(call, 3, 4242)
+    await _stop(call, 4242, stamp)
+    assert cp._tx_indeterminate == {1, 2}
+    assert cp._active_tx[3] == 4242
