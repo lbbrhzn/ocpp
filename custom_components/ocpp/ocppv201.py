@@ -150,6 +150,7 @@ class ChargePoint(cp):
         # Unattributed or historical events must not evict live replay guards.
         self._deferred_events: dict[str, dict[str, Any]] = {}
         self._history_truncated = False
+        self._faulted_meters: set[int] = set()
 
     def _reset_protocol_generation_state(self) -> None:
         """Demote buffered events at a websocket connection boundary."""
@@ -417,6 +418,7 @@ class ChargePoint(cp):
         if not downgrades_live_charge:
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
         if translated == ChargePointStatusv16.faulted:
+            self._faulted_meters.add(global_idx)
             self._zero_flow_measurands(global_idx)
             if tx := self.session_transaction_id(global_idx):
                 self._meter_session(global_idx, tx).suspended = True
@@ -1322,6 +1324,7 @@ class ChargePoint(cp):
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
         self._deferred_events.clear()
+        self._faulted_meters.clear()
         self._history_truncated = False
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
@@ -1665,6 +1668,8 @@ class ChargePoint(cp):
         """Convert sensor samples without letting a malformed unit abort replay."""
         measurands = []
         for sampled_value in samples:
+            if not isinstance(sampled_value, dict) or "value" not in sampled_value:
+                continue
             measurand: str = sampled_value.get(
                 "measurand", MeasurandEnumType.energy_active_import_register.value
             )
@@ -1679,6 +1684,8 @@ class ChargePoint(cp):
                 continue
             unit: str = unit_struct.get("unit", None)
             multiplier: int = unit_struct.get("multiplier", 0)
+            if type(multiplier) is not int:
+                continue
             if multiplier != 0:
                 try:
                     value *= 10.0**multiplier
@@ -1873,17 +1880,33 @@ class ChargePoint(cp):
         ):
             return None
         if not explicit_evse and len(self._global_to_evse) == 1:
-            return next(iter(self._global_to_evse.values()))
+            sole = next(iter(self._global_to_evse.values()))
+            return sole if raw_connector in (None, sole[1]) else None
         if raw_connector is None:
             if owner:
                 return owner if owner[0] == evse_id else None
             if self._connector_count_for_event(evse_id) != 1:
                 return None
-            raw_connector = 1
+            raw_connector = next(
+                (conn for evse, conn in self._evse_to_global if evse == evse_id), 1
+            )
         try:
             return evse_id, int(raw_connector)
         except (ValueError, TypeError):
             return evse_id, 0
+
+    def _retained_target(self, tx_id):
+        """Find a displayed remote-stop ID without fresh evidence since boot."""
+        return next(
+            (
+                index
+                for index in self._global_to_evse
+                if index not in self._tx_last_seen
+                and (index, csess.transaction_id) in self._metrics
+                and self.session_transaction_id(index) == tx_id
+            ),
+            None,
+        )
 
     def _transaction_target(
         self,
@@ -1897,6 +1920,9 @@ class ChargePoint(cp):
         offline,
     ) -> tuple[int, int] | None:
         """Reject conflicting ownership before consuming the sequence number."""
+        retained = self._retained_target(tx_id)
+        if retained is not None and offline:
+            return None
         owner = self._transaction_owner(tx_id)
         pair = self._partial_target(owner, evse_id, raw_connector, explicit_evse)
         if owner and owner != pair:
@@ -1906,6 +1932,12 @@ class ChargePoint(cp):
                 tx_id, sequence, event_type, transaction_info, offline
             ):
                 return None
+            if (
+                retained is not None
+                and explicit_evse
+                and self._global_to_evse[retained][0] != evse_id
+            ):
+                self._retire_reused_id(tx_id, None)
             if explicit_evse or (self._inventory and self._inventory.evse_count == 1):
                 self._report_unattributed_state(evse_id, transaction_info)
             return None
@@ -1920,11 +1952,9 @@ class ChargePoint(cp):
     def _apply_meter_state(self, index, tx_id, info):
         """Keep a fault or pause in force until the charger reports Charging."""
         state = info.get("charging_state")
-        if (
-            state is None
-            and cast(Metric, self._metrics[(index, cstat.status_connector)]).value
-            != ChargePointStatusv16.faulted
-        ):
+        if state == ChargingStateEnumType.charging:
+            self._faulted_meters.discard(index)
+        if state is None and index not in self._faulted_meters:
             return
         session = self._meter_session(index, tx_id)
         session.suspended = state != ChargingStateEnumType.charging
@@ -2015,13 +2045,12 @@ class ChargePoint(cp):
         )
         is_started = event_type == TransactionEventEnumType.started.value
         is_ended = event_type == TransactionEventEnumType.ended.value
-        t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        try:
+            t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            return response
         if t.tzinfo is None:
             t = t.replace(tzinfo=UTC)
-        if offline and current_tx_id == tx_id and global_idx not in self._tx_last_seen:
-            # A displayed ID retained for remote stop across BootNotification
-            # cannot establish ownership in a new generation from history.
-            return response
         foreign = bool(current_tx_id and current_tx_id != tx_id)
         # An online event for another transaction is normally current charger
         # evidence. Two shapes are history instead: an Ended says nothing
@@ -2052,7 +2081,11 @@ class ChargePoint(cp):
         ) and not (offline and is_started)
 
         if not self._advance_transaction_event(
-            tx_id, sequence, event_type, mapped=not (foreign and (offline or history))
+            tx_id,
+            sequence,
+            event_type,
+            mapped=not history
+            and not (offline and current_tx_id != tx_id and self._tx_last_seen),
         ):
             return response
         global_idx = self._pair_to_global(evse_id, evse_conn_id)
@@ -2061,7 +2094,10 @@ class ChargePoint(cp):
             pending_state = self._tx_event_state[tx_id].pop("state", None)
             if (
                 pending_state
-                and pending_state != ChargingStateEnumType.charging
+                and (
+                    pending_state != ChargingStateEnumType.charging
+                    or global_idx not in self._faulted_meters
+                )
                 and "charging_state" not in transaction_info
             ):
                 transaction_info = {**transaction_info, "charging_state": pending_state}
@@ -2185,9 +2221,10 @@ class ChargePoint(cp):
         # and adoption. Never use the sensor path's fallback to EVSE 1.
         if (
             meter_values
-            and not offline
             and applies_to_current_transaction
             and not is_ended
+            # A paused session discards the data but remembers the timestamp.
+            and (not offline or self._meter_session(global_idx, tx_id).suspended)
             and transaction_info.get("transaction_id")
             and explicit_evse
             and self._global_to_evse.get(global_idx) == (evse_id, evse_conn_id)

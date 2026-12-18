@@ -16,8 +16,11 @@ def _sample(raw: dict) -> dict | None:
     unit = raw.get("unit_of_measure", {})
     if not isinstance(unit, dict) or isinstance(raw.get("value"), bool):
         return None
+    multiplier = unit.get("multiplier", 0)
+    if type(multiplier) is not int:
+        return None
     try:
-        value = float(raw["value"]) * 10.0 ** int(unit.get("multiplier", 0))
+        value = float(raw["value"]) * 10.0**multiplier
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not isfinite(value):
