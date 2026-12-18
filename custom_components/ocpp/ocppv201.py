@@ -1936,13 +1936,9 @@ class ChargePoint(cp):
                 tx_id, sequence, event_type, transaction_info, offline
             ):
                 return None
-            if (
-                retained is not None
-                and explicit_evse
-                and (
-                    event_type == TransactionEventEnumType.started.value
-                    or self._global_to_evse[retained][0] != evse_id
-                )
+            if retained is not None and (
+                event_type == TransactionEventEnumType.started.value
+                or (explicit_evse and self._global_to_evse[retained][0] != evse_id)
             ):
                 self._retire_reused_id(tx_id, None)
             if explicit_evse or (self._inventory and self._inventory.evse_count == 1):

@@ -706,3 +706,21 @@ async def test_boot_discards_pending_fault(hass):
     cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
     cp._settle_inventory_boundary()
     assert cp.get_transaction_meter_values(1)["status"] == "available"
+
+
+async def test_boot_no_evse_stop_target(hass):
+    """A new start without an EVSE invalidates a pre-boot stop target."""
+    cp = _station(hass, 1, 1)
+    _event(cp, "T", 0, 0, "Started", (2, 1))
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 0, 1, "Started", None)
+    cp._get_inventory = AsyncMock()
+    cp.call = AsyncMock()
+    assert not await cp.stop_transaction(2)
+    cp.call.assert_not_awaited()
+    assert not cp.session_transaction_id(1)
+    assert not cp.session_transaction_id(2)
+    _event(cp, "T", 1, 2)
+    assert cp.session_transaction_id(1) == "T"
