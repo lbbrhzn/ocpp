@@ -1000,6 +1000,7 @@ class ChargePoint(cp):
         return {
             "status": resp.status,
             "connector_id": conn_id,
+            "reported_connector_id": resp.connector_id,
             "schedule_start": resp.schedule_start,
             "charging_schedule": schedule,
         }

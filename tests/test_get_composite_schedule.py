@@ -101,6 +101,7 @@ async def test_huawei_schedule(station):
     assert result == {
         "status": "Accepted",
         "connector_id": 1,
+        "reported_connector_id": 1,
         "schedule_start": START,
         "charging_schedule": {
             "duration": 60,
@@ -111,6 +112,27 @@ async def test_huawei_schedule(station):
             ],
         },
     }
+
+
+@pytest.mark.parametrize("target", [0, 1])
+async def test_missing_connector_id(station, target):
+    """An accepted schedule may omit the connector, even for a station query."""
+    _, read, _ = station()
+    result = await read(
+        {
+            "status": "Accepted",
+            "scheduleStart": START,
+            "chargingSchedule": {
+                "duration": 60,
+                "chargingRateUnit": "W",
+                "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 11040}],
+            },
+        },
+        conn_id=target,
+    )
+    assert result["connector_id"] == target
+    assert result["reported_connector_id"] is None
+    assert result["charging_schedule"]["duration"] == 60
 
 
 async def test_decimal_limits_are_json_numbers(station):
@@ -131,6 +153,7 @@ async def test_decimal_limits_are_json_numbers(station):
         conn_id=0,
     )
     assert frames == [("GetCompositeSchedule", {"connectorId": 0, "duration": 3600})]
+    assert result["reported_connector_id"] == 0
     schedule = json.loads(json.dumps(result))["charging_schedule"]
     assert schedule["min_charging_rate"] == 6.1
     assert schedule["charging_schedule_period"] == [
@@ -178,6 +201,7 @@ async def test_rejected(station):
     _, read, _ = station()
     result = await read({"status": "Rejected"})
     assert result["status"] == "Rejected"
+    assert result["reported_connector_id"] is None
     assert result["charging_schedule"] is None
     _, read, frames = station(V201)
     result = await read(
