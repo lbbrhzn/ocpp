@@ -162,6 +162,10 @@ Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits
 that apply over a time interval. The action sends one read-only request.
 It does not set or clear profiles, start charging, or poll the charger.
 
+While a schedule request is still queued, remote stops and
+`SetChargingProfile` calls on the same charger go first. If the charger
+reconnects before the request is sent, the read fails.
+
 A remote stop or a change to a charging limit cannot interrupt a schedule
 request already sent to the same charger. It may have to wait for the reply
 or for the read to time out. The one-second timeout covers the entire read,
