@@ -365,3 +365,62 @@ async def test_complete_map_can_resolve_partial_inventory(hass):
     cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
     _event(cp, "T", 0, 0, "Started", (1,))
     assert cp.session_transaction_id(1) == "T"
+
+
+async def test_invalid_meter_container_keeps_session(hass):
+    """A malformed meter container cannot replace session identity."""
+    cp = _station(hass, 1)
+    _event(cp, "A", 0, 1, "Started", state="SuspendedEV")
+    before = cp.get_transaction_meter_values(1)
+    assert before["transaction_id"] == "A"
+    _custom(cp, 1, 1)
+    assert cp.get_transaction_meter_values(1)["session_key"] == before["session_key"]
+    assert cp.session_transaction_id(1) == "A"
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+async def test_replay_exception_preserves_later_status(hass):
+    """Isolate a conversion failure during replay from the next fault."""
+    cp = _pending(hass)
+    _event(cp, "A", 0, 1)
+    cp.on_status_notification("2025-01-01T00:00:02Z", "Faulted", 1, 1)
+    with patch.object(cp, "_convert_samples", side_effect=ValueError) as convert:
+        _settle(cp)
+        convert.assert_called_once()
+    assert 1 in cp._faulted_meters
+
+
+async def test_evicted_duplicate_pause_does_not_change_bound(hass):
+    """A repeated sequence with a later timestamp cannot suppress fresh data."""
+    cp = _pending(hass)
+    with patch("custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 1):
+        _event(cp, "A", 0, 1, state="SuspendedEV")
+        _event(cp, "X", 0, 1, "Ended")
+        assert "A" in cp._deferred_events
+        _event(cp, "A", 0, 3, state="SuspendedEV")
+        _event(cp, "A", 1, 2, state="Charging")
+    _settle(cp)
+    result = cp.get_transaction_meter_values(1)
+    assert result["status"] == "available"
+    assert result["transaction_id"] == "A"
+    assert result["meter_values"][0]["timestamp"] == "2025-01-01T00:00:02Z"
+
+
+async def test_preboot_history_is_bounded(hass):
+    """Keep the most recent ID when boot evidence reaches capacity."""
+    cp = _station(hass, 1)
+    with patch("custom_components.ocpp.ocppv201._MAX_ORDERING_RECORDS", 1):
+        _event(cp, "A", 0, 1, "Started")
+        _reboot(cp)
+        _event(cp, "B", 0, 2, "Started")
+        _reboot(cp)
+    assert set(cp._preboot_ids) == {"B"}
+    _event(cp, "C", 0, 3, "Started")
+    _reboot(cp)
+    assert set(cp._preboot_ids) == {"B", "C"}
+
+
+def test_malformed_measurand_is_not_energy():
+    """Reject invalid measurand types before interpreting unit defaults."""
+    assert _sample({"value": 5})["unit"] == "Wh"
+    assert _sample({"value": 5, "measurand": None}) is None
