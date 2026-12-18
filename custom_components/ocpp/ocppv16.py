@@ -1,6 +1,7 @@
 """Representation of a OCPP 1.6 charging station."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, UTC
 import hashlib
@@ -200,6 +201,9 @@ class ChargePoint(cp):
         # a settled connector is its sole possible owner; otherwise the final
         # figures are omitted rather than knowingly cross-applied.
         self._pending_stops: list[dict] = []
+        # Retries may arrive after a new start has replaced _ended_tx.
+        # Keep only the three mandatory stop fields, never tags or samples.
+        self._recent_stops: deque[tuple[int, str, int]] = deque(maxlen=64)
         # Not atomic on purpose: Home Assistant's atomic writes fsync, which it
         # documents as able to block for seconds, and this state is best
         # effort - the loader tolerates a torn file and the clock still bounds
@@ -2087,6 +2091,22 @@ class ChargePoint(cp):
     def on_stop_transaction(self, meter_stop, timestamp, transaction_id, **kwargs):
         """Stop the current transaction (multi-connector)."""
 
+        # A retry can have a new CALL id. Resolve it before the fallback
+        # can attribute the old stop to a different live connector.
+        key = (transaction_id, timestamp, meter_stop)
+        if key not in self._recent_stops and not any(
+            pending["key"] == key for pending in self._pending_stops
+        ):
+            self._apply_transaction_stop(key, kwargs.get(om.reason.name))
+            self._recent_stops.append(key)
+            self.hass.async_create_task(self.update(self.settings.cpid))
+        return call_result.StopTransaction(
+            id_tag_info={om.status: AuthorizationStatus.accepted.value}
+        )
+
+    def _apply_transaction_stop(self, key, reason) -> None:
+        """Apply one new stop or hold it until ownership can be resolved."""
+        transaction_id, _, meter_stop = key
         self._ensure_tx_store_loaded()
         conn = self._resolve_stop_connector(transaction_id)
         if conn is None:
@@ -2101,9 +2121,10 @@ class ChargePoint(cp):
                 # Keep the stop's payload for whichever of them ended.
                 self._pending_stops.append(
                     {
+                        "key": key,
                         "transaction_id": transaction_id,
                         "meter_stop": meter_stop,
-                        "reason": kwargs.get(om.reason.name, None),
+                        "reason": reason,
                         "candidates": set(live),
                     }
                 )
@@ -2122,29 +2143,19 @@ class ChargePoint(cp):
                     self.id,
                     transaction_id,
                 )
-            self.hass.async_create_task(self.update(self.settings.cpid))
-            return call_result.StopTransaction(
-                id_tag_info={om.status: AuthorizationStatus.accepted.value}
-            )
+            return
 
         # Reset active transaction (global + per-connector). A stop that names
         # this connector as a possible owner could have been a malformed
         # duplicate of this one, so it is discarded rather than left for
         # another connector to claim.
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
-        self._clear_transaction_state(
-            conn, transaction_id, kwargs.get(om.reason.name, None)
-        )
+        self._clear_transaction_state(conn, transaction_id, reason)
         self.active_transaction_id = 0
         self._apply_stop_energy(conn, meter_stop)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()
-
-        self.hass.async_create_task(self.update(self.settings.cpid))
-        return call_result.StopTransaction(
-            id_tag_info={om.status: AuthorizationStatus.accepted.value}
-        )
 
     @on(Action.data_transfer)
     def on_data_transfer(self, vendor_id, **kwargs):
