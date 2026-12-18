@@ -619,3 +619,90 @@ async def test_missing_value(hass):
         meter_value=[{"timestamp": timestamp, "sampled_value": [{}]}],
     )
     assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+@pytest.mark.parametrize("limit", [2, 1024])
+async def test_clock_change_after_eviction(hass, limit):
+    """A clock correction can make an evicted start look newer than a live one."""
+    from unittest.mock import patch
+
+    cp = _station(hass, 1, 1)
+    with patch("custom_components.ocpp.ocppv201._MAX_ORDERING_RECORDS", limit):
+        _event(cp, "C", 0, 10, "Started")
+        _event(cp, "C", 1, 11, "Ended")
+        _event(cp, "A", 0, 3, "Started")
+        before = cp.get_transaction_meter_values(1)
+        assert before["transaction_id"] == "A"
+        for i in range(limit - 1):
+            _event(cp, str(i), 0, 4, "Started", (2, 1))
+            _event(cp, str(i), 1, 5, "Ended", (2, 1))
+        assert "C" not in cp._tx_event_state
+        with patch.object(cp, "_report_transaction_end") as end:
+            _event(cp, "C", 0, 10, "Started")
+            end.assert_not_called()
+        assert cp.get_transaction_meter_values(1) == before
+        _event(cp, "D", 0, 12, "Started")
+        assert cp.session_transaction_id(1) == "D"
+
+
+async def test_partial_inventory_is_ambiguous(hass):
+    """An EVSE with no reported connectors still counts for address resolution."""
+    cp = _station(hass, 1, 0)
+    cp.settings.num_connectors = 1
+    _event(cp, "A", 0, 0, "Started")
+    before = cp.get_transaction_meter_values(1)
+    _event(cp, "B", 0, 1, "Started", None)
+    assert cp.get_transaction_meter_values(1) == before
+
+
+async def test_boot_ambiguous_same_evse(hass):
+    """A new start after boot cannot inherit a specific stop target."""
+    cp = _station(hass, 2)
+    _event(cp, "T", 0, 0, "Started", (1, 2))
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 0, 1, "Started", (1,))
+    assert not cp.session_transaction_id(2)
+
+
+async def test_invalid_unmapped_timestamp(hass):
+    """Malformed historical data must not prevent a later valid start."""
+    cp = _station(hass, 2)
+    cp.on_transaction_event(
+        "Ended", "invalid", "Authorized", 5, {"transaction_id": "T"}, evse={"id": 1}
+    )
+    _event(cp, "T", 0, 0, "Started")
+    assert cp.session_transaction_id(1) == "T"
+
+
+async def test_retry_deferred_at_capacity(hass):
+    """An unsuccessful promotion must leave pending evidence intact."""
+    from unittest.mock import patch
+
+    cp = _station(hass, 1, 1)
+    with patch("custom_components.ocpp.ocppv201._MAX_ORDERING_RECORDS", 1):
+        _event(cp, "A", 0, 0, "Started")
+        _event(cp, "B", 1, 1, port=None, state="SuspendedEV")
+        _event(cp, "B", 2, 2, port=(2, 1))
+        _event(cp, "A", 1, 3, "Ended")
+        _event(cp, "B", 2, 2, port=(2, 1))
+        assert cp.get_transaction_meter_values(2)["status"] == "no_matching_sample"
+
+
+async def test_boot_discards_pending_fault(hass):
+    """Do not replay an old connector fault into the next generation."""
+    cp = _mk_cp(hass)
+    cp._inventory = None
+    cp._evse_to_global.clear()
+    cp._global_to_evse.clear()
+    cp._inventory_mapping_pending = True
+    cp.on_status_notification("2025-01-01T00:00:01Z", "Faulted", 1, 1)
+    assert cp._pending_status_notifications
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 0, 2, "Started")
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._settle_inventory_boundary()
+    assert cp.get_transaction_meter_values(1)["status"] == "available"

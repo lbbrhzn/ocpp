@@ -137,6 +137,7 @@ class ChargePoint(cp):
         )
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
+        self._replay_cutoff: dict[int, datetime] = {}
         self._global_to_evse: dict[int, tuple[int, int]] = {}
         self._evse_to_global: dict[tuple[int, int], int] = {}
         self._pending_status_notifications: list[tuple[str, str, int, int]] = []
@@ -1334,6 +1335,8 @@ class ChargePoint(cp):
         # The clock may restart behind its previous value, so the bound that
         # judges replayed history must not outlive the generation that set it.
         self._tx_last_seen.clear()
+        self._replay_cutoff.clear()
+        self._pending_status_notifications.clear()
         # A transaction id can be reused in this new charger generation, and
         # the charger's clock and energy register can restart behind their old
         # values. Keep the id available for a remote stop, but do not attach
@@ -1820,7 +1823,6 @@ class ChargePoint(cp):
             self._deferred_events[tx_id] = record
             return True
 
-        self._deferred_events.pop(tx_id, None)
         if (
             tx_id not in self._tx_event_state
             and len(self._tx_event_state) >= _MAX_ORDERING_RECORDS
@@ -1836,6 +1838,7 @@ class ChargePoint(cp):
                 return False
             self._history_truncated = True
             self._tx_event_state.pop(victim)
+        self._deferred_events.pop(tx_id, None)
         self._tx_event_state[tx_id] = record
         return True
 
@@ -1874,7 +1877,8 @@ class ChargePoint(cp):
         if owner and not explicit_evse:
             return owner if raw_connector in (None, owner[1]) else None
         if not explicit_evse and (
-            len(self._global_to_evse) > 1
+            (self._inventory and self._inventory.evse_count > 1)
+            or len(self._global_to_evse) > 1
             or self._total_connectors() > 1
             or int(self.settings.num_connectors or 0) > 1
         ):
@@ -1935,7 +1939,10 @@ class ChargePoint(cp):
             if (
                 retained is not None
                 and explicit_evse
-                and self._global_to_evse[retained][0] != evse_id
+                and (
+                    event_type == TransactionEventEnumType.started.value
+                    or self._global_to_evse[retained][0] != evse_id
+                )
             ):
                 self._retire_reused_id(tx_id, None)
             if explicit_evse or (self._inventory and self._inventory.evse_count == 1):
@@ -2025,6 +2032,12 @@ class ChargePoint(cp):
             return response
         offline = bool(kwargs.get("offline", False))
         explicit_evse = (kwargs.get("evse") or {}).get("id") is not None
+        try:
+            t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            return response
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=UTC)
         target = self._transaction_target(
             tx_id,
             sequence,
@@ -2045,12 +2058,6 @@ class ChargePoint(cp):
         )
         is_started = event_type == TransactionEventEnumType.started.value
         is_ended = event_type == TransactionEventEnumType.ended.value
-        try:
-            t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except (AttributeError, TypeError, ValueError):
-            return response
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=UTC)
         foreign = bool(current_tx_id and current_tx_id != tx_id)
         # An online event for another transaction is normally current charger
         # evidence. Two shapes are history instead: an Ended says nothing
@@ -2069,7 +2076,11 @@ class ChargePoint(cp):
             # correction. Once history is incomplete an old start may
             # instead be a replay of a forgotten transaction.
             elif not is_started or self._history_truncated:
-                last_seen = self._tx_last_seen.get(global_idx)
+                last_seen = (
+                    self._replay_cutoff
+                    if self._history_truncated
+                    else self._tx_last_seen
+                ).get(global_idx)
                 history = last_seen is not None and t <= last_seen
         foreign_online = foreign and not offline and not history
         # An offline Started is history too: it records ordering only, so a
@@ -2090,6 +2101,11 @@ class ChargePoint(cp):
             return response
         global_idx = self._pair_to_global(evse_id, evse_conn_id)
         if applies_to_current_transaction and not offline:
+            # A clock correction can put an evicted start ahead of a live
+            # session. Keep the highest online timestamp across sessions.
+            self._replay_cutoff[global_idx] = max(
+                t, self._replay_cutoff.get(global_idx, t)
+            )
             self._retire_reused_id(tx_id, global_idx)
             pending_state = self._tx_event_state[tx_id].pop("state", None)
             if (
