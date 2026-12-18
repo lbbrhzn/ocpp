@@ -644,7 +644,7 @@ async def test_pending_stop_is_applied_to_the_connector_that_ended(hass, frozen_
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     first, _ = await _two_held(hass, cp)
-    assert cp._pending_stops[0]["meter_stop"] == 5000
+    assert next(iter(cp._pending_stops.values()))["meter_stop"] == 5000
 
     cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
     await hass.async_block_till_done()
@@ -653,7 +653,7 @@ async def test_pending_stop_is_applied_to_the_connector_that_ended(hass, frozen_
     assert cp._metrics[(2, "Stop.Reason")].value == "EVDisconnected"
     assert cp._metrics[(1, csess.session_energy)].value == 0.0
     assert cp._active_tx == {1: first, 2: 0}
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 def test_store_keys_differ_for_ids_that_slugify_alike():
@@ -779,7 +779,7 @@ async def test_two_unattributed_stops_are_not_cross_applied(hass, frozen_time):
         assert cp._active_tx[conn] == 0
         assert cp._metrics[(conn, csess.session_energy)].value == 0.0
         assert cp._metrics[(conn, "Stop.Reason")].value is None
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 async def test_sequential_unattributed_stops_each_reach_their_connector(
@@ -805,7 +805,7 @@ async def test_sequential_unattributed_stops_each_reach_their_connector(
     assert cp._metrics[(1, "Stop.Reason")].value == "Local"
     assert cp._metrics[(2, csess.session_energy)].value == 7.0
     assert cp._metrics[(2, "Stop.Reason")].value == "Remote"
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 async def test_a_connector_settled_as_running_gives_up_its_claim(hass, frozen_time):
@@ -824,7 +824,7 @@ async def test_a_connector_settled_as_running_gives_up_its_claim(hass, frozen_ti
 
     assert cp._metrics[(2, csess.session_energy)].value == 3.0
     assert cp._metrics[(2, "Stop.Reason")].value == "Local"
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -5.0])
@@ -891,7 +891,7 @@ async def test_a_stop_no_held_connector_can_own_is_discarded(hass, frozen_time):
     await hass.async_block_till_done()
 
     assert cp._tx_indeterminate == set()
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 # --------------------------------------------------------------------------
@@ -918,7 +918,7 @@ async def test_a_known_stop_on_a_candidate_invalidates_the_pending_stop(
     cp.on_stop_transaction(
         meter_stop=3000, timestamp=None, transaction_id=first, reason="Local"
     )
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
     cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
     await hass.async_block_till_done()
 
@@ -943,7 +943,7 @@ async def test_a_new_start_on_a_candidate_invalidates_the_pending_stop(
 
     cp.on_start_transaction(1, "tag-c", 1500)
     assert cp._tx_indeterminate == {2}
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
     cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
     await hass.async_block_till_done()
 
@@ -968,7 +968,7 @@ async def test_closing_values_on_a_candidate_do_not_claim_the_pending_stop(
 
     cp.on_meter_values(**_meter_values(first, context="Transaction.End"))
     assert cp._tx_indeterminate == {2}
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
     assert cp._metrics[(1, "Stop.Reason")].value is None
     cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
     await hass.async_block_till_done()
@@ -996,7 +996,7 @@ async def test_foreign_closing_values_do_not_settle_a_held_connector(
     cp.on_stop_transaction(
         meter_stop=5000, timestamp=None, transaction_id=9999, reason="EVDisconnected"
     )
-    pending = list(cp._pending_stops)
+    pending = cp._pending_stops.copy()
 
     cp.on_meter_values(
         **_meter_values(first + 500, context="Transaction.End", value="9000")
@@ -1061,7 +1061,7 @@ async def test_old_ended_id_does_not_settle_a_new_adopted_held_session(
         meter_stop=3000, timestamp=None, transaction_id=9999, reason="Remote"
     )
     assert cp._tx_indeterminate == {1, 2}
-    pending = list(cp._pending_stops)
+    pending = cp._pending_stops.copy()
 
     cp.on_meter_values(**_meter_values(old, context="Transaction.End"))
     await hass.async_block_till_done()
@@ -1182,7 +1182,7 @@ async def test_a_stop_is_resolved_by_the_recorded_metric_alone(hass, frozen_time
 
     assert cp._metrics[(2, csess.transaction_id)].value == 0
     assert cp._tx_indeterminate == set()
-    assert cp._pending_stops == []
+    assert not cp._pending_stops
 
 
 async def test_an_id_recorded_on_two_connectors_holds_both(hass, frozen_time):
@@ -1197,7 +1197,7 @@ async def test_an_id_recorded_on_two_connectors_holds_both(hass, frozen_time):
     await hass.async_block_till_done()
 
     assert cp._tx_indeterminate == {1, 2}
-    assert [p["candidates"] for p in cp._pending_stops] == [{1, 2}]
+    assert [p["candidates"] for p in cp._pending_stops.values()] == [{1, 2}]
 
 
 async def test_an_unreadable_meter_stop_records_no_session_energy(hass, frozen_time):

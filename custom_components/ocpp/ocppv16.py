@@ -200,7 +200,7 @@ class ChargePoint(cp):
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
         # figures are omitted rather than knowingly cross-applied.
-        self._pending_stops: list[dict] = []
+        self._pending_stops: dict[tuple[int, str, int], dict] = {}
         # Retries may arrive after a new start has replaced _ended_tx.
         # Keep only the three mandatory stop fields, never tags or samples.
         self._recent_stops: deque[tuple[int, str, int]] = deque(maxlen=64)
@@ -452,9 +452,11 @@ class ChargePoint(cp):
         Used when the connector proves its transaction is still running: the
         stop was not its, so it is kept for the remaining candidates.
         """
-        for pending in self._pending_stops:
+        for pending in self._pending_stops.values():
             pending["candidates"].discard(connector_id)
-        self._pending_stops = [p for p in self._pending_stops if p["candidates"]]
+        self._pending_stops = {
+            k: p for k, p in self._pending_stops.items() if p["candidates"]
+        }
 
     def _invalidate_pending_stops(self, connector_id: int, evidence: str) -> None:
         """Drop every pending stop this connector could have owned.
@@ -464,9 +466,11 @@ class ChargePoint(cp):
         it - means an unattributed stop naming it may have been a malformed
         duplicate for it, so no other candidate can be shown to own it.
         """
-        remaining = [
-            p for p in self._pending_stops if connector_id not in p["candidates"]
-        ]
+        remaining = {
+            k: p
+            for k, p in self._pending_stops.items()
+            if connector_id not in p["candidates"]
+        }
         dropped = len(self._pending_stops) - len(remaining)
         self._pending_stops = remaining
         if dropped:
@@ -503,11 +507,16 @@ class ChargePoint(cp):
         first, so both sessions keep their last periodic figures rather than
         knowingly receiving another session's final reading and reason.
         """
-        mine = [p for p in self._pending_stops if connector_id in p["candidates"]]
+        mine = [
+            (k, p)
+            for k, p in self._pending_stops.items()
+            if connector_id in p["candidates"]
+        ]
         self._forget_stop_candidate(connector_id)
         if len(mine) == 1:
-            self._pending_stops = [p for p in self._pending_stops if p is not mine[0]]
-            return mine[0]
+            key, pending = mine[0]
+            self._pending_stops.pop(key, None)
+            return pending
         if mine:
             _LOGGER.warning(
                 "%s: %s unattributed stops could belong to connector %s; its final "
@@ -2094,9 +2103,7 @@ class ChargePoint(cp):
         # A retry can have a new CALL id. Resolve it before the fallback
         # can attribute the old stop to a different live connector.
         key = (transaction_id, timestamp, meter_stop)
-        if key not in self._recent_stops and not any(
-            pending["key"] == key for pending in self._pending_stops
-        ):
+        if key not in self._recent_stops and key not in self._pending_stops:
             self._apply_transaction_stop(key, kwargs.get(om.reason.name))
             self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StopTransaction(
@@ -2118,15 +2125,11 @@ class ChargePoint(cp):
             if live:
                 self._tx_indeterminate.update(live)
                 # Keep the stop's payload for whichever of them ended.
-                self._pending_stops.append(
-                    {
-                        "key": key,
-                        "transaction_id": transaction_id,
-                        "meter_stop": meter_stop,
-                        "reason": reason,
-                        "candidates": set(live),
-                    }
-                )
+                self._pending_stops[key] = {
+                    "meter_stop": meter_stop,
+                    "reason": reason,
+                    "candidates": set(live),
+                }
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s; cannot "
                     "tell which of connectors %s it ends, holding their session "
@@ -2145,19 +2148,16 @@ class ChargePoint(cp):
             self._recent_stops.append(key)
             return
 
-        # Reset active transaction (global + per-connector). A stop that names
-        # this connector as a possible owner could have been a malformed
-        # duplicate of this one, so it is discarded rather than left for
-        # another connector to claim.
+        # Finalize the readings while a failed attempt still has a known
+        # owner. A retry must never resolve against a different connector.
+        self._apply_stop_energy(conn, meter_stop)
+        self._zero_flow_measurands(conn)
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
         self._clear_transaction_state(conn, transaction_id, reason)
         # Once the owner is cleared a retry can no longer be attributed
-        # safely, even if a later metric or persistence update fails.
+        # safely, even if scheduling persistence fails.
         self._recent_stops.append(key)
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
-
-        self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()
 
     @on(Action.data_transfer)

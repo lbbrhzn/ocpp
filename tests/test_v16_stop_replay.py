@@ -181,3 +181,21 @@ async def test_oldest_recent_stop_at_capacity(hass):
     await hass.async_block_till_done()
     assert cp._active_tx == {1: current}
     assert cp.active_transaction_id == current
+
+
+async def test_retry_after_energy_failure(hass, monkeypatch):
+    """Retry with the original owner if the final reading could not be applied."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    second = cp.on_start_transaction(2, "tag-b", 2000).transaction_id
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "_apply_stop_energy", Mock(side_effect=RuntimeError))
+        with pytest.raises(RuntimeError):
+            cp.on_stop_transaction(5000, STOPPED, first)
+    assert cp._active_tx == {1: first, 2: second}
+    response = cp.on_stop_transaction(5000, STOPPED, first)
+    await hass.async_block_till_done()
+    assert response.id_tag_info["status"] == "Accepted"
+    assert cp._metrics[(1, Session.session_energy)].value == 4.0
+    assert cp._active_tx == {1: 0, 2: second}
