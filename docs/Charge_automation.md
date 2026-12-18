@@ -195,6 +195,7 @@ For example, a charger might report the following schedule:
 ```yaml
 status: Accepted
 connector_id: 1
+reported_connector_id: 1
 schedule_start: "2026-01-01T10:00:00Z"
 charging_schedule:
   duration: 60
@@ -211,7 +212,14 @@ Each `start_period` is an offset in seconds from `schedule_start`.
 Check the returned unit and time range before using the periods. This is the
 charger's calculation, not a measurement of power drawn by the vehicle.
 
-`connector_id` identifies the requested connector. OCPP 2.0.1 also returns
+`connector_id` identifies the requested connector. On OCPP 1.6,
+`reported_connector_id` is the connector ID in the reply, or `null` if
+the charger omitted it. Zero means the whole station. If your automation
+requires explicit confirmation, check that `reported_connector_id` equals
+`connector_id` before using the schedule. A conflicting ID raises an action
+error.
+
+OCPP 2.0.1 also returns
 `evse_id` and preserves any `status_info`, `custom_data` and EVSE schedule fields.
 A charger can reply with `status: Rejected` and no schedule. Check
 `schedule.status == 'Accepted'` and that `schedule.charging_schedule` contains
