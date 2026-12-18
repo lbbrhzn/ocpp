@@ -125,6 +125,7 @@ async def test_unconfigured_charger_needs_no_credentials(
 def debug_logs(caplog):
     """Capture the integration's logs from setup onwards."""
     caplog.set_level(logging.DEBUG, logger="custom_components.ocpp")
+    caplog.set_level(logging.DEBUG, logger="websockets")
     return caplog
 
 
@@ -155,3 +156,45 @@ async def test_authorization_key_is_not_logged(
             await ws.close()
     assert "Central settings" in debug_logs.text
     assert KEY not in debug_logs.text
+    # The server's websockets logger shows the handshake headers, with the Basic
+    # credentials hidden (the test's own client logs what it sends, so leave it out).
+    credentials = headers(CP_ID, KEY)["Authorization"].split()[1]
+    server = "\n".join(
+        record.getMessage()
+        for record in debug_logs.records
+        if not record.name.startswith("websockets.client")
+    )
+    assert "< Authorization: [redacted]" in server
+    assert credentials not in server
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "setup_config_entry", [config(9474, "cms_auth_strict_utf8")], indirect=True
+)
+@pytest.mark.parametrize("port", [9474])
+async def test_strictly_decoded_password_is_refused(
+    hass, socket_enabled, port, setup_config_entry, monkeypatch
+):
+    """Test a non-UTF-8 password gets 401, not 500, where websockets decodes strictly.
+
+    websockets 14.1, the oldest version the manifest allows, decodes the Basic password
+    as strict UTF-8, so parse_authorization_basic raises UnicodeDecodeError.
+    """
+
+    def strict(header: str):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr("custom_components.ocpp.api.parse_authorization_basic", strict)
+    cs = setup_config_entry
+    with pytest.raises(InvalidStatus) as err:
+        async with websockets.connect(
+            f"ws://127.0.0.1:{port}/{CP_ID}",
+            subprotocols=["ocpp1.6"],
+            additional_headers={
+                "Authorization": "Basic " + base64.b64encode(b"CP_auth:\xff").decode()
+            },
+        ):
+            pass
+    assert err.value.response.status_code == 401
+    assert CP_ID not in cs.charge_points

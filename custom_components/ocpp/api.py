@@ -49,6 +49,27 @@ from .enums import (
 from .chargepoint import SetVariableResult
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+
+class RedactAuthorization(logging.Filter):
+    """Hide the credentials in the request headers websockets logs at debug level."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Replace the value of an Authorization header line."""
+        if (
+            isinstance(record.args, tuple)
+            and len(record.args) == 2
+            and str(record.args[0]).lower() in ("authorization", "proxy-authorization")
+        ):
+            record.args = (record.args[0], "[redacted]")
+        return True
+
+
+# With debug logging on, websockets logs every request header, including a charger's
+# Basic credentials. The server logs through this child of "websockets.server", so
+# enabling "websockets" debug logging still shows the handshake, without the key.
+_WS_LOGGER: logging.Logger = logging.getLogger("websockets.server.ocpp")
+_WS_LOGGER.addFilter(RedactAuthorization())
 # Uncomment these when Debugging
 # logging.getLogger("asyncio").setLevel(logging.DEBUG)
 # logging.getLogger("websockets").setLevel(logging.DEBUG)
@@ -296,6 +317,7 @@ class CentralSystem:
             close_timeout=self.settings.websocket_close_timeout,
             ssl=self.ssl_context,
             process_request=self.process_request,
+            logger=_WS_LOGGER,
         )
         self._server = server
         return self
@@ -420,7 +442,10 @@ class CentralSystem:
                 request.headers["Authorization"]
             )
             password_bytes = password.encode()
-        except (LookupError, InvalidHeader, UnicodeEncodeError):
+        # UnicodeError covers both versions websockets allows: 14.x decodes the password
+        # as strict UTF-8 and raises UnicodeDecodeError; later versions keep the bytes as
+        # surrogates, so encoding the password raises UnicodeEncodeError.
+        except (LookupError, InvalidHeader, UnicodeError):
             username, password_bytes = "", b""
         if username == cp_id and hmac.compare_digest(password_bytes, key.encode()):
             return None
