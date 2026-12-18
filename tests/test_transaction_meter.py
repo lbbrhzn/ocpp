@@ -330,3 +330,23 @@ async def test_reconnect_keeps_rejected_timestamp(meter):
     assert not after["start_observed"]
     cp.on_meter_values(1, [_group(datetime.now(UTC).isoformat())], transaction_id=tx)
     assert (await read())["status"] == "available"
+
+
+async def test_adopted_session_rejects_foreign_and_malformed_data(hass):
+    """The shared cache must neither invent a start nor accept partial groups."""
+    from custom_components.ocpp.enums import HAChargerSession
+
+    from .test_charge_point_core import _mk_cp as make_base_cp
+
+    cp = make_base_cp(hass)
+    cp._metrics[(1, HAChargerSession.transaction_id)].value = "current"
+    initial = cp.get_transaction_meter_values(1)
+    assert initial["transaction_started_at"] is None
+    assert not initial["start_observed"]
+    group = _group("2025-01-01T00:00:00Z")
+    received = datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC).timestamp()
+    cp._record_transaction_meter_values(1, "other", [group], received_at=received)
+    assert cp.get_transaction_meter_values(1) == initial
+    group["sampled_value"].append(None)
+    cp._record_transaction_meter_values(1, "current", [group], received_at=received)
+    assert cp.get_transaction_meter_values(1) == initial

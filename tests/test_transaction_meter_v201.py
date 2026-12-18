@@ -254,3 +254,19 @@ async def test_missing_evse_suspends_only_the_matching_transaction(hass):
     )
     assert cp.get_transaction_meter_values(1) == first
     assert cp.get_transaction_meter_values(2)["status"] == "no_matching_sample"
+
+
+async def test_unattributed_start_still_answers_authorization(hass):
+    """An omitted EVSE must not suppress the reply required for an ID token."""
+    cp = _two_active_evses(hass)
+    before = [cp.get_transaction_meter_values(n) for n in (1, 2)]
+    response = cp.on_transaction_event(
+        "Started",
+        "2025-01-01T00:00:02Z",
+        "Authorized",
+        0,
+        {"transaction_id": "unmapped"},
+        id_token={"type": "Local", "id_token": "local"},
+    )
+    assert response.id_token_info == {"status": "Accepted"}
+    assert [cp.get_transaction_meter_values(n) for n in (1, 2)] == before
