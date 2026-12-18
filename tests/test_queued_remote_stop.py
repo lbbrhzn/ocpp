@@ -181,12 +181,14 @@ async def test_stale_global_id(charger):
     assert not frames
 
 
-@pytest.mark.parametrize("change", ["neighbour", "lost_metric", "legacy_changed"])
+@pytest.mark.parametrize(
+    "change", ["neighbour", "lost_metric", "legacy_changed", "legacy_delayed"]
+)
 async def test_global_stop_evidence(charger, change):
     """Preserve a unique metric owner and reject a weaker or changed target."""
     cp, frames = charger
     cp._active_tx.clear()
-    if change == "legacy_changed":
+    if change.startswith("legacy_"):
         cp.num_connectors = 1
     else:
         cp._metrics[(1, Session.transaction_id)].value = 42
@@ -202,6 +204,8 @@ async def test_global_stop_evidence(charger, change):
             cp.num_connectors = 1
         else:
             cp.active_transaction_id = 43
+            if change == "legacy_delayed":
+                cp._metrics[(1, Session.transaction_id)].value = 42
     if change == "neighbour":
         assert await pending
         assert frames == [("RemoteStopTransaction", {"transactionId": 42})]

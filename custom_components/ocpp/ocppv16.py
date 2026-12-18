@@ -1490,6 +1490,7 @@ class ChargePoint(cp):
                 or self.charger_generation != generation
                 or self._session_tokens.get(owner) is not token
                 or self._stop_owner(tx_id, allow_legacy=legacy) != owner
+                or (legacy and self.active_transaction_id != tx_id)
                 or (mapped and not self._active_tx.get(owner))
                 # A first meter reading can supply a missing start time.
                 or (started is not None and self._tx_started_at.get(owner) != started)
