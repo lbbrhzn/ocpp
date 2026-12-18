@@ -270,3 +270,18 @@ async def test_unattributed_start_still_answers_authorization(hass):
     )
     assert response.id_token_info == {"status": "Accepted"}
     assert [cp.get_transaction_meter_values(n) for n in (1, 2)] == before
+
+
+@pytest.mark.parametrize("kind", ["Updated", "Ended"])
+async def test_unattributed_event_blocks_an_older_start(hass, kind):
+    """Late starts must not displace a live session after an unmapped event."""
+    cp = _two_active_evses(hass)
+    before = [cp.get_transaction_meter_values(n) for n in (1, 2)]
+    _event(cp, 5, tx="C", evse=None, kind=kind)
+    _event(cp, 0, tx="C", evse=1, kind="Started")
+    assert [cp.get_transaction_meter_values(n) for n in (1, 2)] == before
+    _event(cp, 6, tx="C", evse=1)
+    if kind == "Ended":
+        assert cp.get_transaction_meter_values(1) == before[0]
+    else:
+        assert cp.get_transaction_meter_values(1)["transaction_id"] == "C"

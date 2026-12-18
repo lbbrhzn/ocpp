@@ -1726,6 +1726,42 @@ class ChargePoint(cp):
                     ):
                         self._metrics[(global_idx, measurand)].value = 0
 
+    def _advance_transaction_event(
+        self, tx_id: str, sequence: int, event_type: str
+    ) -> bool:
+        """Track transaction ordering independently of connector attribution."""
+        previous = self._tx_event_state.get(tx_id)
+        if previous and (sequence <= previous["seq"] or previous["ended"]):
+            _LOGGER.debug(
+                "%s: ignored stale TransactionEvent tx=%s seq=%s (last=%s ended=%s)",
+                self.id,
+                tx_id,
+                sequence,
+                previous["seq"],
+                previous["ended"],
+            )
+            return False
+        if tx_id not in self._tx_event_state and len(self._tx_event_state) >= 1024:
+            ended = next(
+                (key for key, state in self._tx_event_state.items() if state["ended"]),
+                None,
+            )
+            if ended is None:
+                _LOGGER.warning(
+                    "%s: evicted the oldest TransactionEvent ordering record "
+                    "to admit tx=%s because the per-generation guard is full",
+                    self.id,
+                    tx_id,
+                )
+                self._tx_event_state.pop(next(iter(self._tx_event_state)))
+            else:
+                self._tx_event_state.pop(ended)
+        self._tx_event_state[tx_id] = {
+            "seq": sequence,
+            "ended": event_type == TransactionEventEnumType.ended.value,
+        }
+        return True
+
     @on(Action.transaction_event)
     def on_transaction_event(
         self,
@@ -1793,6 +1829,8 @@ class ChargePoint(cp):
                 or self._total_connectors() > 1
                 or int(self.settings.num_connectors or 0) > 1
             ):
+                # An older Started replay must not displace a live session.
+                self._advance_transaction_event(tx_id, sequence, event_type)
                 if kwargs.get("id_token"):
                     response.id_token_info = {
                         "status": AuthorizationStatusEnumType.accepted
@@ -1859,36 +1897,8 @@ class ChargePoint(cp):
                 self._report_evse_status(evse_id, station_v16)
             return response
 
-        previous = self._tx_event_state.get(tx_id)
-        if previous and (sequence <= previous["seq"] or previous["ended"]):
-            _LOGGER.debug(
-                "%s: ignored stale TransactionEvent tx=%s seq=%s (last=%s ended=%s)",
-                self.id,
-                tx_id,
-                sequence,
-                previous["seq"],
-                previous["ended"],
-            )
+        if not self._advance_transaction_event(tx_id, sequence, event_type):
             return response
-        if tx_id not in self._tx_event_state and len(self._tx_event_state) >= 1024:
-            ended = next(
-                (key for key, state in self._tx_event_state.items() if state["ended"]),
-                None,
-            )
-            if ended is None:
-                _LOGGER.warning(
-                    "%s: evicted the oldest TransactionEvent ordering record "
-                    "to admit tx=%s because the per-generation guard is full",
-                    self.id,
-                    tx_id,
-                )
-                self._tx_event_state.pop(next(iter(self._tx_event_state)))
-            else:
-                self._tx_event_state.pop(ended)
-        self._tx_event_state[tx_id] = {
-            "seq": sequence,
-            "ended": event_type == TransactionEventEnumType.ended.value,
-        }
 
         offline = bool(kwargs.get("offline", False))
         global_idx = self._pair_to_global(evse_id, evse_conn_id)
