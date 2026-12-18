@@ -7,9 +7,9 @@ from math import isfinite
 import secrets
 
 
-def _sample(raw: dict) -> dict | None:
+def _sample(raw: dict, *, legacy: bool = False) -> dict | None:
     """Expose numeric measurements, without signatures or vendor extensions."""
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or "signed_meter_value" in raw:
         return None
     if raw.get("format", "Raw") != "Raw" or raw.get("context") == "Transaction.End":
         return None
@@ -25,10 +25,14 @@ def _sample(raw: dict) -> dict | None:
         return None
     if not isfinite(value):
         return None
+    measurand = raw.get("measurand", "Energy.Active.Import.Register")
+    if not isinstance(measurand, str):
+        return None
+    default = "Wh" if legacy or measurand.startswith("Energy.") else None
     result = {
-        "measurand": raw.get("measurand", "Energy.Active.Import.Register"),
+        "measurand": measurand,
         "value": value,
-        "unit": unit.get("unit", raw.get("unit", "Wh")),
+        "unit": unit.get("unit", raw.get("unit", default)),
     }
     for key in ("phase", "location", "context", "format"):
         if key in raw:
@@ -54,7 +58,12 @@ class TransactionMeterValues:
         self.meter_values = []
 
     def record(
-        self, meter_values: list[dict], received_at: float, started_at: float | None
+        self,
+        meter_values: list[dict],
+        received_at: float,
+        started_at: float | None,
+        *,
+        legacy: bool = False,
     ) -> None:
         """Keep newer groups from a single message, in source time order."""
         groups = []
@@ -73,7 +82,12 @@ class TransactionMeterValues:
                 continue
             # Reject the entire timestamp if any sample is unusable, even
             # when a duplicate timestamp occurs later in the same frame.
-            samples = [_sample(raw) for raw in group.get("sampled_value", [])]
+            raw_samples = group.get("sampled_value")
+            samples = (
+                [_sample(raw, legacy=legacy) for raw in raw_samples]
+                if isinstance(raw_samples, list)
+                else []
+            )
             if not samples or None in samples:
                 invalid.add(ts)
             else:

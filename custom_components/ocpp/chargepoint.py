@@ -675,7 +675,10 @@ class ChargePoint(cp):
         ):
             return
         self._meter_session(connector_id, tx).record(
-            meter_values, received_at, self._meter_session_start(connector_id)
+            meter_values,
+            received_at,
+            self._meter_session_start(connector_id),
+            legacy=self._ocpp_version == "1.6",
         )
 
     def get_transaction_meter_values(self, connector_id: int) -> dict:

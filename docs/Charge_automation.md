@@ -238,7 +238,9 @@ charger reports charging again.
 
 The action retains newly dated groups from the latest qualifying message,
 ordered by charger timestamp. Each group contains its own numeric samples.
-The 2.0.1 unit multiplier is applied to the value. Readings without a time
+The 2.0.1 unit multiplier is applied to the value. An omitted unit defaults
+to Wh on 1.6 and for energy on 2.0.1. Other unitless 2.0.1 samples return
+`null` for the unit. Readings without a time
 zone, before a known start, after receipt, or no newer than the previous
 message's latest observed group are skipped. A non-numeric, signed or
 otherwise unusable sample invalidates its whole timestamp, including
