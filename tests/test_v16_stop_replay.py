@@ -1,13 +1,13 @@
 """Retries of incoming OCPP 1.6 stops must not affect other transactions."""
 
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
 
-from .test_v16_transaction_identity import _mk_cp, _settle
+from .test_v16_transaction_identity import _meter_values, _mk_cp, _settle
 
 STOPPED = "2026-12-18T07:15:00Z"
 
@@ -230,3 +230,159 @@ async def test_invalid_meter_value_with_validation_disabled(hass):
         assert response.id_tag_info["status"] == "Accepted"
     await hass.async_block_till_done()
     assert cp._active_tx == {1: 0, 2: second}
+
+
+@pytest.mark.parametrize("tx", [4242, 2147483646, 2147483647])
+async def test_exact_owner_becomes_known(hass, tx):
+    """A retry can finish an adopted session without fallback."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    stop = (5000, "2026-12-18T07:15:00Z", tx)
+    assert cp.on_stop_transaction(*stop).id_tag_info["status"] == "Accepted"
+    message = _meter_values(tx)
+    message["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**message)
+    assert cp._active_tx[1] == tx
+    assert cp.on_stop_transaction(*stop).id_tag_info["status"] == "Accepted"
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(1)
+
+
+async def test_bounded_pending(hass, monkeypatch):
+    """Dropping a stop must not turn an ambiguous reading into a unique one."""
+    monkeypatch.setattr("custom_components.ocpp.ocppv16._MAX_PENDING_STOPS", 1)
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_start_transaction(1, "a", 0)
+    cp.on_start_transaction(2, "b", 0)
+    cp.on_stop_transaction(5000, STOPPED, 42)
+    cp.on_stop_transaction(6000, "x" * 10000, 43)
+    assert len(cp._pending_stops) == 1
+    assert all(len(k) == 32 for k in cp._recent_stops)
+    cp.on_status_notification(1, "NoError", "Available")
+    cp.on_status_notification(2, "NoError", "Charging")
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value != 5
+    assert not cp._overflow_candidates
+
+
+async def test_unowned_retry_reused_local_id(hass):
+    """A later local start is not the previously unknown session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    cp._last_tx_id = 4241
+    with patch("custom_components.ocpp.ocppv16.time.time", return_value=4242):
+        assert cp.on_start_transaction(1, "a", 0).transaction_id == 4242
+    _adopt(cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4242
+
+
+async def test_fallback_seals_adopted_id(hass):
+    """A fallback end also closes retries for the actual owner."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    _adopt(cp)
+    assert cp._active_tx[1] == 4242
+    cp.on_stop_transaction(7000, STOPPED, 9999)
+    assert not cp._active_tx[1]
+    cp._active_tx[1] = 4242
+    cp._metrics[(1, Session.transaction_id)].value = 4242
+    _adopt(cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4242
+
+
+async def test_malformed_adopted_end(hass):
+    """An unusable reading must preserve the previous energy on retry."""
+    from custom_components.ocpp.enums import HAChargerStatuses
+
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction([], STOPPED, 4242)
+    _adopt(cp)
+    cp._metrics[(1, Session.meter_start)].value = 1
+    cp._metrics[(1, Session.session_energy)].value = 3
+    cp.on_stop_transaction([], STOPPED, 4242, reason="x" * 10000)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[1]
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, HAChargerStatuses.stop_reason)].value is None
+
+
+def _adopt(cp, stamp="2026-12-18T07:14:00Z"):
+    message = _meter_values(4242)
+    message["meter_value"][0]["timestamp"] = stamp
+    cp.on_meter_values(**message)
+    assert cp._active_tx[1] == 4242
+
+
+@pytest.mark.parametrize(
+    "stamp", ["2026-12-18T08:00:00Z", "invalid", "2026-12-18T07:14:00"]
+)
+async def test_unknown_or_later_reading_blocks_retry(hass, stamp):
+    """ID equality alone cannot establish that the retry belongs to this session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    _adopt(cp, stamp)
+    assert (
+        cp.on_stop_transaction(5000, STOPPED, 4242).id_tag_info["status"] == "Accepted"
+    )
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4242
+
+
+async def test_completion_refreshes_retention(hass):
+    """A delayed completion gets the same retry protection as a direct end."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    for tx in range(1, 64):
+        cp.on_stop_transaction(5000, STOPPED, tx)
+    _adopt(cp)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    assert not cp._active_tx[1]
+    second = cp.on_start_transaction(1, "b", 6000).transaction_id
+    cp.on_stop_transaction(7000, STOPPED, second)
+    current = cp.on_start_transaction(1, "c", 8000).transaction_id
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == current
+
+
+@pytest.mark.parametrize("traffic", [63, 64, 65])
+async def test_pending_completion_refreshes_retention(hass, traffic):
+    """Late attribution on one connector survives turnover on both."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_start_transaction(1, "a", 0)
+    cp.on_start_transaction(2, "b", 0)
+    cp.on_stop_transaction(5000, STOPPED, 4242)
+    cp.on_status_notification(2, "NoError", "Charging")
+    for tx in range(1, traffic + 1):
+        cp._active_tx[2] = tx
+        cp._metrics[(2, Session.transaction_id)].value = tx
+        cp.on_stop_transaction(6000, STOPPED, tx)
+    cp.on_status_notification(1, "NoError", "Available")
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    second = cp.on_start_transaction(1, "b", 6000).transaction_id
+    cp.on_stop_transaction(7000, STOPPED, second)
+    current = cp.on_start_transaction(1, "c", 8000).transaction_id
+    for tx in range(100, 162):
+        cp._active_tx[2] = tx
+        cp._metrics[(2, Session.transaction_id)].value = tx
+        cp.on_stop_transaction(9000, STOPPED, tx)
+    assert len(cp._recent_stops) == 64
+    with patch.object(cp, "_report_transaction_end") as end:
+        assert (
+            cp.on_stop_transaction(5000, STOPPED, 4242).id_tag_info["status"]
+            == "Accepted"
+        )
+        end.assert_not_called()
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == current

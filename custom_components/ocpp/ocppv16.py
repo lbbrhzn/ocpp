@@ -1,7 +1,6 @@
 """Representation of a OCPP 1.6 charging station."""
 
 import asyncio
-from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, UTC
 import hashlib
@@ -102,7 +101,19 @@ _REMOTE_START_PROFILE_BASE_ID = 4000
 _MAX_CONNECTORS = 10
 
 # StopTransaction identity: transaction ID, timestamp and final reading.
-_StopKey = tuple[int, str, str]
+_StopKey = bytes
+_MAX_PENDING_STOPS = 128
+
+
+def _stop_key(tx: int, timestamp, reading) -> bytes:
+    """Keep fixed-size fingerprints instead of untrusted fields."""
+    digest = hashlib.sha256()
+    for field in (tx, timestamp, reading):
+        raw = str(field).encode("utf-8", "surrogatepass")
+        digest.update(len(raw).to_bytes(8))
+        digest.update(raw)
+    return digest.digest()
+
 
 # Persisted transaction identity: the last id handed out (so ids stay unique
 # across restarts) and each running transaction's start time (so a session
@@ -205,8 +216,10 @@ class ChargePoint(cp):
         # figures are omitted rather than knowingly cross-applied.
         self._pending_stops: dict[_StopKey, dict] = {}
         # Retries may arrive after a new start has replaced _ended_tx.
-        # Keep only the three mandatory stop fields, never tags or samples.
-        self._recent_stops: deque[_StopKey] = deque(maxlen=64)
+        # A transaction fingerprint means received without any owner, not completed.
+        self._recent_stops: dict[_StopKey, bytes] = {}
+        self._overflow_candidates: set[int] = set()
+        self._retry_evidence: dict[int, tuple[bytes, datetime]] = {}
         self._last_stop_by_connector: dict[int, _StopKey] = {}
         # Not atomic on purpose: Home Assistant's atomic writes fsync, which it
         # documents as able to block for seconds, and this state is best
@@ -343,6 +356,7 @@ class ChargePoint(cp):
         """Return an id unique for this charge point, even within one second."""
         tx_id = max(int(time.time()), self._last_tx_id + 1)
         self._last_tx_id = tx_id
+        self._seal_unowned(tx_id)
         return tx_id
 
     def _set_session_start(
@@ -425,6 +439,11 @@ class ChargePoint(cp):
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
         self._report_transaction_end(connector_id, transaction_id)
+        self._retry_evidence.pop(connector_id, None)
+        self._seal_unowned(transaction_id)
+        self._seal_unowned(self._active_tx.get(connector_id))
+        self._seal_unowned(self._metric_transaction(connector_id))
+        self._overflow_candidates.discard(connector_id)
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._tx_started_at.pop(connector_id, None)
@@ -441,7 +460,7 @@ class ChargePoint(cp):
         try:
             session_kwh = int(meter_stop) / 1000.0 - float(self._metrics[ms_key].value)
         except Exception:
-            session_kwh = 0.0
+            return
         # A stop below the start value can't be told apart from a
         # session-relative meter, a meter replacement, a reset or a rollover,
         # so keep the session value already derived instead of publishing a
@@ -456,6 +475,7 @@ class ChargePoint(cp):
         Used when the connector proves its transaction is still running: the
         stop was not its, so it is kept for the remaining candidates.
         """
+        self._overflow_candidates.discard(connector_id)
         for pending in self._pending_stops.values():
             pending["candidates"].discard(connector_id)
         self._pending_stops = {
@@ -470,6 +490,7 @@ class ChargePoint(cp):
         it - means an unattributed stop naming it may have been a malformed
         duplicate for it, so no other candidate can be shown to own it.
         """
+        self._overflow_candidates.discard(connector_id)
         remaining = {
             k: p
             for k, p in self._pending_stops.items()
@@ -511,6 +532,9 @@ class ChargePoint(cp):
         first, so both sessions keep their last periodic figures rather than
         knowingly receiving another session's final reading and reason.
         """
+        if connector_id in self._overflow_candidates:
+            self._invalidate_pending_stops(connector_id, "exceeded pending capacity")
+            return None
         mine = [
             (k, p)
             for k, p in self._pending_stops.items()
@@ -520,6 +544,7 @@ class ChargePoint(cp):
         if len(mine) == 1:
             key, pending = mine[0]
             self._pending_stops.pop(key, None)
+            self._remember_stop(key)
             self._last_stop_by_connector[connector_id] = key
             return pending
         if mine:
@@ -1878,6 +1903,8 @@ class ChargePoint(cp):
         # Match is also false if no transaction is in progress, i.e. active_tx==transaction_id==0
         if transaction_id == active_tx and transaction_id != 0:
             transaction_matches = True
+            if not tx_ended and any(self._recent_stops.values()):
+                self._observe_retry_owner(connector_id, transaction_id, meter_value)
         elif transaction_id != 0 and tx_ended:
             # The closing values arrive once the transaction has been cleared, but
             # they belong to it and carry its final energy figures. Treating them
@@ -2101,31 +2128,95 @@ class ChargePoint(cp):
         self.hass.async_create_task(self.update(self.settings.cpid))
         return result
 
+    def _seal_unowned(self, tx: int) -> None:
+        """Close the retry window on a new local start or end."""
+        if tx:
+            fingerprint = _stop_key(tx, "", "")
+            for key, waiting in self._recent_stops.items():
+                if waiting == fingerprint:
+                    self._recent_stops[key] = b""
+
+    def _remember_stop(self, key: bytes, waiting: int = 0) -> None:
+        """Bound the combined receipt and completion history."""
+        # A newly completed stop gets its full retention window.
+        self._recent_stops.pop(key, None)
+        self._recent_stops[key] = _stop_key(waiting, "", "") if waiting else b""
+        if len(self._recent_stops) > 64:
+            del self._recent_stops[next(iter(self._recent_stops))]
+
+    def _observe_retry_owner(self, conn, tx, groups):
+        """Keep the latest charger timestamp only for potential retries."""
+        fingerprint = _stop_key(tx, "", "")
+        if fingerprint not in self._recent_stops.values():
+            return
+        for group in groups:
+            try:
+                stamp = datetime.fromisoformat(group["timestamp"])
+            except (TypeError, KeyError, ValueError):
+                continue
+            if stamp.tzinfo is None:
+                continue
+            previous = self._retry_evidence.get(conn)
+            if not previous or previous[0] != fingerprint or stamp > previous[1]:
+                self._retry_evidence[conn] = (fingerprint, stamp)
+
+    def _exact_stop_owner(self, tx: int, timestamp) -> int | None:
+        """Only complete a previously unowned receipt on unambiguous evidence."""
+        owners = [
+            conn
+            for conn in self._live_connectors()
+            if tx in (self._active_tx.get(conn), self._metric_transaction(conn))
+        ]
+        if len(owners) != 1:
+            return None
+        conn = owners[0]
+        evidence = self._retry_evidence.get(conn)
+        if not evidence or evidence[0] != _stop_key(tx, "", ""):
+            return None
+        try:
+            stopped = datetime.fromisoformat(timestamp)
+        except (ValueError, TypeError):
+            return None
+        if stopped.tzinfo is None or evidence[1] > stopped:
+            return None
+        if self._active_tx.get(conn) == self._metric_transaction(conn) == tx:
+            return conn
+        return None
+
     @on(Action.stop_transaction)
     def on_stop_transaction(self, meter_stop, timestamp, transaction_id, **kwargs):
-        """Stop the current transaction (multi-connector)."""
-
-        # A retry can have a new CALL id. Resolve it before the fallback
-        # can attribute the old stop to a different live connector.
-        # Keep the lookup hashable even when validation is disabled and
-        # the charger supplied a malformed reading. Process the original.
-        key = (int(transaction_id or 0), str(timestamp), str(meter_stop))
+        """Acknowledge retries without repeating single-connector fallback."""
+        tx = int(transaction_id or 0)
+        key = _stop_key(tx, timestamp, meter_stop)
         if (
-            key not in self._recent_stops
-            and key not in self._pending_stops
+            key not in self._pending_stops
             and key not in self._last_stop_by_connector.values()
         ):
-            self._apply_transaction_stop(key, meter_stop, kwargs.get(om.reason.name))
-            self.hass.async_create_task(self.update(self.settings.cpid))
+            if key not in self._recent_stops:
+                self._ensure_tx_store_loaded()
+                conn = self._resolve_stop_connector(tx)
+                self._apply_transaction_stop(
+                    key, tx, conn, meter_stop, kwargs.get(om.reason.name)
+                )
+                self.hass.async_create_task(self.update(self.settings.cpid))
+            elif (
+                self._recent_stops[key]
+                and (conn := self._exact_stop_owner(tx, timestamp)) is not None
+            ):
+                self._apply_transaction_stop(
+                    key, tx, conn, meter_stop, kwargs.get(om.reason.name)
+                )
+                self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StopTransaction(
             id_tag_info={om.status: AuthorizationStatus.accepted.value}
         )
 
-    def _apply_transaction_stop(self, key: _StopKey, meter_stop, reason) -> None:
+    def _apply_transaction_stop(
+        self, key: _StopKey, transaction_id: int, conn: int | None, meter_stop, reason
+    ) -> None:
         """Apply one new stop or hold it until ownership can be resolved."""
-        transaction_id = key[0]
-        self._ensure_tx_store_loaded()
-        conn = self._resolve_stop_connector(transaction_id)
+        if not isinstance(reason, str) or len(reason) > 64:
+            reason = None
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
@@ -2136,11 +2227,17 @@ class ChargePoint(cp):
             if live:
                 self._tx_indeterminate.update(live)
                 # Keep the stop's payload for whichever of them ended.
-                self._pending_stops[key] = {
-                    "meter_stop": meter_stop,
-                    "reason": reason,
-                    "candidates": set(live),
-                }
+                if len(self._pending_stops) >= _MAX_PENDING_STOPS:
+                    # Never infer a unique final reading after dropping a candidate.
+                    self._overflow_candidates.update(live)
+                else:
+                    self._pending_stops[key] = {
+                        "meter_stop": meter_stop
+                        if len(str(meter_stop)) <= 32
+                        else None,
+                        "reason": reason,
+                        "candidates": set(live),
+                    }
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s; cannot "
                     "tell which of connectors %s it ends, holding their session "
@@ -2156,7 +2253,10 @@ class ChargePoint(cp):
                     self.id,
                     transaction_id,
                 )
-            self._recent_stops.append(key)
+            self._remember_stop(
+                key,
+                transaction_id if not live and transaction_id else 0,
+            )
             return
 
         # Finalize the readings while a failed attempt still has a known
@@ -2167,7 +2267,7 @@ class ChargePoint(cp):
         self._clear_transaction_state(conn, transaction_id, reason)
         # Once the owner is cleared a retry can no longer be attributed
         # safely, even if scheduling persistence fails.
-        self._recent_stops.append(key)
+        self._remember_stop(key)
         self._last_stop_by_connector[conn] = key
         self.active_transaction_id = 0
         self._schedule_tx_store_save()

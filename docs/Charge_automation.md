@@ -128,9 +128,17 @@ compares the transaction ID, timestamp and final meter reading as received,
 even if the OCPP message ID changes. A change to any of these three fields
 is treated as a distinct stop.
 
-Each charge point remembers the last 64 distinct stops, the latest stop per
-connector and stops still awaiting connector attribution. This history does not
-survive a reload of the integration or a Home Assistant restart.
+When no transaction is known at first receipt, a retry can finish an adopted
+session if exactly one connector matches the ID and its latest dated
+`MeterValues` reading is no later than the stop. This assumes the charger
+uses a consistent clock. A retry never guesses from a single remaining
+connector while the stop is remembered.
+
+Each charge point remembers the last 64 distinct stops, the latest attributed
+stop per connector and up to 128 stops awaiting attribution. On overflow,
+ambiguous final readings are discarded. A stop outside this history can be
+handled as new. Reloading the integration or restarting Home Assistant clears
+the history.
 
 ### Session Current Limit as a default profile
 
