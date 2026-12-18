@@ -1131,7 +1131,7 @@ async def test_queued_session_limit_stays_with_its_session(
                 cp._tx_started_at[1] = 200
         if change == "initialize":
             await pending
-            assert not cp._limit_checks
+            assert not cp._send_checks
             assert len(frames) == 1
             action, payload = frames[0]
             assert action == "SetChargingProfile"
@@ -1142,7 +1142,7 @@ async def test_queued_session_limit_stays_with_its_session(
         error = asyncio.CancelledError if change == "cancel" else HomeAssistantError
         with pytest.raises(error):
             await pending
-    assert not cp._limit_checks
+    assert not cp._send_checks
     assert frames == []
     assert entity.native_value is None
 

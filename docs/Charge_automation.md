@@ -181,6 +181,16 @@ If the fallback ever ran on your charger, because the station profile was refuse
 
 It remains the right tool for an occasional limit change, and it handles the details below for you. A hand-written `TxProfile` gives session scope, but OCPP does **not** guarantee that a charger keeps it out of non-volatile storage. Confirm the charger's behaviour before updating any profile frequently.
 
+### Remote stops in the OCPP 1.6 queue
+
+A remote stop can wait behind another request. Immediately before sending,
+the integration checks that the original connection and transaction still
+belong to the selected connector. If that check fails, Home Assistant reports
+an error and no stop is sent. A global stop never switches to a different
+transaction while waiting. A pause or a new meter reading alone does not
+invalidate the stop. With only a station-wide transaction ID and no connector
+evidence, a stop requires a single-connector station.
+
 ### Read the composite schedule
 
 Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits

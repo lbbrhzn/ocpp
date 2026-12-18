@@ -39,6 +39,15 @@ If you do not use HTTPS for your Home Assistant instance:
 <img width="576" src="https://user-images.githubusercontent.com/25015949/229125441-210554ee-8edf-4c3f-bb27-02c4634f2c6b.png">
 
 
+### Charger authentication
+The integration accepts any device that connects with a charger's id. A device that connects with the id of a charger that is already connected takes over that charger's session: Home Assistant's commands go to that device, and its meter values become the charger's sensors.
+
+To prevent that, set an _Authorization key_ for the charger, and set the same password on the charger (in the charger's settings it may be called the authorization key, the Basic authentication password, or the password for OCPP security profile 1 or 2). The charger then has to connect with HTTP Basic authentication, with its charge point id as the username and the key as the password, and the integration refuses connections without them. Use it together with _Secure connection_ (security profile 2), because without TLS the password is sent unencrypted.
+- The key is set per charger, when you add the charger or in its options. Leave it empty to accept the charger without authentication, as before.
+- Chargers that are not set up yet can still connect, so that they can be discovered.
+- Refused connections are logged as warnings.
+- If the port can be reached from the internet, set a key for every charger.
+
 ### Measurands
 - Most chargers only support a subset of all possible measurands. This depends most on the Feature profiles that are supported by the charger.
 - On an OCPP 1.6 charger with _Automatic detection of OCPP Measurands_ on, the integration reads the measurands the charger is set to sample while setting the charger up, the first time it connects after the integration loads. It doesn't change what the charger samples, so a list set on the charger, or with the `ocpp.configure` action, is left alone.

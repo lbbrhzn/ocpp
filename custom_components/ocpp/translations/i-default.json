@@ -37,12 +37,14 @@
                     "stack_level_below_max": "Charger accepts only stack levels below its reported maximum (OCPP 1.6)",
                     "three_phase_supply": "Charger is fed three-phase",
                     "response_timeout": "Charger response timeout (seconds)",
+                    "authorization_key": "Authorization key (HTTP Basic authentication password)",
                     "enable_ha_notifications": "Enable Home Assistant notifications"
                 },
                 "data_description": {
                     "stack_level_below_max": "Send charging profiles one level below the ChargeProfileMaxStackLevel the charger reports. Enable it if the charger rejects profiles at the level it reports, as Timxon A0, Morek MEV11 and ABB Terra AC do.",
                     "three_phase_supply": "Always convert limits between amps and watts for three phases, including after a restart before any meter values arrive. Enable it for a three-phase charger such as the Huawei SCharger-22KT, and leave it off on a single-phase supply. With it on, a single-phase car on a power-only charger could draw up to three times the current set. After changing it, set the current limits again.",
-                    "response_timeout": "How long to wait for the charger to answer a request before reporting it as failed. Raise it for a charger that answers slowly, for example one that goes through a cloud relay, such as the myenergi Zappi."
+                    "response_timeout": "How long to wait for the charger to answer a request before reporting it as failed. Raise it for a charger that answers slowly, for example one that goes through a cloud relay, such as the myenergi Zappi.",
+                    "authorization_key": "If set, the charger must connect with HTTP Basic authentication, with its charge point id as the username and this key as the password (OCPP Security Profile 1, or 2 with TLS). Set the same password on the charger. Connections without it are refused, so no other device can take over this charger's session. Leave it empty to accept the charger without authentication."
                 }
             },
             "measurands": {
@@ -159,12 +161,14 @@
                     "stack_level_below_max": "Charger accepts only stack levels below its reported maximum (OCPP 1.6)",
                     "three_phase_supply": "Charger is fed three-phase",
                     "response_timeout": "Charger response timeout (seconds)",
+                    "authorization_key": "Authorization key (HTTP Basic authentication password)",
                     "enable_ha_notifications": "Enable Home Assistant notifications"
                 },
                 "data_description": {
                     "stack_level_below_max": "Send charging profiles one level below the ChargeProfileMaxStackLevel the charger reports. Enable it if the charger rejects profiles at the level it reports, as Timxon A0, Morek MEV11 and ABB Terra AC do.",
                     "three_phase_supply": "Always convert limits between amps and watts for three phases, including after a restart before any meter values arrive. Enable it for a three-phase charger such as the Huawei SCharger-22KT, and leave it off on a single-phase supply. With it on, a single-phase car on a power-only charger could draw up to three times the current set. After changing it, set the current limits again.",
-                    "response_timeout": "How long to wait for the charger to answer a request before reporting it as failed. Raise it for a charger that answers slowly, for example one that goes through a cloud relay, such as the myenergi Zappi."
+                    "response_timeout": "How long to wait for the charger to answer a request before reporting it as failed. Raise it for a charger that answers slowly, for example one that goes through a cloud relay, such as the myenergi Zappi.",
+                    "authorization_key": "If set, the charger must connect with HTTP Basic authentication, with its charge point id as the username and this key as the password (OCPP Security Profile 1, or 2 with TLS). Set the same password on the charger. Connections without it are refused, so no other device can take over this charger's session. Leave it empty to accept the charger without authentication."
                 }
             },
             "measurands": {
