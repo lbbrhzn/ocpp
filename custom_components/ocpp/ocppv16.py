@@ -2170,7 +2170,7 @@ class ChargePoint(cp):
                 self._pending_stops
                 or any(self._recent_stops.values())
                 or any(self._retired_stops.values())
-                or (tx_ended and not current_tx and self._closed_retries)
+                or self._closed_retries
             )
         ):
             self._observe_retry_owner(
@@ -2435,17 +2435,24 @@ class ChargePoint(cp):
 
     def _retry_samples(self, conn, tx, groups):
         """Filter stale groups only for known retry targets."""
-        if not tx or not (self._closed_retries or self._retry_evidence):
+        if not tx or not self._known_stop_connector(conn):
             return groups
-        key = (conn, _stop_key(tx, "", ""))
         evidence = self._retry_evidence.get(conn)
-        active = self._active_tx.get(conn) == tx
-        if active:
-            if not evidence or evidence[0] != key[1]:
-                return groups
-            boundary = evidence[1]
-        elif key in self._closed_retries:
+        if not evidence and not self._closed_retries and len(groups) < 2:
+            return groups
+        fingerprint = _stop_key(tx, "", "")
+        key = (conn, fingerprint)
+        closed = key in self._closed_retries and self._active_tx.get(conn) != tx
+        if closed:
             boundary = self._closed_retries[key]
+        elif evidence and evidence[0] == fingerprint:
+            boundary = evidence[1]
+        elif len(groups) > 1 and (
+            any(p["waiting"] == fingerprint for p in self._pending_stops.values())
+            or fingerprint in self._recent_stops.values()
+            or fingerprint in self._retired_stops.values()
+        ):
+            boundary = None
         else:
             return groups
 
@@ -2455,7 +2462,7 @@ class ChargePoint(cp):
             if stamp and boundary and stamp < boundary:
                 continue
             if (
-                not active
+                closed
                 and not self._closing_group(group)
                 and not (stamp and boundary and stamp > boundary)
             ):
@@ -2478,7 +2485,7 @@ class ChargePoint(cp):
         ]
         if (
             not matches
-            and not (closing and (conn, fingerprint) in self._closed_retries)
+            and (conn, fingerprint) not in self._closed_retries
             and fingerprint not in self._recent_stops.values()
             and fingerprint not in self._retired_stops.values()
         ):

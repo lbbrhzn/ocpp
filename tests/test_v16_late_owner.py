@@ -710,10 +710,12 @@ async def test_delayed_closing_evidence(hass, ended):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_mixed_retry_groups(hass, reverse):
+@pytest.mark.parametrize("first", [True, False])
+async def test_mixed_retry_groups(hass, reverse, first):
     """A later periodic group cannot lend its timestamp to an older end."""
     cp = await pending(hass)
-    sample(cp, 3, 17)
+    if not first:
+        sample(cp, 3, 17)
     end = _meter_values(4242, context="Transaction.End", value="5000")
     end["connector_id"] = 3
     end["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
@@ -740,3 +742,14 @@ async def test_first_closing_then_reboot(hass):
     await hass.async_block_till_done()
     assert cp._active_tx[3] == 4242
     assert cp._metrics[(3, Session.session_energy)].value == 4
+
+
+async def test_later_sample_supersedes_repeated_end(hass):
+    """The first newer periodic reading dates a reopened transaction."""
+    cp = await pending(hass)
+    sample(cp, 3, 16, closing=True)
+    sample(cp, 3, 17)
+    assert cp._active_tx[3] == 4242
+    sample(cp, 3, 16, closing=True)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242
