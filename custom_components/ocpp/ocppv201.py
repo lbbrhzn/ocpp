@@ -430,7 +430,9 @@ class ChargePoint(cp):
         if not downgrades_live_charge:
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
         if translated == ChargePointStatusv16.available:
-            self._supersede_start((evse_id, connector_id))
+            self._supersede_start(
+                (evse_id, connector_id), before_status=self._status_position
+            )
         if translated == ChargePointStatusv16.faulted:
             self._faulted_meters.add(global_idx)
             self._fault_position[global_idx] = self._status_position
@@ -478,10 +480,15 @@ class ChargePoint(cp):
             json.dumps(fields, sort_keys=True, default=str).encode()
         ).digest()
 
-    def _supersede_start(self, target):
-        """Keep at most one retryable start per connector, in arrival order."""
+    def _supersede_start(self, target, *, before_status: int | None = None):
+        """Discard retryable starts superseded by a new owner or later idle report."""
         for entry in self._deferred_events.values():
-            if "retry_start" in entry and entry["retry_start"][3] == target:
+            retry = entry.get("retry_start")
+            if retry is None or retry[3] != target:
+                continue
+            # The saved position counts statuses that preceded the start.
+            # Equality means this report was already in the queue at arrival.
+            if before_status is None or retry[2] < before_status:
                 entry.pop("retry_start")
 
     def _remember_evicted(self, tx, seq, kind, info, data, timestamp, trigger):

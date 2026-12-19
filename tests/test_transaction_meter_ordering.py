@@ -1229,3 +1229,25 @@ async def test_out_of_range_utc_start(hass, stamp):
     assert not cp.session_transaction_id(1)
     _event(cp, "A", 0, 1, "Started")
     assert cp.get_transaction_meter_values(1)["start_observed"]
+
+
+@pytest.mark.parametrize("order", ["before", "after", "both"])
+async def test_buffered_idle_order(hass, monkeypatch, order):
+    """Only a later Available report can invalidate an evicted start."""
+    cp = _pending_station(hass, monkeypatch)
+    if order != "after":
+        cp.on_status_notification("2025-01-01T00:00:00Z", "Available", 1, 1)
+    _event(cp, "A", 0, 1, "Started")
+    if order != "before":
+        cp.on_status_notification("2025-01-01T00:00:02Z", "Available", 1, 1)
+    _event(cp, "B", 0, 3, "Started", (2, 1))
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._settle_inventory_boundary()
+    assert not cp.session_transaction_id(1)
+    _event(cp, "A", 0, 1, "Started")
+    assert cp.session_transaction_id(2) == "B"
+    if order == "before":
+        assert cp.session_transaction_id(1) == "A"
+        assert cp.get_transaction_meter_values(1)["start_observed"]
+    else:
+        assert not cp.session_transaction_id(1)
