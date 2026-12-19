@@ -429,6 +429,8 @@ class ChargePoint(cp):
         )
         if not downgrades_live_charge:
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
+        if translated == ChargePointStatusv16.available:
+            self._supersede_start((evse_id, connector_id))
         if translated == ChargePointStatusv16.faulted:
             self._faulted_meters.add(global_idx)
             self._fault_position[global_idx] = self._status_position
@@ -498,11 +500,14 @@ class ChargePoint(cp):
                     self._status_position + data["_status_count"],
                     (address["id"], address["connector_id"]),
                 )
-            if info.get("charging_state") == ChargingStateEnumType.charging:
-                record["recovery"] = (
-                    (address["id"], address["connector_id"]),
-                    self._status_position + data["_status_count"],
-                )
+        if (
+            address.get("id")
+            and info.get("charging_state") == ChargingStateEnumType.charging
+        ):
+            record["recovery"] = (
+                (address["id"], address.get("connector_id")),
+                self._status_position + data["_status_count"],
+            )
         if record.get("state") in (None, ChargingStateEnumType.charging):
             return
         if not (data.get("evse") or {}).get("id") or not isinstance(
@@ -2038,6 +2043,8 @@ class ChargePoint(cp):
             self._inventory.connector_count
         ):
             count = int(self._inventory.connector_count[evse_id - 1] or 0)
+            if count == 1 and mapped_count and (evse_id, 1) not in self._evse_to_global:
+                return 0
             if count > 1 or (
                 count and sum(self._inventory.connector_count) >= configured
             ):
@@ -2075,6 +2082,8 @@ class ChargePoint(cp):
             return None
         if not explicit_evse and len(self._global_to_evse) == 1:
             sole = next(iter(self._global_to_evse.values()))
+            if raw_connector is None and self._connector_count_for_event(sole[0]) != 1:
+                return None
             return sole if raw_connector in (None, sole[1]) else None
         if raw_connector is None:
             if owner:
@@ -2241,10 +2250,13 @@ class ChargePoint(cp):
 
         try:
             t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except (AttributeError, TypeError, ValueError):
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=UTC)
+            # Check the same UTC conversion used by the meter response before
+            # consuming a sequence number or changing remote-stop ownership.
+            datetime.fromtimestamp(t.timestamp(), UTC)
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
             return response
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=UTC)
         evse = kwargs.get("evse") or {"id": 1}
         try:
             evse_id = int(evse.get("id", 1))
@@ -2388,7 +2400,13 @@ class ChargePoint(cp):
                     or global_idx not in self._faulted_meters
                     or (
                         recovery
-                        and recovery[0] == target
+                        and (
+                            recovery[0] == target
+                            or (
+                                recovery[0] == (evse_id, None)
+                                and self._connector_count_for_event(evse_id) == 1
+                            )
+                        )
                         and recovery[1] >= self._fault_position[global_idx]
                     )
                 )
