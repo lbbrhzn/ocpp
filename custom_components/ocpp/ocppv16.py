@@ -2450,7 +2450,12 @@ class ChargePoint(cp):
         elif evidence and evidence[0] == fingerprint:
             boundary = evidence[1]
         elif len(groups) > 1 and (
-            any(p["waiting"] == fingerprint for p in self._pending_stops.values())
+            any(
+                p["waiting"] == fingerprint
+                or conn in p["released"]
+                or conn in p["candidates"]
+                for p in self._pending_stops.values()
+            )
             or fingerprint in self._recent_stops.values()
             or fingerprint in self._retired_stops.values()
         ):
@@ -2475,13 +2480,28 @@ class ChargePoint(cp):
                 key=lambda pair: (pair[0] or (), self._closing_group(pair[1]))
             )
         latest = max((stamp for stamp, _ in retained if stamp), default=None)
-        return [
+        result = [
             group
             for stamp, group in retained
             if not (
                 latest and (not stamp or stamp < latest) and self._closing_group(group)
             )
         ]
+
+        # Only an explicitly periodic reading newer than the known end
+        # can distinguish resumed activity from context-free final values.
+        if (
+            closed
+            and self._ended_tx.get(conn) == tx
+            and any(
+                sample.get(om.context) == ReadingContext.sample_periodic.value
+                for group in result
+                for sample in group.get(om.sampled_value.name, [])
+            )
+            and not any(self._closing_group(group) for group in result)
+        ):
+            self._ended_tx.pop(conn, None)
+        return result
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""

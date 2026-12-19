@@ -744,9 +744,12 @@ async def test_first_closing_then_reboot(hass):
     assert cp._metrics[(3, Session.session_energy)].value == 4
 
 
-async def test_later_sample_supersedes_repeated_end(hass):
+@pytest.mark.parametrize("adopted", [False, True])
+async def test_later_sample_supersedes_repeated_end(hass, adopted):
     """The first newer periodic reading dates a reopened transaction."""
     cp = await pending(hass)
+    if adopted:
+        sample(cp, 3)
     sample(cp, 3, 16, closing=True)
     sample(cp, 3, 17)
     assert cp._active_tx[3] == 4242
@@ -810,3 +813,20 @@ async def test_bad_end_after_dated_sample(hass):
     cp.on_meter_values(**end)
     await hass.async_block_till_done()
     assert cp._active_tx[3] == 4242
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_mixed_groups_on_released_peer(hass, reverse):
+    """The peer's own ID differs from the unknown stop under review."""
+    cp = await pending(hass)
+    tx = cp._active_tx[1]
+    sample(cp, 3)
+    end = _meter_values(tx, context="Transaction.End", value="5000")
+    end["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    live = _meter_values(tx)["meter_value"][0]
+    live["timestamp"] = "2026-12-18T07:17:00Z"
+    end["meter_value"].insert(0 if reverse else 1, live)
+    cp.on_meter_values(**end)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == tx
+    assert cp._stop_owner(tx, allow_legacy=False) == 1
