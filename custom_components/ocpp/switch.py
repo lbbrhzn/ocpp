@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from homeassistant.components.switch import (
     DOMAIN as SWITCH_DOMAIN,
@@ -14,6 +14,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import slugify
 from ocpp.v16.enums import ChargePointStatus
 
@@ -173,7 +174,18 @@ async def async_setup_entry(hass, entry, async_add_devices):
     async_add_devices(entities, False)
 
 
-class ChargePointSwitch(SwitchEntity):
+@dataclass
+class OcppSwitchExtraStoredData(ExtraStoredData):
+    """Last state a charger status gave the switch, None if there was none."""
+
+    is_on: bool | None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a dict representation of the stored data."""
+        return {"is_on": self.is_on}
+
+
+class ChargePointSwitch(RestoreEntity, SwitchEntity):
     """Individual switch for charge point."""
 
     _attr_has_entity_name = False
@@ -195,6 +207,8 @@ class ChargePointSwitch(SwitchEntity):
         self.connector_id = connector_id
         self._flatten_single = flatten_single
         self._state = self.entity_description.default_state
+        # Last state derived from a reported status, restored after a restart.
+        self._last_reported: bool | None = None
         parts = [SWITCH_DOMAIN, DOMAIN, cpid]
         if self.connector_id and not self._flatten_single:
             parts.append(f"conn{self.connector_id}")
@@ -260,11 +274,23 @@ class ChargePointSwitch(SwitchEntity):
                 resp = self.central_system.get_metric(
                     self.cpid, self.entity_description.metric_state, metric_conn
                 )
+            if resp is None:
+                # Nothing reported since startup. A charger need not repeat an
+                # unchanged status when it reconnects, so keep showing the last
+                # one, as the status sensors do.
+                self._state = bool(self._last_reported)
+                return self._state
             if self.entity_description.metric_condition is not None:
                 self._state = resp in self.entity_description.metric_condition
             else:
                 self._state = bool(resp)
+            self._last_reported = self._state
         return self._state
+
+    @property
+    def extra_restore_state_data(self) -> OcppSwitchExtraStoredData:
+        """Store the last reported state, which outlives an offline charger."""
+        return OcppSwitchExtraStoredData(self._last_reported)
 
     async def async_turn_on(self, **kwargs):
         """Turn the switch on."""
@@ -294,6 +320,11 @@ class ChargePointSwitch(SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Handle entity which will be added."""
         await super().async_added_to_hass()
+
+        if (restored := await self.async_get_last_extra_data()) is not None:
+            is_on = restored.as_dict().get("is_on")
+            if isinstance(is_on, bool):
+                self._last_reported = is_on
 
         @callback
         def update(*args):
