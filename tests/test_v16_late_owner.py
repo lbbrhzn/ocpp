@@ -830,3 +830,37 @@ async def test_mixed_groups_on_released_peer(hass, reverse):
     await hass.async_block_till_done()
     assert cp._active_tx[1] == tx
     assert cp._stop_owner(tx, allow_legacy=False) == 1
+
+
+async def test_stop_after_reopened_retry(hass):
+    """The next attributed stop must supersede the earlier closing boundary."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    sample(cp, 3, 16, closing=True)
+    sample(cp, 3, 17)
+    assert cp._active_tx[3] == 4242
+    cp.on_stop_transaction(9000, "2026-12-18T07:18:00Z", 4242)
+    sample(cp, 3, 17)
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(3)
+    assert cp._stop_owner(4242, allow_legacy=False) is None
+
+
+@pytest.mark.parametrize("context", [None, "Trigger"])
+async def test_nonperiodic_does_not_override_end(hass, context):
+    """Only explicit continued activity supersedes a closing context."""
+    cp = await pending(hass)
+    tx = cp._active_tx[1]
+    sample(cp, 3)
+    end = _meter_values(tx, context="Transaction.End")
+    end["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    later = _meter_values(tx)["meter_value"][0]
+    later["timestamp"] = "2026-12-18T07:17:00Z"
+    if context is None:
+        del later["sampled_value"][0]["context"]
+    else:
+        later["sampled_value"][0]["context"] = context
+    end["meter_value"].append(later)
+    cp.on_meter_values(**end)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[1]

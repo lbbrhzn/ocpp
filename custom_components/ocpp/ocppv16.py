@@ -2479,7 +2479,19 @@ class ChargePoint(cp):
             retained.sort(
                 key=lambda pair: (pair[0] or (), self._closing_group(pair[1]))
             )
-        latest = max((stamp for stamp, _ in retained if stamp), default=None)
+        latest = max(
+            (
+                stamp
+                for stamp, group in retained
+                if stamp
+                and any(
+                    sample.get(om.context) == ReadingContext.sample_periodic.value
+                    for sample in group.get(om.sampled_value.name, [])
+                )
+                and not self._closing_group(group)
+            ),
+            default=None,
+        )
         result = [
             group
             for stamp, group in retained
@@ -2493,11 +2505,7 @@ class ChargePoint(cp):
         if (
             closed
             and self._ended_tx.get(conn) == tx
-            and any(
-                sample.get(om.context) == ReadingContext.sample_periodic.value
-                for group in result
-                for sample in group.get(om.sampled_value.name, [])
-            )
+            and latest is not None
             and not any(self._closing_group(group) for group in result)
         ):
             self._ended_tx.pop(conn, None)
@@ -2722,6 +2730,15 @@ class ChargePoint(cp):
         self._apply_stop_energy(conn, meter_stop)
         self._zero_flow_measurands(conn)
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
+        target = (conn, _stop_key(transaction_id, "", ""))
+        if target in self._closed_retries:
+            previous = self._closed_retries[target]
+            stopped = _stop_time(timestamp)
+            self._closed_retries[target] = (
+                max((stamp for stamp in (previous, stopped) if stamp), default=None)
+                if stopped
+                else None
+            )
         self._clear_transaction_state(conn, transaction_id, reason)
         # Once the owner is cleared a retry can no longer be attributed
         # safely, even if scheduling persistence fails.
