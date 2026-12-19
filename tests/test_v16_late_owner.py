@@ -707,3 +707,36 @@ async def test_delayed_closing_evidence(hass, ended):
     await hass.async_block_till_done()
     assert cp._active_tx[3] == (0 if ended else 4242)
     assert cp._metrics[(3, Session.session_energy)].value == (8 if ended else 0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_mixed_retry_groups(hass, reverse):
+    """A later periodic group cannot lend its timestamp to an older end."""
+    cp = await pending(hass)
+    sample(cp, 3, 17)
+    end = _meter_values(4242, context="Transaction.End", value="5000")
+    end["connector_id"] = 3
+    end["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    live = _meter_values(4242)["meter_value"][0]
+    live["timestamp"] = "2026-12-18T07:18:00Z"
+    end["meter_value"].insert(0 if reverse else 1, live)
+    cp.on_meter_values(**end)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242
+
+
+async def test_first_closing_then_reboot(hass):
+    """First-sighting end evidence cannot date a later boot's live session."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    sample(cp, 3, 13)
+    data = _meter_values(4242, value="4000")
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242
+    assert cp._metrics[(3, Session.session_energy)].value == 4

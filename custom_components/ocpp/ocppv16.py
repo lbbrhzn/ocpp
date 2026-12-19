@@ -1991,16 +1991,10 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
-        tx_end_context = any(
-            sampled_value.get(om.context) == ReadingContext.transaction_end.value
-            for bucket in meter_value
-            for sampled_value in bucket.get(om.sampled_value.name, [])
-        )
-
-        if self._delayed_retry_sample(
-            connector_id, transaction_id, meter_value, tx_end_context
-        ):
+        meter_value = self._retry_samples(connector_id, transaction_id, meter_value)
+        if not meter_value:
             return call_result.MeterValues()
+        tx_end_context = any(self._closing_group(group) for group in meter_value)
 
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
@@ -2176,6 +2170,7 @@ class ChargePoint(cp):
                 self._pending_stops
                 or any(self._recent_stops.values())
                 or any(self._retired_stops.values())
+                or (tx_ended and not current_tx and self._closed_retries)
             )
         ):
             self._observe_retry_owner(
@@ -2430,36 +2425,48 @@ class ChargePoint(cp):
         if self._known_stop_connector(conn):
             self._last_stop_by_connector[conn] = key
 
-    def _delayed_retry_sample(self, conn, tx, groups, closing):
-        """Reject reports that predate newer evidence for the retry target."""
+    @staticmethod
+    def _closing_group(group):
+        """Check for a closing context within one timestamped group."""
+        return any(
+            value.get(om.context) == ReadingContext.transaction_end.value
+            for value in group.get(om.sampled_value.name, [])
+        )
+
+    def _retry_samples(self, conn, tx, groups):
+        """Filter stale groups only for known retry targets."""
         if not tx or not (self._closed_retries or self._retry_evidence):
-            return False
+            return groups
         key = (conn, _stop_key(tx, "", ""))
         evidence = self._retry_evidence.get(conn)
         active = self._active_tx.get(conn) == tx
         if active:
             if not evidence or evidence[0] != key[1]:
-                return False
-        elif key not in self._closed_retries:
-            return False
-        latest = max(
-            (
-                stamp
-                for group in groups
-                if (stamp := _stop_time(group.get("timestamp"), reading=True))
-            ),
-            default=None,
-        )
-        if active:
-            return bool(evidence and latest and latest < evidence[1])
-        closed = self._closed_retries[key]
-        if latest and closed and latest < closed:
-            return True
-        if closing:
-            if latest and (not closed or latest > closed):
-                self._closed_retries[key] = latest
-            return False
-        return not (closed and latest and latest > closed)
+                return groups
+            boundary = evidence[1]
+        elif key in self._closed_retries:
+            boundary = self._closed_retries[key]
+        else:
+            return groups
+
+        retained = []
+        for group in groups:
+            stamp = _stop_time(group.get("timestamp"), reading=True)
+            if stamp and boundary and stamp < boundary:
+                continue
+            if (
+                not active
+                and not self._closing_group(group)
+                and not (stamp and boundary and stamp > boundary)
+            ):
+                continue
+            retained.append((stamp, group))
+        latest = max((stamp for stamp, _ in retained if stamp), default=None)
+        return [
+            group
+            for stamp, group in retained
+            if not (stamp and latest and stamp < latest and self._closing_group(group))
+        ]
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""
@@ -2471,6 +2478,7 @@ class ChargePoint(cp):
         ]
         if (
             not matches
+            and not (closing and (conn, fingerprint) in self._closed_retries)
             and fingerprint not in self._recent_stops.values()
             and fingerprint not in self._retired_stops.values()
         ):
@@ -2494,6 +2502,7 @@ class ChargePoint(cp):
                 del self._closed_retries[next(iter(self._closed_retries))]
             if not self._active_tx.get(conn):
                 # Closing was the first sighting. Do not invent a session.
+                self._retry_evidence.pop(conn, None)
                 for pending in matches:
                     pending["ambiguous"] = True
                 if not any(
