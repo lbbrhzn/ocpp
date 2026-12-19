@@ -864,3 +864,22 @@ async def test_nonperiodic_does_not_override_end(hass, context):
     cp.on_meter_values(**end)
     await hass.async_block_till_done()
     assert not cp._active_tx[1]
+
+
+async def test_reopening_uses_consistent_precision(hass):
+    """Identical sub-nanosecond timestamps do not prove renewed activity."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    sample(cp, 3, 16, closing=True)
+    sample(cp, 3, 17)
+    stamp = "2026-12-18T07:18:00.1234567891Z"
+    cp.on_stop_transaction(9000, stamp, 4242)
+    data = _meter_values(4242)
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = stamp
+    cp.on_meter_values(**data)
+    assert not cp._active_tx[3]
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:18:01Z"
+    cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242

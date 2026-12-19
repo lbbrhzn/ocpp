@@ -1977,7 +1977,7 @@ class ChargePoint(cp):
         )
 
     @on(Action.meter_values)
-    def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
+    def on_meter_values(self, connector_id: int, meter_value: list[dict], **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
 
         self._ensure_tx_store_loaded()
@@ -2463,6 +2463,21 @@ class ChargePoint(cp):
         else:
             return groups
 
+        result, latest = self._ordered_retry_groups(groups, closed, boundary)
+
+        # Only an explicitly periodic reading newer than the known end
+        # can distinguish resumed activity from context-free final values.
+        if (
+            closed
+            and self._ended_tx.get(conn) == tx
+            and latest is not None
+            and not any(self._closing_group(group) for group in result)
+        ):
+            self._ended_tx.pop(conn, None)
+        return result
+
+    def _ordered_retry_groups(self, groups, closed, boundary):
+        """Keep valid groups and compare closing and periodic times separately."""
         retained = []
         for group in groups:
             stamp = _stop_time(group.get("timestamp"), reading=True)
@@ -2500,16 +2515,7 @@ class ChargePoint(cp):
             )
         ]
 
-        # Only an explicitly periodic reading newer than the known end
-        # can distinguish resumed activity from context-free final values.
-        if (
-            closed
-            and self._ended_tx.get(conn) == tx
-            and latest is not None
-            and not any(self._closing_group(group) for group in result)
-        ):
-            self._ended_tx.pop(conn, None)
-        return result
+        return result, latest
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""
@@ -2535,14 +2541,7 @@ class ChargePoint(cp):
                 self._retry_evidence[conn] = (fingerprint, stamp)
 
         if closing:
-            key = (conn, fingerprint)
-            evidence = self._retry_evidence.get(conn)
-            self._closed_retries.pop(key, None)
-            self._closed_retries[key] = (
-                evidence[1] if evidence and evidence[0] == fingerprint else None
-            )
-            if len(self._closed_retries) > _MAX_PENDING_STOPS:
-                del self._closed_retries[next(iter(self._closed_retries))]
+            self._remember_closed_retry(conn, fingerprint)
             if not self._active_tx.get(conn):
                 # Closing was the first sighting. Do not invent a session.
                 self._retry_evidence.pop(conn, None)
@@ -2563,6 +2562,17 @@ class ChargePoint(cp):
             # Only a later exact match can prove which owner to settle.
             pending["ambiguous"] = True
             self._reconcile_stop_owner(pending, tx)
+
+    def _remember_closed_retry(self, conn, fingerprint):
+        """Retain a bounded closing time per connector and transaction."""
+        key = (conn, fingerprint)
+        evidence = self._retry_evidence.get(conn)
+        self._closed_retries.pop(key, None)
+        self._closed_retries[key] = (
+            evidence[1] if evidence and evidence[0] == fingerprint else None
+        )
+        if len(self._closed_retries) > _MAX_PENDING_STOPS:
+            del self._closed_retries[next(iter(self._closed_retries))]
 
     def _reconcile_stop_owner(self, pending, tx):
         """Reconsider provisional releases when ownership evidence changes."""
@@ -2733,7 +2743,8 @@ class ChargePoint(cp):
         target = (conn, _stop_key(transaction_id, "", ""))
         if target in self._closed_retries:
             previous = self._closed_retries[target]
-            stopped = _stop_time(timestamp)
+            # Use the same precision as the periodic samples compared here.
+            stopped = _stop_time(timestamp, reading=True)
             self._closed_retries[target] = (
                 max((stamp for stamp in (previous, stopped) if stamp), default=None)
                 if stopped
