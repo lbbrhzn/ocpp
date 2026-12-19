@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Awaitable
 import contextlib
+from dataclasses import replace
+import hmac
+from http import HTTPStatus
 import json
 import logging
 import re
@@ -22,11 +25,16 @@ from websockets.exceptions import ConnectionClosed
 from websockets import Subprotocol, NegotiationError
 import websockets.server
 from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import InvalidHeader
+from websockets.headers import build_www_authenticate_basic, parse_authorization_basic
+from websockets.http11 import Request, Response
 
 from .ocppv16 import ChargePoint as ChargePointv16
 from .ocppv201 import ChargePoint as ChargePointv201
 
 from .const import (
+    CONF_AUTHORIZATION_KEY,
+    DEFAULT_AUTHORIZATION_KEY,
     CentralSystemSettings,
     DOMAIN,
     FOUND_CONNECTORS,
@@ -45,6 +53,27 @@ from .enums import (
 from .chargepoint import SetVariableResult
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+
+class RedactAuthorization(logging.Filter):
+    """Hide the credentials in the request headers websockets logs at debug level."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Replace the value of an Authorization header line."""
+        if (
+            isinstance(record.args, tuple)
+            and len(record.args) == 2
+            and str(record.args[0]).lower() in ("authorization", "proxy-authorization")
+        ):
+            record.args = (record.args[0], "[redacted]")
+        return True
+
+
+# With debug logging on, websockets logs every request header, including a charger's
+# Basic credentials. The server logs through this child of "websockets.server", so
+# enabling "websockets" debug logging still shows the handshake, without the key.
+_WS_LOGGER: logging.Logger = logging.getLogger("websockets.server.ocpp")
+_WS_LOGGER.addFilter(RedactAuthorization())
 # Uncomment these when Debugging
 # logging.getLogger("asyncio").setLevel(logging.DEBUG)
 # logging.getLogger("websockets").setLevel(logging.DEBUG)
@@ -212,6 +241,19 @@ def _json_error_message(error: json.JSONDecodeError) -> str:
     return f"invalid JSON: {error.msg} at line {error.lineno}, column {error.colno}"
 
 
+def redact_authorization_keys(cpids: list) -> list:
+    """Return the charger configs with each authorization key hidden, for logging."""
+    return [
+        {
+            cp_id: {**settings, CONF_AUTHORIZATION_KEY: "**REDACTED**"}
+            if settings.get(CONF_AUTHORIZATION_KEY)
+            else settings
+            for cp_id, settings in cpid.items()
+        }
+        for cpid in cpids
+    ]
+
+
 def _parse_custom_profile(custom_profile: dict | str, cp_id: str) -> dict:
     """Return a custom profile mapping, preserving valid JSON verbatim."""
     if isinstance(custom_profile, dict):
@@ -333,6 +375,8 @@ class CentralSystem:
             ping_timeout=None,
             close_timeout=self.settings.websocket_close_timeout,
             ssl=self.ssl_context,
+            process_request=self.process_request,
+            logger=_WS_LOGGER,
         )
         self._server = server
         return self
@@ -426,6 +470,49 @@ class CentralSystem:
             cp_id, websocket, self.hass, self.entry, self.settings, cp_settings
         )
 
+    @staticmethod
+    def charger_id_from_path(path: str) -> str:
+        """Return the charger id, the last segment of the websocket path."""
+        cp_id = path.strip("/")
+        return cp_id[cp_id.rfind("/") + 1 :]
+
+    def authorization_key(self, cp_id: str) -> str:
+        """Return the authorization key configured for a charger, if any."""
+        for cfg in self.settings.cpids:
+            if settings := cfg.get(cp_id):
+                return settings.get(CONF_AUTHORIZATION_KEY, DEFAULT_AUTHORIZATION_KEY)
+        return DEFAULT_AUTHORIZATION_KEY
+
+    def process_request(
+        self, connection: ServerConnection, request: Request
+    ) -> Response | None:
+        """Check HTTP Basic authentication for chargers with an authorization key.
+
+        This is OCPP Security Profile 1 (ws) and 2 (wss): the username is the
+        charger id and the password its authorization key. It runs before the
+        websocket handshake, so a connection with missing or wrong credentials
+        never reaches on_connect and cannot replace the charger's session.
+        """
+        cp_id = self.charger_id_from_path(request.path)
+        if not (key := self.authorization_key(cp_id)):
+            return None
+        try:
+            username, password = parse_authorization_basic(
+                request.headers["Authorization"]
+            )
+            password_bytes = password.encode()
+        # UnicodeError covers both versions websockets allows: 14.x decodes the password
+        # as strict UTF-8 and raises UnicodeDecodeError; later versions keep the bytes as
+        # surrogates, so encoding the password raises UnicodeEncodeError.
+        except (LookupError, InvalidHeader, UnicodeError):
+            username, password_bytes = "", b""
+        if username == cp_id and hmac.compare_digest(password_bytes, key.encode()):
+            return None
+        _LOGGER.warning("Rejected charger %s: missing or wrong credentials", cp_id)
+        response = connection.respond(HTTPStatus.UNAUTHORIZED, "Invalid credentials\n")
+        response.headers["WWW-Authenticate"] = build_www_authenticate_basic("OCPP")
+        return response
+
     async def on_connect(self, websocket: ServerConnection):
         """Request handler executed for every new OCPP connection."""
         if websocket.subprotocol is not None:
@@ -436,8 +523,7 @@ class CentralSystem:
             )
 
         _LOGGER.info(f"Charger websocket path={websocket.request.path}")
-        cp_id = websocket.request.path.strip("/")
-        cp_id = cp_id[cp_id.rfind("/") + 1 :]
+        cp_id = self.charger_id_from_path(websocket.request.path)
         if cp_id not in self.charge_points:
             try:
                 config_flow = False
@@ -453,7 +539,11 @@ class CentralSystem:
                         _LOGGER.info(
                             f"Charger match found for {cp_settings.cpid}:{cp_id}"
                         )
-                        _LOGGER.debug(f"Central settings: {self.settings}")
+                        settings = replace(
+                            self.settings,
+                            cpids=redact_authorization_keys(self.settings.cpids),
+                        )
+                        _LOGGER.debug(f"Central settings: {settings}")
 
                 if not config_flow:
                     # discovery_info for flow
@@ -862,6 +952,23 @@ class CentralSystem:
         if unsafe is not None and unsafe(conn):
             return False
         return True
+
+    def session_limit_check(self, id: str, connector_id: int):
+        """Bind a queued slider change to its original OCPP 1.6 charger."""
+        cp_id = self.cpids.get(id, id)
+        cp = self.charge_points.get(cp_id)
+        if not isinstance(cp, ChargePointv16):
+            return None
+        check_session = cp.session_limit_check(connector_id)
+
+        def check() -> None:
+            if self.charge_points.get(self.cpids.get(id, id)) is not cp:
+                raise HomeAssistantError(
+                    "Charger changed while session limit was queued"
+                )
+            check_session()
+
+        return check
 
     async def set_session_charge_rate_amps(
         self,
