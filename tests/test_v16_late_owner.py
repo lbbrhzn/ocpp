@@ -1605,3 +1605,16 @@ async def test_final_pending_precedence(hass, minute, register, expected):
     )
     cp.on_stop_transaction(5000, STOP, 4242)
     assert cp._metrics[(3, Session.session_energy)].value == expected
+
+
+@pytest.mark.parametrize(
+    "context, expected", [("Transaction.End", 7), ("Transaction.Begin", 4)]
+)
+async def test_final_register_precedence(hass, context, expected):
+    """Only real closing energy precludes an earlier delayed register."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(16, voltage=True)
+    group["sampled_value"].append({"context": context, "value": "7000", "unit": "Wh"})
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == expected
