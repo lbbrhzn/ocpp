@@ -241,6 +241,11 @@ async def test_adoption_preserves_receipt_order(hass):
         "StopTransaction", {"transactionId": 4242, "timestamp": STOP, "meterStop": 0}
     )
     assert cp._active_tx[4] == 0
+    # The later reading on 3 refuted ownership of 4243. Settling 4242
+    # cannot release its peers until they confirm their own sessions.
+    assert cp._tx_indeterminate == {1, 2}
+    for port in (1, 2):
+        cp.on_status_notification(port, "NoError", "Charging")
     assert not cp._tx_indeterminate
 
 

@@ -133,11 +133,17 @@ session even when other connectors were active. Exactly one configured
 connector must match the ID and its latest dated `MeterValues` reading
 must be no later than the stop. This assumes a consistent charger clock.
 Once the evidence identifies that connector, the other connectors cannot
-inherit its final reading. A retry never guesses from a single remaining
+inherit its final reading. If a newer reading contradicts that identification,
+the affected sessions can be put on hold again until the charger confirms
+their state. A retry never guesses from a single remaining
 connector while the stop is remembered.
 
 Each charge point remembers the last 64 distinct stops, the latest attributed
 stop per configured connector and up to 128 stops awaiting attribution.
+When pending stops are retired, up to 128 fingerprints are kept separately
+so that resolving a backlog cannot displace newer receipts. The last 128
+transaction IDs settled by status or closing readings also guard against
+a delayed first stop being assigned to a different connector.
 On overflow, ambiguous final readings are discarded. A stop outside this
 history can be handled as new. Reloading the integration or restarting Home Assistant clears
 the history.

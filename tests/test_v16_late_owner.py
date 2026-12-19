@@ -1,0 +1,581 @@
+"""Late stop ownership, changing evidence and replay protection."""
+
+import pytest
+
+from custom_components.ocpp.enums import HAChargerSession as Session
+
+from .test_v16_transaction_identity import _meter_values, _mk_cp, _settle
+
+STOP = "2026-12-18T07:15:00Z"
+
+
+async def pending(hass):
+    """Hold two live sessions for a stop with an unknown id."""
+    cp = _mk_cp(hass, connectors=4)
+    await _settle(hass, cp)
+    cp.on_start_transaction(1, "A", 1000)
+    cp.on_start_transaction(2, "B", 1000)
+    cp.on_stop_transaction(5000, STOP, 4242, reason="Local")
+    assert set(cp._tx_indeterminate) == {1, 2}
+    return cp
+
+
+def sample(cp, port, minute=14, closing=False):
+    """Adopt the unknown id or update its timestamp."""
+    data = _meter_values(
+        4242,
+        context="Transaction.End" if closing else "Sample.Periodic",
+        value="9000" if closing else "1000",
+    )
+    data["connector_id"] = port
+    data["meter_value"][0]["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+    cp.on_meter_values(**data)
+
+
+@pytest.mark.parametrize("closing", [False, True])
+async def test_newer_sample(hass, closing):
+    """A newer closing reading must be just as decisive as a periodic one."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 16, closing)
+    energy = cp._metrics[(3, Session.session_energy)].value
+    if closing:
+        assert energy == 8
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == energy
+    if closing:
+        assert cp._active_tx[3] == cp._metric_transaction(3) == 0
+        assert cp._stop_owner(4242, allow_legacy=False) is None
+    else:
+        assert cp._active_tx[3] == 4242
+        assert cp._stop_owner(4242, allow_legacy=False) == 3
+    assert cp._tx_indeterminate == {1, 2}
+
+
+@pytest.mark.parametrize("count", [0, 64])
+async def test_delayed_settlement(hass, count):
+    """Sealing the late owner must renew the original receipt."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    assert not cp._tx_indeterminate
+    first = cp._active_tx[1]
+    cp.on_status_notification(1, "NoError", "Available")
+    assert cp._active_tx[1] == first
+    cp.on_stop_transaction(6000, STOP, first)
+    for i in range(count):
+        tx = cp.on_start_transaction(4, "D", 0).transaction_id
+        cp.on_stop_transaction(7000 + i, STOP, tx)
+    cp.on_stop_transaction(9000, "2026-12-18T07:17:00Z", 4242)
+    peer = cp._active_tx[2]
+    assert peer and not cp._active_tx[3]
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == peer
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+async def test_ambiguous_idle_claim(hass, adopt):
+    """Removing one ambiguous candidate cannot prove ownership of the other."""
+    cp = await pending(hass)
+    cp.on_stop_transaction(9000, STOP, 4343, reason="Local")
+    cp.on_status_notification(1, "NoError", "Available")
+    if adopt:
+        sample(cp, 3)
+    cp.on_status_notification(2, "NoError", "Available")
+    await hass.async_block_till_done()
+    assert not cp._active_tx[2]
+    assert cp._metrics[(2, Session.session_energy)].value == 0
+    assert cp._metrics[(2, "Stop.Reason")].value is None
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_unique_owner_after_conflict(hass, repeat):
+    """Retry must use current ownership even without a new sample."""
+    cp = await pending(hass)
+    sample(cp, 4, 16)
+    sample(cp, 3)
+    assert cp._active_tx[3] == cp._active_tx[4] == 4242
+    cp.on_start_transaction(4, "new", 0)
+    assert cp._active_tx[4] != 4242
+    if repeat:
+        sample(cp, 3)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert not cp._tx_indeterminate
+    assert not cp._pending_stops
+
+
+@pytest.mark.parametrize("minute", [13, 16])
+async def test_refuted_owner(hass, minute):
+    """Only a later timestamp can invalidate the provisional owner."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    assert not cp._tx_indeterminate
+    sample(cp, 3, minute)
+    cp.on_status_notification(2, "NoError", "Available")
+    await hass.async_block_till_done()
+    if minute > 15:
+        assert not cp._active_tx[2]
+        assert 2 not in cp._tx_indeterminate
+    else:
+        assert cp._active_tx[2] and 2 not in cp._tx_indeterminate
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_release_survives_peer_confirmation(hass, replace):
+    """Refuting an owner cannot revive a settled or superseded candidate."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    if replace:
+        cp.on_start_transaction(1, "new", 0)
+    else:
+        cp.on_status_notification(1, "NoError", "Charging")
+    expected = cp._active_tx[1]
+    sample(cp, 3, 16)
+    assert cp._tx_indeterminate == {2}
+    cp.on_status_notification(1, "NoError", "Available")
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == expected
+
+    cp.on_status_notification(2, "NoError", "Available")
+    await hass.async_block_till_done()
+    assert not cp._active_tx[2]
+    assert cp._metrics[(2, Session.session_energy)].value == 0
+    assert cp._metrics[(2, "Stop.Reason")].value is None
+
+
+async def test_sealing_many_keys_preserves_new_receipts(hass):
+    """Late resolution of old stops must not evict newer completions."""
+    cp = await pending(hass)
+    for i in range(1, 64):
+        cp.on_stop_transaction(5000 + i, STOP, 4242)
+    sample(cp, 3)
+    assert len(cp._pending_stops) == 64
+    cp.on_stop_transaction(8000, STOP, cp._active_tx[1])
+    tx = cp.on_start_transaction(4, "D", 0).transaction_id
+    cp.on_stop_transaction(2000, STOP, tx)
+    replacement = cp.on_start_transaction(4, "E", 0).transaction_id
+    cp.on_stop_transaction(3000, STOP, replacement)
+    cp.on_stop_transaction(9000, "2026-12-18T07:17:00Z", 4242)
+    peer = cp._active_tx[2]
+    assert peer and cp._live_connectors() == [2]
+    cp.on_stop_transaction(2000, STOP, tx)
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == peer
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_peers_confirm_before_retry(hass, conflict):
+    """Confirmed peers do not prevent an exact owner from settling."""
+    cp = await pending(hass)
+    if conflict:
+        sample(cp, 3)
+        sample(cp, 4, 16)
+        cp.on_start_transaction(4, "replacement", 0)
+    for port in (1, 2):
+        cp.on_status_notification(port, "NoError", "Charging")
+    assert not cp._tx_indeterminate
+    if not conflict:
+        sample(cp, 3)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._active_tx[1] and cp._active_tx[2]
+
+
+@pytest.mark.parametrize("closed", ["before", "after", None])
+async def test_restore_only_unresolved_peers(hass, closed):
+    """Respect restored metric-only sessions and subsequent closing evidence."""
+    cp = await pending(hass)
+    first = cp._active_tx.pop(1)
+    assert cp._metric_transaction(1) == first
+    sample(cp, 3)
+    if closed == "before":
+        cp.on_meter_values(**_meter_values(first, context="Transaction.End"))
+    sample(cp, 3, 16)
+    if closed == "after":
+        cp.on_meter_values(**_meter_values(first, context="Transaction.End"))
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == ({2} if closed else {1, 2})
+    if closed:
+        assert cp._active_tx[1] == cp._metric_transaction(1) == 0
+        assert cp._ended_tx[1] == first
+
+
+async def test_retired_receipts_are_bounded(hass, monkeypatch):
+    """Retain the latest retired receipt even after recent history rotates."""
+    monkeypatch.setattr("custom_components.ocpp.ocppv16._MAX_PENDING_STOPS", 2)
+    cp = await pending(hass)
+    for tx in (4242, 4243, 4244):
+        if tx != 4242:
+            cp.on_stop_transaction(5000, STOP, tx)
+        for port in (1, 2):
+            cp.on_status_notification(port, "NoError", "Charging")
+    assert len(cp._retired_stops) == 2
+    for i in range(64):
+        tx = cp.on_start_transaction(4, "D", 0).transaction_id
+        cp.on_stop_transaction(7000 + i, STOP, tx)
+    data = _meter_values(4244)
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**data)
+    assert cp._active_tx[3] == 4244
+    cp.on_stop_transaction(5000, STOP, 4244)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._active_tx[1] and cp._active_tx[2]
+
+
+async def test_provisional_owner_cannot_prove_another_reading(hass):
+    """Reject an idle claim while a competing stop is only provisionally owned."""
+    cp = await pending(hass)
+    cp.on_stop_transaction(9000, STOP, 4343, reason="Local")
+    sample(cp, 3)
+    cp.on_status_notification(1, "NoError", "Available")
+    sample(cp, 3, 16)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[1]
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    assert cp._metrics[(1, "Stop.Reason")].value is None
+
+
+@pytest.mark.parametrize("minute", [10, 17])
+async def test_peer_sample_must_postdate_stop(hass, minute):
+    """A delayed periodic reading does not establish continued charging."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    data = _meter_values(cp._active_tx[1])
+    data["meter_value"][0]["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+    cp.on_meter_values(**data)
+    sample(cp, 3, 16)
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == ({1, 2} if minute == 10 else {2})
+
+
+@pytest.mark.parametrize("first", [1, 2])
+async def test_mixed_peer_status_after_conflict(hass, first):
+    """The order of independent peer updates cannot decide an exact retry."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    sample(cp, 4, 16)
+    cp.on_start_transaction(4, "replacement", 0)
+    for port in (first, 3 - first):
+        cp.on_status_notification(
+            port, "NoError", "Charging" if port == 1 else "Available"
+        )
+    assert cp._active_tx[3] == 4242
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._active_tx[1] and cp._active_tx[4]
+    assert not cp._active_tx[2]
+    assert cp._metrics[(2, Session.session_energy)].value == 0
+
+
+async def test_idle_uses_restored_identity(hass):
+    """Remember the restored identity for subsequent closing samples."""
+    cp = await pending(hass)
+    first = cp._active_tx.pop(1)
+    cp.on_status_notification(1, "NoError", "Available")
+    await hass.async_block_till_done()
+    assert cp._ended_tx[1] == first
+
+
+@pytest.mark.parametrize("minute", [10, 17])
+async def test_peer_sample_after_refutation(hass, minute):
+    """A restored hold has the same time boundary as a provisional release."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    sample(cp, 3, 16)
+    data = _meter_values(cp._active_tx[1])
+    data["meter_value"][0]["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+    cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == ({1, 2} if minute == 10 else {2})
+
+
+@pytest.mark.parametrize("change", ["start", "end", "idle"])
+async def test_peer_changes_while_ownership_is_disputed(hass, change):
+    """Losing a candidate cannot prevent a later exact match."""
+    cp = await pending(hass)
+    sample(cp, 4, 16)
+    sample(cp, 3)
+    if change == "start":
+        cp.on_start_transaction(1, "new", 0)
+    elif change == "end":
+        cp.on_stop_transaction(6000, STOP, cp._active_tx[1])
+    cp.on_start_transaction(4, "replacement", 0)
+    if change == "idle":
+        cp.on_status_notification(1, "NoError", "Available")
+        assert cp._metrics[(1, Session.session_energy)].value == 0
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._active_tx[2] and cp._active_tx[4]
+
+
+async def test_start_replaces_restored_owner(hass):
+    """A restored metric alone still fences retries across replacement."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    sample(cp, 1)
+    cp._active_tx.pop(1)
+    cp.on_start_transaction(1, "new", 0)
+    sample(cp, 2)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == 4242
+
+
+@pytest.mark.parametrize("status", ["Charging", "Available"])
+async def test_old_peer_status_does_not_settle_stop(hass, status):
+    """Apply the same time boundary to timestamped connector status."""
+    cp = await pending(hass)
+    stamp = "2026-12-18T07:10:00Z"
+    cp.on_status_notification(1, "NoError", status, timestamp=stamp)
+    assert cp._tx_indeterminate == {1, 2}
+    sample(cp, 3)
+    cp.on_status_notification(1, "NoError", status, timestamp=stamp)
+    sample(cp, 3, 16)
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == {1, 2}
+    assert cp._active_tx[1]
+
+
+@pytest.mark.parametrize("first", ["sample", "adoption"])
+async def test_peer_between_two_stops(hass, first):
+    """A sample can exclude an earlier stop independently of a later stop."""
+    cp = await pending(hass)
+    cp.on_stop_transaction(6000, "2026-12-18T07:17:00Z", 4343)
+    peer = _meter_values(cp._active_tx[1])
+    peer["meter_value"][0]["timestamp"] = "2026-12-18T07:16:00Z"
+    adoption = _meter_values(4343)
+    adoption["connector_id"] = 3
+    adoption["meter_value"][0]["timestamp"] = "2026-12-18T07:16:30Z"
+    ordered = [peer, adoption] if first == "sample" else [adoption, peer]
+    for data in ordered:
+        cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == {2}
+
+
+@pytest.mark.parametrize("minute", [10, 17])
+async def test_discarded_candidate_retains_time_boundary(hass, minute):
+    """A superseded peer cannot make a stale measurement current."""
+    cp = await pending(hass)
+    cp.on_start_transaction(1, "new", 0)
+    data = _meter_values(cp._active_tx[2])
+    data["connector_id"] = 2
+    data["meter_value"][0]["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+    cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == ({2} if minute == 10 else set())
+
+
+async def test_claim_keeps_time_boundary_for_other_peer(hass):
+    """Claiming a reading does not make earlier peer statuses current."""
+    cp = await pending(hass)
+    cp.on_status_notification(1, "NoError", "Available")
+    cp.on_status_notification(
+        2, "NoError", "Available", timestamp="2026-12-18T07:10:00Z"
+    )
+    await hass.async_block_till_done()
+    assert cp._tx_indeterminate == {2}
+    assert cp._active_tx[2]
+
+
+@pytest.mark.parametrize("idle_first", [False, True])
+async def test_dated_idle_before_or_after_refutation(hass, idle_first):
+    """A dated idle status settles its peer independently of late evidence."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    if not idle_first:
+        sample(cp, 3, 16)
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:17:00Z"
+    )
+    if idle_first:
+        sample(cp, 3, 16)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[1]
+    assert cp._tx_indeterminate == {2}
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+
+
+async def test_closing_one_duplicate_preserves_the_other_owner(hass):
+    """Closing another port cannot seal an exact match on the remaining port."""
+    cp = _mk_cp(hass, connectors=4)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    sample(cp, 3)
+    sample(cp, 4, 16)
+    cp.on_stop_transaction(6000, "2026-12-18T07:13:00Z", 4343)
+    cp.on_status_notification(3, "NoError", "Charging")
+    sample(cp, 4, 17, closing=True)
+    assert not cp._active_tx[4] and cp._active_tx[3] == 4242
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+
+
+async def test_closing_owner_refutes_release_before_being_cleared(hass):
+    """A later closing value is evidence even on a separately held port."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    cp.on_stop_transaction(6000, "2026-12-18T07:10:00Z", 4343)
+    for port in (1, 2):
+        cp.on_status_notification(
+            port, "NoError", "Charging", timestamp="2026-12-18T07:12:00Z"
+        )
+    sample(cp, 3, 16, closing=True)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._tx_indeterminate == {1, 2}
+
+
+async def test_undated_idle_cannot_erase_provisional_peer(hass):
+    """Keep enough evidence for a later refutation and dated status."""
+    cp = await pending(hass)
+    sample(cp, 3)
+    cp.on_status_notification(1, "NoError", "Available")
+    assert cp._active_tx[1]
+    sample(cp, 3, 16)
+    assert cp._tx_indeterminate == {1, 2}
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:17:00Z"
+    )
+    await hass.async_block_till_done()
+    assert not cp._active_tx[1]
+    assert cp._tx_indeterminate == {2}
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
+async def test_idle_between_two_releases(hass, stage):
+    """A later stop cannot hide a dated idle report for an earlier peer."""
+    cp = await pending(hass)
+    cp.on_stop_transaction(6000, "2026-12-18T07:17:00Z", 4343)
+    if stage in (1, 2):
+        sample(cp, 3)
+    other = _meter_values(4343)
+    other["connector_id"] = 4
+    other["meter_value"][0]["timestamp"] = "2026-12-18T07:16:30Z"
+    if stage in (2, 3):
+        cp.on_meter_values(**other)
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:16:00Z"
+    )
+    if stage in (0, 3):
+        sample(cp, 3)
+    if stage < 2:
+        cp.on_meter_values(**other)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    cp.on_stop_transaction(6000, "2026-12-18T07:17:00Z", 4343)
+    await hass.async_block_till_done()
+    assert cp._live_connectors() == [2]
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    assert not cp._tx_indeterminate
+
+
+@pytest.mark.parametrize("restart", [0, 1, 2])
+async def test_delayed_stop_for_settled_peer(hass, restart):
+    """Late confirmation of an idle session cannot end another session."""
+    cp = await pending(hass)
+    first, second = cp._active_tx[1], cp._active_tx[2]
+    sample(cp, 3)
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:17:00Z"
+    )
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._live_connectors() == [2]
+    if restart:
+        cp.on_start_transaction(1, "new", 0)
+    if restart == 2:
+        cp.on_stop_transaction(6000, STOP, 4343)
+        cp.on_status_notification(1, "NoError", "Available")
+        cp.on_status_notification(2, "NoError", "Charging")
+        assert cp._live_connectors() == [2]
+    cp.on_stop_transaction(8000, STOP, first, reason="Local")
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == second
+    assert not cp._tx_indeterminate
+    assert cp._metrics[(2, Session.session_energy)].value == 0
+
+
+async def test_settled_peer_history_is_bounded(hass, monkeypatch):
+    """Retain multiple recent IDs per connector without unbounded growth."""
+    monkeypatch.setattr("custom_components.ocpp.ocppv16._MAX_PENDING_STOPS", 2)
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    peer = cp.on_start_transaction(2, "B", 0).transaction_id
+    settled = []
+    for i in range(3):
+        settled.append(cp.on_start_transaction(1, "A", 0).transaction_id)
+        cp.on_stop_transaction(5000, STOP, 4242 + i)
+        cp.on_status_notification(1, "NoError", "Available")
+        cp.on_status_notification(2, "NoError", "Charging")
+    assert list(cp._settled_peers) == settled[-2:]
+    for tx in settled[-2:]:
+        cp.on_stop_transaction(6000, STOP, tx)
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == peer
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "both_discarded"])
+async def test_idle_between_discarded_and_later_stop(hass, stage):
+    """Retiring the earlier stop cannot erase the peer's time boundary."""
+    cp = await pending(hass)
+    cp.on_start_transaction(1, "replacement", 0)
+    cp.on_stop_transaction(6000, "2026-12-18T07:17:00Z", 4343)
+    other = _meter_values(4343)
+    other["connector_id"] = 4
+    other["meter_value"][0]["timestamp"] = "2026-12-18T07:16:30Z"
+    if stage == "both_discarded":
+        cp.on_start_transaction(1, "replacement2", 0)
+    if stage == "after":
+        cp.on_meter_values(**other)
+    cp.on_status_notification(
+        2, "NoError", "Available", timestamp="2026-12-18T07:16:00Z"
+    )
+    if stage != "after":
+        cp.on_meter_values(**other)
+    cp.on_stop_transaction(6000, "2026-12-18T07:17:00Z", 4343)
+    await hass.async_block_till_done()
+    assert cp._live_connectors() == [1]
+    assert cp._metrics[(2, Session.session_energy)].value == 0
+    assert not cp._tx_indeterminate
+
+
+async def test_sequential_three(hass):
+    """Settled stops leave timing evidence but no competing reading."""
+    cp = _mk_cp(hass, connectors=3)
+    await _settle(hass, cp)
+    for port in (1, 2, 3):
+        cp.on_start_transaction(port, "tag", 1000)
+    cp.on_stop_transaction(5000, STOP, 4242, reason="Local")
+    cp.on_status_notification(1, "NoError", "Available")
+    cp.on_stop_transaction(8000, "2026-12-18T07:17:00Z", 4343, reason="Remote")
+    cp.on_status_notification(2, "NoError", "Available")
+    cp.on_status_notification(3, "NoError", "Charging")
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert cp._metrics[(2, Session.session_energy)].value == 7
+    assert cp._metrics[(2, "Stop.Reason")].value == "Remote"
+    assert not cp._tx_indeterminate
+
+
+async def test_single_port_closing(hass):
+    """Late adoption and closing must also reset the legacy stop target."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    sample(cp, 1)
+    assert cp.active_transaction_id == 4242
+    sample(cp, 1, 16, closing=True)
+    await hass.async_block_till_done()
+    assert cp.active_transaction_id == cp._active_tx[1] == 0
+    assert await cp.stop_transaction(connector_id=1)
