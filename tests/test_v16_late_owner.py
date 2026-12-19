@@ -753,3 +753,36 @@ async def test_later_sample_supersedes_repeated_end(hass):
     sample(cp, 3, 16, closing=True)
     await hass.async_block_till_done()
     assert cp._active_tx[3] == 4242
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_latest_closing_energy(hass, reverse):
+    """The newest final energy wins in either group order."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    end = _meter_values(4242, context="Transaction.End", value="9000")
+    end["connector_id"] = 3
+    end["meter_value"][0]["timestamp"] = "2026-12-18T07:18:00Z"
+    live = _meter_values(4242, value="5000")["meter_value"][0]
+    live["timestamp"] = "2026-12-18T07:14:00Z"
+    end["meter_value"].insert(0 if reverse else 1, live)
+    cp.on_meter_values(**end)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == 8
+    assert not cp._active_tx.get(3)
+
+
+async def test_disconnected_boot_request(hass):
+    """A missing triggered report must not mask a reboot after reconnect."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+    cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
+    assert await cp.trigger_boot_notification()
+    cp._reset_protocol_generation_state()
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    sample(cp, 3, 13)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242
+    cp.notify_ha.assert_awaited_once()

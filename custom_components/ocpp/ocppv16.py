@@ -1018,6 +1018,11 @@ class ChargePoint(cp):
                 )
         return features
 
+    def _reset_protocol_generation_state(self) -> None:
+        """Expire a pending boot request when its connection is replaced."""
+        super()._reset_protocol_generation_state()
+        self.triggered_boot_notification = False
+
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
@@ -2468,6 +2473,8 @@ class ChargePoint(cp):
             ):
                 continue
             retained.append((stamp, group))
+        if all(stamp for stamp, _ in retained):
+            retained.sort(key=lambda pair: pair[0] or ())
         latest = max((stamp for stamp, _ in retained if stamp), default=None)
         return [
             group
