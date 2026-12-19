@@ -148,6 +148,22 @@ get_configuration:
       advanced: true
       example: "WebSocketPingInterval"
 
+get_transaction_meter_values:
+  name: Get transaction meter values
+  description: Return the latest matching measurements for the current transaction from memory, without contacting the charger.
+  fields:
+    devid:
+      name: Charger identifier
+      description: Home Assistant charger ID or OCPP ID.
+      required: true
+      example: charger
+    conn_id:
+      name: Connector identifier
+      description: Positive connector number in Home Assistant.
+      required: false
+      example: 1
+      default: 1
+
 get_composite_schedule:
   name: Get composite charging schedule
   description: Read the effective charging schedule from an OCPP 1.6 or 2.0.1 charger. One request per charger at a time, with a one-second timeout.

@@ -3,9 +3,12 @@
 import asyncio
 import contextlib
 from datetime import datetime, UTC
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import logging
-from typing import Any, Final
+from math import isfinite
+from typing import Any, Final, cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
@@ -41,10 +44,12 @@ from ocpp.v201.enums import (
 )
 
 from .chargepoint import (
+    Metric,
     SetVariableResult,
     MeasurandValue,
 )
 from .chargepoint import ChargePoint as cp
+from .transaction_meter import TransactionMeterValues
 
 from .enums import Profiles
 
@@ -69,6 +74,7 @@ _LOGGER: logging.Logger = logging.getLogger(__package__)
 # up to a gigabyte of one-megabyte websocket frames from a misbehaving peer
 # for the whole window.
 _MAX_PENDING_TRANSACTION_EVENTS = 128
+_MAX_ORDERING_RECORDS = 1024
 
 
 @dataclass
@@ -135,6 +141,7 @@ class ChargePoint(cp):
         )
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
+        self._replay_cutoff: dict[int, datetime] = {}
         self._global_to_evse: dict[int, tuple[int, int]] = {}
         self._evse_to_global: dict[tuple[int, int], int] = {}
         self._pending_status_notifications: list[tuple[str, str, int, int]] = []
@@ -145,9 +152,21 @@ class ChargePoint(cp):
         self._connector_status = []
         self._evse_status_v16: dict[int, ChargePointStatusv16] = {}
         self._tx_event_state: dict[str, dict[str, Any]] = {}
+        # Unattributed or historical events must not evict live replay guards.
+        self._deferred_events: dict[str, dict[str, Any]] = {}
+        self._history_truncated = False
+        self._status_position = 0
+        self._fault_position: dict[int, int] = {}
+        self._faulted_meters: set[int] = set()
+        # Independent of the displayed stop target, which can be retired earlier.
+        self._preboot_ids: dict[str, datetime | None] = {}
 
     def _reset_protocol_generation_state(self) -> None:
         """Demote buffered events at a websocket connection boundary."""
+        super()._reset_protocol_generation_state()
+        for record in self._deferred_events.values():
+            record.pop("retry_start", None)
+            record.pop("recovery", None)
         self._pending_transaction_overflow_logged = False
         # A reconnect without a BootNotification does not restart transaction
         # ids or seqNo. Keep the ordering guard so a charger cannot replay an
@@ -410,8 +429,16 @@ class ChargePoint(cp):
         )
         if not downgrades_live_charge:
             self._metrics[(global_idx, cstat.status_connector)].value = translated.value
+        if translated == ChargePointStatusv16.available:
+            self._supersede_start(
+                (evse_id, connector_id), before_status=self._status_position
+            )
         if translated == ChargePointStatusv16.faulted:
+            self._faulted_meters.add(global_idx)
+            self._fault_position[global_idx] = self._status_position
             self._zero_flow_measurands(global_idx)
+            if tx := self.session_transaction_id(global_idx):
+                self._meter_session(global_idx, tx).suspended = True
 
         evse_status = self._aggregate_evse_status(evse_id)
         if evse_status is not None:
@@ -429,26 +456,83 @@ class ChargePoint(cp):
                 self._report_evse_status(evse_id, aggregate)
 
     def _drain_pending_status_notifications(self):
-        """Apply and clear buffered status notifications, then notify HA.
-
-        The HA update must be scheduled here rather than left to
-        _apply_status_notification: that only schedules one via
-        _report_evse_status, which is skipped while any connector in the EVSE
-        still has no known status, so a drained entry could change a metric
-        without the sensor ever refreshing.
-        """
-        pending = self._pending_status_notifications
-        self._pending_status_notifications = []
-        for t, st, evse_id, conn_id in pending:
-            self._apply_status_notification(t, st, evse_id, conn_id)
-        if pending:
-            self.hass.async_create_task(self.update(self.settings.cpid))
+        """Drain both message types together to retain their arrival order."""
+        self._drain_pending_transaction_events()
 
     def _flush_pending_status_notifications(self):
         """Flush buffered status notifications when the map is ready."""
         if not self._ensure_connector_map():
             return
         self._drain_pending_status_notifications()
+
+    @staticmethod
+    def _start_signature(timestamp, trigger, info, data):
+        """Recognize the same addressed start without retaining its payload."""
+        fields = (
+            timestamp,
+            trigger,
+            info.get("charging_state"),
+            data.get("evse"),
+            data.get("id_token"),
+            data.get("meter_value"),
+        )
+        return hashlib.sha256(
+            json.dumps(fields, sort_keys=True, default=str).encode()
+        ).digest()
+
+    def _supersede_start(self, target, *, before_status: int | None = None):
+        """Discard retryable starts superseded by a new owner or later idle report."""
+        for entry in self._deferred_events.values():
+            retry = entry.get("retry_start")
+            if retry is None or retry[3] != target:
+                continue
+            # The saved position counts statuses that preceded the start.
+            # Equality means this report was already in the queue at arrival.
+            if before_status is None or retry[2] < before_status:
+                entry.pop("retry_start")
+
+    def _remember_evicted(self, tx, seq, kind, info, data, timestamp, trigger):
+        """Keep the measurement cutoff when dropping a buffered pause."""
+        unseen = tx not in self._tx_event_state and tx not in self._deferred_events
+        if not self._remember_unmapped(tx, seq, kind, info, data.get("offline", False)):
+            return
+        record = self._tx_event_state.get(tx) or self._deferred_events[tx]
+        address = data.get("evse") or {}
+        if address.get("id") and address.get("connector_id"):
+            if unseen and kind == TransactionEventEnumType.started:
+                self._supersede_start((address["id"], address["connector_id"]))
+                record["retry_start"] = (
+                    self._start_signature(timestamp, trigger, info, data),
+                    data["_received_at"],
+                    self._status_position + data["_status_count"],
+                    (address["id"], address["connector_id"]),
+                )
+        if (
+            address.get("id")
+            and info.get("charging_state") == ChargingStateEnumType.charging
+        ):
+            record["recovery"] = (
+                (address["id"], address.get("connector_id")),
+                self._status_position + data["_status_count"],
+            )
+        if record.get("state") in (None, ChargingStateEnumType.charging):
+            return
+        if not (data.get("evse") or {}).get("id") or not isinstance(
+            data.get("meter_value"), list
+        ):
+            return
+        evse = data["evse"]
+        pair = (evse["id"], evse.get("connector_id"))
+        # An EVSE-only address may resolve to the same connector later.
+        # Keep one bound for each address form, without retaining payloads.
+        key = "partial_cutoff" if pair[1] is None else "exact_cutoff"
+        address, previous = record.get(key, (None, None))
+        scratch = TransactionMeterValues(
+            tx, suspended=True, latest=previous if address == pair else None
+        )
+        scratch.record(data["meter_value"], data["_received_at"], None)
+        if scratch.latest is not None:
+            record[key] = (pair, scratch.latest)
 
     def _buffer_transaction_event(
         self,
@@ -458,10 +542,19 @@ class ChargePoint(cp):
         seq_no: int,
         transaction_info: dict[str, Any],
         kwargs: dict[str, Any],
+        received_at: float,
     ) -> None:
         """Hold an event until its EVSE pair can be mapped without guessing."""
         if len(self._pending_transaction_events) >= _MAX_PENDING_TRANSACTION_EVENTS:
-            self._pending_transaction_events.pop(0)
+            dropped, data = self._pending_transaction_events.pop(0)
+            # Retain ordering and state, never the discarded samples.
+            kind, _, _, seq, info = dropped
+            tx = info["transaction_id"]
+            offline = data.get("offline", False)
+            if not (offline and tx in self._preboot_ids):
+                self._remember_evicted(
+                    tx, int(seq), kind, info, data, dropped[1], dropped[2]
+                )
             if not self._pending_transaction_overflow_logged:
                 _LOGGER.warning(
                     "%s: pending TransactionEvent buffer exceeded %s entries; "
@@ -482,6 +575,10 @@ class ChargePoint(cp):
             for key in ("evse", "offline", "meter_value", "id_token")
             if key in kwargs
         }
+        # Statuses and transactions have independent retention policies.
+        # Record the position in the status queue, not the charger's clock.
+        buffered_kwargs["_status_count"] = len(self._pending_status_notifications)
+        buffered_kwargs["_received_at"] = received_at
         self._pending_transaction_events.append(
             (
                 (
@@ -497,17 +594,31 @@ class ChargePoint(cp):
 
     def _drain_pending_transaction_events(self) -> None:
         """Replay buffered events after inventory settles, even without a map."""
+        statuses = self._pending_status_notifications
+        self._pending_status_notifications = []
+        applied = 0
         pending = self._pending_transaction_events
         self._pending_transaction_events = []
         self._pending_transaction_overflow_logged = False
         self._replaying_transaction_events = True
         try:
             for args, kwargs in pending:
+                stop = kwargs.pop("_status_count")
+                for status in statuses[applied:stop]:
+                    self._status_position += 1
+                    self._apply_status_notification(*status)
+                applied = stop
                 kwargs["_from_pending_transaction_event"] = True
-                self.on_transaction_event(*args, **kwargs)
+                try:
+                    self.on_transaction_event(*args, **kwargs)
+                except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+                    _LOGGER.warning("%s: malformed buffered transaction event", self.id)
+            for status in statuses[applied:]:
+                self._status_position += 1
+                self._apply_status_notification(*status)
         finally:
             self._replaying_transaction_events = False
-        if pending:
+        if pending or statuses:
             # One refresh for the whole replay; the events themselves are
             # kept from scheduling their own.
             self.hass.async_create_task(self.update(self.settings.cpid))
@@ -528,7 +639,6 @@ class ChargePoint(cp):
         self._inventory_mapping_pending = False
         if self._inventory:
             self._build_connector_map()
-        self._drain_pending_status_notifications()
         self._drain_pending_transaction_events()
 
     def _total_connectors(self) -> int:
@@ -1307,6 +1417,10 @@ class ChargePoint(cp):
         # a boot. Ordering history from the preceding charger generation must
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
+        self._deferred_events.clear()
+        self._faulted_meters.clear()
+        self._fault_position.clear()
+        self._history_truncated = False
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
             transaction = self._metrics.get((connector_id, csess.transaction_id))
@@ -1314,7 +1428,17 @@ class ChargePoint(cp):
                 connector_ids.add(connector_id)
         # The clock may restart behind its previous value, so the bound that
         # judges replayed history must not outlive the generation that set it.
+        # Retiring a displayed target must not forget its replay guard on
+        # the very next boot. Refresh active IDs in bounded insertion order.
+        for index in connector_ids:
+            if tx := self.session_transaction_id(index):
+                previous = self._preboot_ids.pop(tx, None)
+                self._preboot_ids[tx] = self._tx_last_seen.get(index, previous)
+        while len(self._preboot_ids) > _MAX_ORDERING_RECORDS:
+            self._preboot_ids.pop(next(iter(self._preboot_ids)))
         self._tx_last_seen.clear()
+        self._replay_cutoff.clear()
+        self._pending_status_notifications.clear()
         # A transaction id can be reused in this new charger generation, and
         # the charger's clock and energy register can restart behind their old
         # values. Keep the id available for a remote stop, but do not attach
@@ -1424,6 +1548,8 @@ class ChargePoint(cp):
             )
             return call_result.StatusNotification()
 
+        if evse_id >= 1 and connector_id >= 1:
+            self._status_position += 1
         self._apply_status_notification(
             timestamp, connector_status, evse_id, connector_id
         )
@@ -1434,6 +1560,11 @@ class ChargePoint(cp):
     def on_firmware_status_notification(self, **kwargs):
         """Perform OCPP callback."""
         return call_result.FirmwareStatusNotification()
+
+    def _meter_session_start(self, connector_id: int) -> float | None:
+        """Use the source time of the transaction's Started event."""
+        started = self._tx_start_time.get(connector_id)
+        return started.timestamp() if started is not None else None
 
     @on(Action.meter_values)
     def on_meter_values(self, **kwargs):
@@ -1639,6 +1770,78 @@ class ChargePoint(cp):
             self.fire_authorization_event(token, status)
         return call_result.Authorize(id_token_info={"status": status})
 
+    @staticmethod
+    def _convert_samples(samples):
+        """Convert sensor samples without letting a malformed unit abort replay."""
+        measurands = []
+        for sampled_value in samples:
+            if not isinstance(sampled_value, dict) or "value" not in sampled_value:
+                continue
+            measurand: str = sampled_value.get(
+                "measurand", MeasurandEnumType.energy_active_import_register.value
+            )
+            value: float = sampled_value["value"]
+            if type(value) not in (int, float):
+                continue
+            context: str | None = sampled_value.get("context", None)
+            phase: str | None = sampled_value.get("phase", None)
+            location: str | None = sampled_value.get("location", None)
+            unit_struct: dict = sampled_value.get("unit_of_measure", {})
+            if not isinstance(unit_struct, dict):
+                # The action rejects the entire timestamp. Do not let a
+                # malformed unit interrupt the rest of inventory replay.
+                continue
+            unit: str | None = unit_struct.get("unit", None)
+            multiplier: int = unit_struct.get("multiplier", 0)
+            if type(multiplier) is not int:
+                continue
+            try:
+                value *= 10.0**multiplier
+                if not isfinite(value):
+                    continue
+            except OverflowError:
+                continue
+            measurands.append(
+                MeasurandValue(measurand, value, phase, unit, context, location)
+            )
+        return measurands
+
+    def _baseline_register(self, bucket):
+        """Use a total or a complete, comparable set of phase registers."""
+        energy = MeasurandEnumType.energy_active_import_register.value
+        readings = [item for item in bucket if item.measurand == energy]
+        totals = [item for item in readings if not item.phase]
+        index = self._best_energy_index(totals)
+        if index is not None:
+            return totals[index]
+        phases = {
+            item.phase
+            for item in readings
+            if isinstance(item.phase, str) and item.phase
+        }
+        if phases in ({"L1"}, {"L1-N"}):
+            index = self._best_energy_index(readings)
+            return readings[index] if index is not None else None
+        if phases not in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}):
+            return None
+        chosen = []
+        for phase in sorted(phases):
+            values = [item for item in readings if item.phase == phase]
+            index = self._best_energy_index(values)
+            if index is None:
+                return None
+            chosen.append(values[index])
+        first = chosen[0]
+        if not all(
+            s.unit == first.unit
+            and s.location == first.location
+            and s.context == first.context
+            for s in chosen
+        ):
+            return None
+        total = sum(s.value for s in chosen)
+        return replace(first, value=total, phase=None) if isfinite(total) else None
+
     def _set_meter_values(
         self,
         tx_event_type: str,
@@ -1647,6 +1850,7 @@ class ChargePoint(cp):
         connector_id: int,
         *,
         applies_to_current_transaction: bool = True,
+        baseline_only: bool = False,
     ):
         if not applies_to_current_transaction:
             # Metrics are current-state storage, not an event archive.  A
@@ -1654,26 +1858,26 @@ class ChargePoint(cp):
             # (or any flow/session metric) back after transaction B has begun.
             return
         global_idx: int = self._pair_to_global(evse_id, connector_id)
-        converted_values: list[list[MeasurandValue]] = []
-        for meter_value in meter_values:
-            measurands: list[MeasurandValue] = []
-            for sampled_value in meter_value["sampled_value"]:
-                measurand: str = sampled_value.get(
-                    "measurand", MeasurandEnumType.energy_active_import_register.value
+        groups = [
+            group
+            for group in meter_values
+            if isinstance(group, dict) and isinstance(group.get("sampled_value"), list)
+        ]
+        if len(groups) > 1:
+            # Compare absolute source times; preserve wire order when a
+            # malformed timestamp prevents ordering the batch.
+            with contextlib.suppress(
+                KeyError, TypeError, ValueError, OverflowError, OSError
+            ):
+                groups = sorted(
+                    groups,
+                    key=lambda group: datetime.fromisoformat(
+                        group["timestamp"]
+                    ).astimezone(UTC),
                 )
-                value: float = sampled_value["value"]
-                context: str = sampled_value.get("context", None)
-                phase: str = sampled_value.get("phase", None)
-                location: str = sampled_value.get("location", None)
-                unit_struct: dict = sampled_value.get("unit_of_measure", {})
-                unit: str = unit_struct.get("unit", None)
-                multiplier: int = unit_struct.get("multiplier", 0)
-                if multiplier != 0:
-                    value *= pow(10, multiplier)
-                measurands.append(
-                    MeasurandValue(measurand, value, phase, unit, context, location)
-                )
-            converted_values.append(measurands)
+        converted_values = [
+            self._convert_samples(group["sampled_value"]) for group in groups
+        ]
 
         if applies_to_current_transaction and (
             (tx_event_type == TransactionEventEnumType.started.value)
@@ -1682,19 +1886,45 @@ class ChargePoint(cp):
                 and (self._metrics[(global_idx, csess.meter_start)].value is None)
             )
         ):
-            energy_measurand = MeasurandEnumType.energy_active_import_register.value
-            for meter_value in converted_values:
-                for measurand_item in meter_value:
-                    if measurand_item.measurand == energy_measurand:
-                        energy_value = cp.get_energy_kwh(measurand_item)
-                        energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].value = energy_value
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].unit = energy_unit
+            if tx_event_type == TransactionEventEnumType.started.value:
+                cast(
+                    Metric, self._metrics[(global_idx, csess.meter_start)]
+                ).value = None
+                cast(
+                    Metric, self._metrics[(global_idx, csess.session_energy)]
+                ).value = None
+            register = None
+            zero_begin = None
+            for bucket in converted_values:
+                register = self._baseline_register(bucket)
+                if register is not None:
+                    break
+                if tx_event_type != TransactionEventEnumType.started.value:
+                    continue
+                # Select begin registers with identical total and phase
+                # rules without publishing them as periodic measurements.
+                begin = self._baseline_register(
+                    [
+                        replace(sample, context=None)
+                        for sample in bucket
+                        if sample.context
+                        == ReadingContextEnumType.transaction_begin.value
+                    ]
+                )
+                if begin is not None:
+                    if begin.value > 0:
+                        register = begin
+                        break
+                    zero_begin = begin
+            if register is None:
+                register = zero_begin
+            if register is not None:
+                baseline = self._metrics[(global_idx, csess.meter_start)]
+                baseline.value = cp.get_energy_kwh(register)
+                baseline.unit = HA_ENERGY_UNIT
 
+        if baseline_only:
+            return
         self.process_measurands(
             converted_values, applies_to_current_transaction, global_idx
         )
@@ -1718,6 +1948,257 @@ class ChargePoint(cp):
                     ):
                         self._metrics[(global_idx, measurand)].value = 0
 
+    def _transaction_owner(self, tx_id: str):
+        """Only evidence since boot may bind a partial address to a live ID."""
+        matches = [
+            pair
+            for index, pair in self._global_to_evse.items()
+            if index in self._tx_last_seen
+            and self.session_transaction_id(index) == tx_id
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _retire_reused_id(self, tx_id, connector):
+        """Invalidate a retained remote-stop target when an ID moves after boot."""
+        for index in self._global_to_evse:
+            if (
+                index != connector
+                and index not in self._tx_last_seen
+                and (index, csess.transaction_id) in self._metrics
+                and self.session_transaction_id(index) == tx_id
+            ):
+                cast(Metric, self._metrics[(index, csess.transaction_id)]).value = ""
+                self._transaction_meter_values.pop(index, None)
+                if not self._replaying_transaction_events:
+                    self.hass.async_create_task(self.update(self.settings.cpid))
+
+    def _remember_unmapped(self, tx_id, sequence, event_type, info, offline):
+        """Keep ordering and state evidence without choosing a connector."""
+        if not self._advance_transaction_event(
+            tx_id, sequence, event_type, mapped=False
+        ):
+            return False
+        if offline:
+            return False
+        if "charging_state" in info:
+            record = self._tx_event_state.get(tx_id) or self._deferred_events[tx_id]
+            record.pop("recovery", None)
+            record["state"] = info["charging_state"]
+        return True
+
+    def _advance_transaction_event(
+        self,
+        tx_id: str,
+        sequence: int,
+        event_type: str,
+        *,
+        mapped: bool = True,
+        retry_start: bool = False,
+    ) -> bool:
+        """Track transaction ordering independently of connector attribution."""
+        previous = self._tx_event_state.get(tx_id) or self._deferred_events.get(tx_id)
+        # Do not consume retry eligibility until capacity is confirmed.
+        if retry_start:
+            previous = None
+        if previous and (sequence <= previous["seq"] or previous["ended"]):
+            _LOGGER.debug(
+                "%s: ignored stale TransactionEvent tx=%s seq=%s (last=%s ended=%s)",
+                self.id,
+                tx_id,
+                sequence,
+                previous["seq"],
+                previous["ended"],
+            )
+            return False
+        record = {
+            **(previous or {}),
+            "seq": sequence,
+            "ended": event_type == TransactionEventEnumType.ended.value,
+        }
+        record.pop("retry_start", None)
+        if not mapped and tx_id not in self._tx_event_state:
+            if previous is None and len(self._deferred_events) >= _MAX_ORDERING_RECORDS:
+                self._history_truncated = True
+                self._deferred_events.pop(next(iter(self._deferred_events)))
+            self._deferred_events[tx_id] = record
+            return True
+
+        if (
+            tx_id not in self._tx_event_state
+            and len(self._tx_event_state) >= _MAX_ORDERING_RECORDS
+        ):
+            live = {self.session_transaction_id(index) for index in self._tx_last_seen}
+            candidates = (key for key in self._tx_event_state if key not in live)
+            victim = min(
+                candidates,
+                key=lambda key: not self._tx_event_state[key]["ended"],
+                default=None,
+            )
+            if victim is None:
+                return False
+            self._history_truncated = True
+            self._tx_event_state.pop(victim)
+        self._deferred_events.pop(tx_id, None)
+        self._tx_event_state[tx_id] = record
+        return True
+
+    def _connector_count_for_event(self, evse_id: int) -> int:
+        """Resolve omitted connector IDs only against known topology."""
+        configured = int(self.settings.num_connectors or 0)
+        mapped_count = sum(mapped == evse_id for mapped, _ in self._evse_to_global)
+        if self._inventory is not None and 0 < evse_id <= len(
+            self._inventory.connector_count
+        ):
+            count = int(self._inventory.connector_count[evse_id - 1] or 0)
+            if count == 1 and mapped_count and (evse_id, 1) not in self._evse_to_global:
+                return 0
+            if count > 1 or (
+                count and sum(self._inventory.connector_count) >= configured
+            ):
+                return max(count, mapped_count)
+        if len(self._evse_to_global) < configured and configured > 1:
+            return 0
+        if configured == 1:
+            return max(1, mapped_count)
+        return mapped_count
+
+    def _report_unattributed_state(self, evse_id, info):
+        """Keep known EVSE status even when a connector cannot be selected."""
+        state = self._charging_state_v16(info.get("charging_state"))
+        if (
+            state
+            and evse_id > 0
+            and not any(
+                index in self._tx_last_seen
+                for (evse, _), index in self._evse_to_global.items()
+                if evse == evse_id
+            )
+        ):
+            self._report_evse_status(evse_id, state)
+
+    def _partial_target(self, owner, evse_id, raw_connector, explicit_evse):
+        """Use a unique live owner or an unambiguous topology, never a guess."""
+        if owner and not explicit_evse:
+            return owner if raw_connector in (None, owner[1]) else None
+        if not explicit_evse and (
+            (self._inventory and self._inventory.evse_count > 1)
+            or len(self._global_to_evse) > 1
+            or self._total_connectors() > 1
+            or int(self.settings.num_connectors or 0) > 1
+        ):
+            return None
+        if not explicit_evse and len(self._global_to_evse) == 1:
+            sole = next(iter(self._global_to_evse.values()))
+            if raw_connector is None and self._connector_count_for_event(sole[0]) != 1:
+                return None
+            return sole if raw_connector in (None, sole[1]) else None
+        if raw_connector is None:
+            if owner:
+                return owner if owner[0] == evse_id else None
+            if self._connector_count_for_event(evse_id) != 1:
+                return None
+            raw_connector = next(
+                (conn for evse, conn in self._evse_to_global if evse == evse_id), 1
+            )
+        try:
+            return evse_id, int(raw_connector)
+        except (ValueError, TypeError):
+            return evse_id, 0
+
+    def _retained_target(self, tx_id):
+        """Find a displayed remote-stop ID without fresh evidence since boot."""
+        return next(
+            (
+                index
+                for index in self._global_to_evse
+                if index not in self._tx_last_seen
+                and (index, csess.transaction_id) in self._metrics
+                and self.session_transaction_id(index) == tx_id
+            ),
+            None,
+        )
+
+    def _transaction_target(
+        self,
+        tx_id,
+        sequence,
+        event_type,
+        transaction_info,
+        explicit_evse,
+        evse_id,
+        raw_connector,
+        offline,
+        timestamp,
+    ) -> tuple[int, int] | None:
+        """Reject conflicting ownership before consuming the sequence number."""
+        retained = self._retained_target(tx_id)
+        owner = self._transaction_owner(tx_id)
+        if offline and (retained is not None or tx_id in self._preboot_ids):
+            addressed = (
+                self._partial_target(None, evse_id, raw_connector, True)
+                if explicit_evse
+                else None
+            )
+            if (
+                owner
+                and (
+                    explicit_evse
+                    or event_type == TransactionEventEnumType.updated.value
+                )
+                and self._partial_target(owner, evse_id, raw_connector, explicit_evse)
+                == owner
+                and timestamp > self._tx_last_seen[self._evse_to_global[owner]]
+            ):
+                return owner
+            # A pre-boot end can invalidate a stale stop, never establish
+            # ownership or consume sequence numbers in the new generation.
+            if (
+                retained is not None
+                and addressed == self._global_to_evse[retained]
+                and (
+                    self._preboot_ids.get(tx_id) is None
+                    or timestamp > self._preboot_ids[tx_id]
+                )
+                and event_type == TransactionEventEnumType.ended.value
+            ):
+                self._retire_reused_id(tx_id, None)
+            return None
+        pair = self._partial_target(owner, evse_id, raw_connector, explicit_evse)
+        if owner and owner != pair:
+            return None
+        if pair is None:
+            if not self._remember_unmapped(
+                tx_id, sequence, event_type, transaction_info, offline
+            ):
+                return None
+            if retained is not None and (
+                event_type == TransactionEventEnumType.started.value
+                or (explicit_evse and self._global_to_evse[retained][0] != evse_id)
+            ):
+                self._retire_reused_id(tx_id, None)
+            if explicit_evse or (self._inventory and self._inventory.evse_count == 1):
+                self._report_unattributed_state(evse_id, transaction_info)
+            return None
+        if min(pair) < 1:
+            if self._remember_unmapped(
+                tx_id, sequence, event_type, transaction_info, offline
+            ):
+                self._report_unattributed_state(evse_id, transaction_info)
+            return None
+        return pair
+
+    def _apply_meter_state(self, index, tx_id, info):
+        """Keep a fault or pause in force until the charger reports Charging."""
+        state = info.get("charging_state")
+        if state == ChargingStateEnumType.charging:
+            self._faulted_meters.discard(index)
+        if state is None and index not in self._faulted_meters:
+            return
+        session = self._meter_session(index, tx_id)
+        session.suspended = state != ChargingStateEnumType.charging
+        if session.suspended:
+            session.clear_samples()
+
     @on(Action.transaction_event)
     def on_transaction_event(
         self,
@@ -1730,8 +2211,42 @@ class ChargePoint(cp):
     ):
         """Apply only advancing, online events to live connector state."""
         response = call_result.TransactionEvent()
+        id_token = kwargs.get("id_token")
+        if id_token is not None:
+            # Even buffered and stale events need a token reply. Only an
+            # accepted event may update the displayed tag.
+            valid = (
+                isinstance(id_token, dict)
+                and isinstance(id_token.get("type"), str)
+                and bool(id_token["type"])
+                and isinstance(id_token.get("id_token"), str)
+                and bool(id_token["id_token"])
+            )
+            response.id_token_info = {
+                "status": AuthorizationStatusEnumType.accepted
+                if valid
+                else AuthorizationStatusEnumType.invalid
+            }
+            if not valid:
+                # A tokenless NoAuthorization report still carries session
+                # evidence. Do not authorize or display the empty credential.
+                if not (
+                    isinstance(id_token, dict)
+                    and id_token.get("type") == "NoAuthorization"
+                    and id_token.get("id_token") == ""
+                ):
+                    return response
+                id_token = None
         from_pending = bool(kwargs.pop("_from_pending_transaction_event", False))
-        tx_id = str(transaction_info.get("transaction_id", ""))
+        # Replaying a buffered message must not refresh its receipt time.
+        received_at = (
+            kwargs["_received_at"]
+            if self._replaying_transaction_events and from_pending
+            else datetime.now(tz=UTC).timestamp()
+        )
+        tx_id = transaction_info.get("transaction_id")
+        if not isinstance(tx_id, str) or not tx_id.strip():
+            return response
         try:
             sequence = int(seq_no)
         except (TypeError, ValueError):
@@ -1740,6 +2255,15 @@ class ChargePoint(cp):
             )
             return response
 
+        try:
+            t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=UTC)
+            # Check the same UTC conversion used by the meter response before
+            # consuming a sequence number or changing remote-stop ownership.
+            datetime.fromtimestamp(t.timestamp(), UTC)
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            return response
         evse = kwargs.get("evse") or {"id": 1}
         try:
             evse_id = int(evse.get("id", 1))
@@ -1754,118 +2278,32 @@ class ChargePoint(cp):
                 seq_no,
                 transaction_info,
                 kwargs,
-            )
-            if kwargs.get("id_token"):
-                # The reply cannot wait for the replay, and a response must
-                # carry idTokenInfo whenever the request carried an idToken.
-                # The live path always answers Accepted; answer the same here.
-                response.id_token_info = {
-                    "status": AuthorizationStatusEnumType.accepted
-                }
-            return response
-        if raw_connector is None:
-            connector_count = 0
-            if self._inventory is not None and 0 < evse_id <= len(
-                self._inventory.connector_count
-            ):
-                connector_count = int(self._inventory.connector_count[evse_id - 1] or 0)
-            if connector_count:
-                pass
-            elif int(self.settings.num_connectors or 0) == 1:
-                # No report yet, or one that names no connector for this
-                # EVSE: the configured total of one connector, which is also
-                # what the charger is exposed as, still makes the omitted
-                # connector id unambiguous.
-                connector_count = 1
-            elif len(self._evse_to_global) >= int(self.settings.num_connectors or 0):
-                # Once the existing map covers the configured topology it is
-                # also usable as an early-inventory source of ambiguity.
-                connector_count = len(
-                    {
-                        connector
-                        for mapped_evse, connector in self._evse_to_global
-                        if mapped_evse == evse_id
-                    }
-                )
-            if connector_count == 1:
-                evse_conn_id = 1
-            else:
-                _LOGGER.warning(
-                    "%s: TransactionEvent tx=%s omitted connectorId for EVSE %s "
-                    "with %s known connectors; connector state was not attributed",
-                    self.id,
-                    tx_id,
-                    evse_id,
-                    connector_count or "an unknown number of",
-                )
-                station_v16 = self._charging_state_v16(
-                    transaction_info.get("charging_state")
-                )
-                if station_v16 and evse_id > 0:
-                    self._report_evse_status(evse_id, station_v16)
-                return response
-        else:
-            try:
-                evse_conn_id = int(raw_connector)
-            except (TypeError, ValueError):
-                evse_conn_id = 0
-
-        if evse_id < 1 or evse_conn_id < 1:
-            _LOGGER.debug(
-                "Ignoring connector-scoped data from a TransactionEvent with "
-                "a malformed pair (evse_id=%s, connector_id=%s)",
-                evse_id,
-                evse_conn_id,
-            )
-            station_v16 = self._charging_state_v16(
-                transaction_info.get("charging_state")
-            )
-            if station_v16 and evse_id > 0:
-                self._report_evse_status(evse_id, station_v16)
-            return response
-
-        previous = self._tx_event_state.get(tx_id)
-        if previous and (sequence <= previous["seq"] or previous["ended"]):
-            _LOGGER.debug(
-                "%s: ignored stale TransactionEvent tx=%s seq=%s (last=%s ended=%s)",
-                self.id,
-                tx_id,
-                sequence,
-                previous["seq"],
-                previous["ended"],
+                received_at,
             )
             return response
-        if tx_id not in self._tx_event_state and len(self._tx_event_state) >= 1024:
-            ended = next(
-                (key for key, state in self._tx_event_state.items() if state["ended"]),
-                None,
-            )
-            if ended is None:
-                _LOGGER.warning(
-                    "%s: evicted the oldest TransactionEvent ordering record "
-                    "to admit tx=%s because the per-generation guard is full",
-                    self.id,
-                    tx_id,
-                )
-                self._tx_event_state.pop(next(iter(self._tx_event_state)))
-            else:
-                self._tx_event_state.pop(ended)
-        self._tx_event_state[tx_id] = {
-            "seq": sequence,
-            "ended": event_type == TransactionEventEnumType.ended.value,
-        }
-
         offline = bool(kwargs.get("offline", False))
-        global_idx = self._pair_to_global(evse_id, evse_conn_id)
-        current_tx_value = self._metrics[(global_idx, csess.transaction_id)].value
+        explicit_evse = (kwargs.get("evse") or {}).get("id") is not None
+        target = self._transaction_target(
+            tx_id,
+            sequence,
+            event_type,
+            transaction_info,
+            explicit_evse,
+            evse_id,
+            raw_connector,
+            offline,
+            t,
+        )
+        if target is None:
+            return response
+        evse_id, evse_conn_id = target
+        # Rejected replays must not allocate a dynamic connector.
+        global_idx = self._evse_to_global.get(target, 0)
         current_tx_id = (
-            str(current_tx_value) if current_tx_value not in (None, "") else ""
+            (self.session_transaction_id(global_idx) or "") if global_idx else ""
         )
         is_started = event_type == TransactionEventEnumType.started.value
         is_ended = event_type == TransactionEventEnumType.ended.value
-        t = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=UTC)
         foreign = bool(current_tx_id and current_tx_id != tx_id)
         # An online event for another transaction is normally current charger
         # evidence. Two shapes are history instead: an Ended says nothing
@@ -1877,12 +2315,31 @@ class ChargePoint(cp):
         # Retiring the displayed session on those would hand its confirmed
         # limit to cleanup while the car is still charging under it.
         history = False
+        if (
+            not current_tx_id
+            and self._history_truncated
+            and not offline
+            and not is_ended
+        ):
+            cutoff = self._replay_cutoff.get(global_idx)
+            if cutoff is not None and t <= cutoff:
+                self._advance_transaction_event(
+                    tx_id, sequence, event_type, mapped=False
+                )
+                return response
         if foreign and not offline:
             if is_ended:
                 history = True
-            elif not is_started:
+            # Before eviction a genuinely new start may follow a clock
+            # correction. Once history is incomplete an old start may
+            # instead be a replay of a forgotten transaction.
+            elif not is_started or self._history_truncated:
+                # Losing history must never weaken the live owner's bound.
                 last_seen = self._tx_last_seen.get(global_idx)
-                history = last_seen is not None and t <= last_seen
+                cutoff = self._replay_cutoff.get(global_idx)
+                history = (last_seen is not None and t <= last_seen) or (
+                    self._history_truncated and cutoff is not None and t <= cutoff
+                )
         foreign_online = foreign and not offline and not history
         # An offline Started is history too: it records ordering only, so a
         # replay can never resurrect an ended transaction. A transaction that
@@ -1891,6 +2348,78 @@ class ChargePoint(cp):
         applies_to_current_transaction = (
             (not offline and not history) or current_tx_id == tx_id
         ) and not (offline and is_started)
+
+        # Only a previously unseen, never applied start may be retried.
+        deferred = self._deferred_events.get(tx_id)
+        retry_start = False
+        baseline_only = False
+        if (
+            is_started
+            and not offline
+            and not history
+            and not current_tx_id
+            and deferred
+            and sequence == deferred["seq"]
+            and "retry_start" in deferred
+            and t
+            > self._replay_cutoff.get(global_idx, datetime.min.replace(tzinfo=UTC))
+        ):
+            signature, original_time, position, _ = deferred["retry_start"]
+            if signature == self._start_signature(
+                timestamp, trigger_reason, transaction_info, kwargs
+            ):
+                received_at = original_time
+                if self._fault_position.get(global_idx, -1) > position:
+                    # Recover the identity only. Older state and flow must
+                    # not override the connector's subsequent fault.
+                    transaction_info = {"transaction_id": tx_id}
+                    baseline_only = True
+                retry_start = True
+        if not self._advance_transaction_event(
+            tx_id,
+            sequence,
+            event_type,
+            retry_start=retry_start,
+            mapped=not history
+            and not (offline and current_tx_id != tx_id and self._tx_last_seen),
+        ):
+            return response
+        global_idx = self._pair_to_global(evse_id, evse_conn_id)
+        if applies_to_current_transaction and not offline:
+            if not is_ended and current_tx_id != tx_id:
+                # A different owner supersedes an unapplied start even
+                # when the station has since corrected its clock backwards.
+                self._supersede_start(target)
+            # A clock correction can put an evicted start ahead of a live
+            # session. Carry forward the old owner's full ordering bound.
+            self._replay_cutoff[global_idx] = max(
+                t,
+                self._replay_cutoff.get(global_idx, t),
+                self._tx_last_seen.get(global_idx, t),
+            )
+            self._retire_reused_id(tx_id, global_idx)
+            pending_state = self._tx_event_state[tx_id].pop("state", None)
+            recovery = self._tx_event_state[tx_id].pop("recovery", None)
+            if (
+                pending_state
+                and (
+                    pending_state != ChargingStateEnumType.charging
+                    or global_idx not in self._faulted_meters
+                    or (
+                        recovery
+                        and (
+                            recovery[0] == target
+                            or (
+                                recovery[0] == (evse_id, None)
+                                and self._connector_count_for_event(evse_id) == 1
+                            )
+                        )
+                        and recovery[1] >= self._fault_position[global_idx]
+                    )
+                )
+                and "charging_state" not in transaction_info
+            ):
+                transaction_info = {**transaction_info, "charging_state": pending_state}
 
         if foreign_online:
             # Any online event is current charger evidence.  It retires the
@@ -1925,13 +2454,24 @@ class ChargePoint(cp):
             if not is_ended:
                 self._metrics[(global_idx, csess.transaction_id)].value = tx_id
 
-        meter_values: list[dict] = kwargs.get("meter_value", [])
+        if (
+            offline
+            and global_idx in self._faulted_meters
+            and transaction_info.get("charging_state") == ChargingStateEnumType.charging
+        ):
+            transaction_info = {
+                k: v for k, v in transaction_info.items() if k != "charging_state"
+            }
+        meter_values: list[dict] = kwargs.get("meter_value") or []
+        if not isinstance(meter_values, list):
+            meter_values = []
         self._set_meter_values(
             event_type,
             meter_values,
             evse_id,
             evse_conn_id,
             applies_to_current_transaction=applies_to_current_transaction,
+            baseline_only=baseline_only,
         )
 
         if applies_to_current_transaction and "charging_state" in transaction_info:
@@ -1952,21 +2492,19 @@ class ChargePoint(cp):
                     # whenever the transaction ended because the EV left.
                     self._report_evse_status(evse_id, evse_status_v16)
                     known = self._known_occupancy(evse_id, evse_conn_id)
-                    if known is not None:
-                        self._metrics[
-                            (global_idx, cstat.status_connector)
-                        ].value = self._connector_status_v16(known).value
+                    self._metrics[(global_idx, cstat.status_connector)].value = (
+                        self._connector_status_v16(known).value
+                        if known is not None
+                        else None
+                    )
                 else:
                     self._report_evse_status(
                         evse_id, evse_status_v16, connector_id=evse_conn_id
                     )
 
-        id_token = kwargs.get("id_token")
-        if id_token:
-            response.id_token_info = {"status": AuthorizationStatusEnumType.accepted}
-            if applies_to_current_transaction:
-                id_tag_string: str = id_token["type"] + ":" + id_token["id_token"]
-                self._metrics[(global_idx, cstat.id_tag)].value = id_tag_string
+        if id_token and applies_to_current_transaction:
+            id_tag_string: str = id_token["type"] + ":" + id_token["id_token"]
+            self._metrics[(global_idx, cstat.id_tag)].value = id_tag_string
 
         if is_started and applies_to_current_transaction:
             self._tx_start_time[global_idx] = t
@@ -1982,8 +2520,9 @@ class ChargePoint(cp):
                 # observed, so no start is reported to the transaction hook.
                 self._metrics[(global_idx, csess.transaction_id)].value = tx_id
             if self._tx_start_time.get(global_idx):
+                latest = max(t, self._tx_last_seen.get(global_idx, t))
                 elapsed = max(
-                    0.0, (t - self._tx_start_time[global_idx]).total_seconds()
+                    0.0, (latest - self._tx_start_time[global_idx]).total_seconds()
                 )
                 duration_minutes: int = int((elapsed + 59) // 60)
                 self._metrics[(global_idx, csess.session_time)].value = duration_minutes
@@ -2003,6 +2542,38 @@ class ChargePoint(cp):
             previous_seen = self._tx_last_seen.get(global_idx)
             if previous_seen is None or t > previous_seen:
                 self._tx_last_seen[global_idx] = t
+
+        if applies_to_current_transaction and not is_ended:
+            record = self._tx_event_state[tx_id]
+            for key in ("exact_cutoff", "partial_cutoff"):
+                address, cutoff = record.pop(key, (None, None))
+                if address == (evse_id, evse_conn_id) or (
+                    address == (evse_id, None)
+                    and self._connector_count_for_event(evse_id) == 1
+                ):
+                    session = self._meter_session(global_idx, tx_id)
+                    session.latest = max(session.latest or cutoff, cutoff)
+            self._apply_meter_state(global_idx, tx_id, transaction_info)
+
+        # Standalone MeterValues have no transaction ID in 2.0.1. Only
+        # associate online TransactionEvent samples after ordering, mapping
+        # and adoption. Never use the sensor path's fallback to EVSE 1.
+        if (
+            meter_values
+            and applies_to_current_transaction
+            and not is_ended
+            # A paused session discards the data but remembers the timestamp.
+            and (not offline or self._meter_session(global_idx, tx_id).suspended)
+            and transaction_info.get("transaction_id")
+            and explicit_evse
+            and self._global_to_evse.get(global_idx) == (evse_id, evse_conn_id)
+        ):
+            self._record_transaction_meter_values(
+                global_idx,
+                tx_id,
+                meter_values,
+                received_at=received_at,
+            )
 
         if offline and applies_to_current_transaction:
             _LOGGER.debug(

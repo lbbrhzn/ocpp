@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Awaitable
 import contextlib
 from dataclasses import replace
 import hmac
@@ -128,8 +129,16 @@ TRANS_SERVICE_DATA_SCHEMA = vol.Schema(
     }
 )
 # Avoid truncating a fractional connector, duration or watt limit.
-_START_INTEGER = vol.All(
+_POSITIVE_INTEGER = vol.All(
     cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int), vol.Range(min=1)
+)
+
+
+TRANSACTION_METER_SCHEMA = vol.Schema(
+    {
+        vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
+        vol.Optional("conn_id", default=1): _POSITIVE_INTEGER,
+    }
 )
 
 
@@ -144,15 +153,15 @@ START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
     vol.All(
         {
             vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
-            vol.Optional("conn_id", default=1): _START_INTEGER,
+            vol.Optional("conn_id", default=1): _POSITIVE_INTEGER,
             vol.Exclusive("limit_amps", "limit"): vol.All(
                 cv.string,
                 vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
                 vol.Coerce(float),
                 vol.Range(min=0.1, max=float("inf"), max_included=False),
             ),
-            vol.Exclusive("limit_watts", "limit"): _START_INTEGER,
-            vol.Optional("duration"): _START_INTEGER,
+            vol.Exclusive("limit_watts", "limit"): _POSITIVE_INTEGER,
+            vol.Optional("duration"): _POSITIVE_INTEGER,
         },
         _validate_start,
     )
@@ -1069,7 +1078,8 @@ class CentralSystem:
             "identifiers": {(DOMAIN, self.id)},
         }
 
-    def check_charger_available(func):
+    @staticmethod
+    def check_charger_available(func: Callable) -> Callable[..., Awaitable]:
         """Check charger is available before executing service with Decorator."""
 
         async def wrapper(self, call, *args, **kwargs):
@@ -1187,6 +1197,11 @@ class CentralSystem:
         key = call.data.get("ocpp_key", "")
         value = await cp.get_configuration(key)
         return {"value": value}
+
+    @check_charger_available
+    async def handle_transaction_meter(self, call, cp) -> ServiceResponse:
+        """Read the current transaction's measurements locally."""
+        return cp.get_transaction_meter_values(call.data["conn_id"])
 
     @check_charger_available
     async def handle_get_composite_schedule(self, call, cp) -> ServiceResponse:
