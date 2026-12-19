@@ -782,7 +782,8 @@ def _pending_station(hass, monkeypatch):
 
 
 @pytest.mark.parametrize("fault_first", [False, True])
-async def test_evicted_recovery_position(hass, monkeypatch, fault_first):
+@pytest.mark.parametrize("port", [(1,), (1, 1)])
+async def test_evicted_recovery_position(hass, monkeypatch, fault_first, port):
     """An evicted recovery clears only earlier faults."""
     cp = _pending_station(hass, monkeypatch)
 
@@ -791,7 +792,7 @@ async def test_evicted_recovery_position(hass, monkeypatch, fault_first):
 
     if fault_first:
         fault()
-    _event(cp, "A", 1, 2, state="Charging")
+    _event(cp, "A", 1, 2, port=port, state="Charging")
     if not fault_first:
         fault()
     _event(cp, "A", 2, 3)
@@ -1176,3 +1177,55 @@ async def test_consistent_phase_energy(hass, case):
     assert cp._metrics[(1, Session.meter_start)].value == 100
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.25)
     assert not cp._charger_reports_session_energy
+
+
+@pytest.mark.parametrize("port", [(1,), None])
+async def test_retained_connector_disagrees_with_inventory(hass, port):
+    """Matching counts cannot establish a connector when the IDs differ."""
+    cp = _mk_cp(hass)
+    cp.settings.num_connectors = 1
+    cp._evse_to_global = {(1, 2): 1}
+    cp._global_to_evse = {1: (1, 2)}
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._build_connector_map()
+    _event(cp, "A", 0, 1, "Started", port)
+    assert not cp.session_transaction_id(1)
+    assert not cp.get_transaction_meter_values(1)["meter_values"]
+    cp._get_inventory = AsyncMock()
+    cp.call = AsyncMock()
+    assert not await cp.stop_transaction(1)
+    cp.call.assert_not_awaited()
+    _event(cp, "A", 1, 2, port=(1, 2))
+    assert cp.session_transaction_id(1) == "A"
+
+
+@pytest.mark.parametrize("port", [1, 2])
+async def test_idle_invalidates_evicted_start(hass, monkeypatch, port):
+    """Only idle on the same connector rules out the buffered start."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "B", 0, 2, "Started", (2, 1))
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._settle_inventory_boundary()
+    cp.on_status_notification("2025-01-01T00:00:03Z", "Available", port, 1)
+    _event(cp, "A", 0, 1, "Started")
+    assert bool(cp.session_transaction_id(1)) == (port != 1)
+
+
+@pytest.mark.parametrize(
+    "stamp", ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"]
+)
+async def test_out_of_range_utc_start(hass, stamp):
+    """An unusable source instant must not consume the sequence or the owner."""
+    cp = _station(hass, 1)
+    cp.on_transaction_event(
+        "Started",
+        stamp,
+        "Authorized",
+        0,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+    )
+    assert not cp.session_transaction_id(1)
+    _event(cp, "A", 0, 1, "Started")
+    assert cp.get_transaction_meter_values(1)["start_observed"]
