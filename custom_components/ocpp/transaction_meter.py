@@ -108,8 +108,15 @@ class TransactionMeterValues:
         self, connector_id: int, started_at: float | None, connection_open: bool
     ) -> dict:
         """Return an independent JSON response for each caller."""
+        # A late store load may supply a lower bound after admission.
+        groups = [
+            group
+            for group in self.meter_values
+            if started_at is None
+            or datetime.fromisoformat(group["timestamp"]).timestamp() >= started_at
+        ]
         return {
-            "status": "available" if self.meter_values else "no_matching_sample",
+            "status": "available" if groups else "no_matching_sample",
             "connector_id": connector_id,
             "transaction_id": self.transaction_id,
             "connection_open": connection_open,
@@ -121,7 +128,7 @@ class TransactionMeterValues:
             if started_at is not None
             else None,
             "received_at": datetime.fromtimestamp(self.received_at, UTC).isoformat()
-            if self.received_at is not None
+            if groups and self.received_at is not None
             else None,
-            "meter_values": deepcopy(self.meter_values),
+            "meter_values": deepcopy(groups),
         }

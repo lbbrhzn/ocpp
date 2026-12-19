@@ -404,3 +404,58 @@ async def test_unattributed_stop_hides_samples_until_each_connector_settles(mete
     assert (await read(conn_id=2))["status"] == "no_transaction"
     assert await read() == current
     cp._connection.send.assert_not_awaited()
+
+
+async def test_charger_start_boundary(meter):
+    """Use source time even when HA handles the start later."""
+    cp, read = meter
+    stamp = "2025-01-01T01:00:00+01:00"
+    tx = cp.on_start_transaction(1, "tag", 0, timestamp=stamp).transaction_id
+    cp.on_meter_values(
+        1, [_group("2024-12-31T23:59:59Z"), _group(stamp)], transaction_id=tx
+    )
+    data = await read()
+    assert data["transaction_started_at"] == "2025-01-01T00:00:00+00:00"
+    assert [g["timestamp"] for g in data["meter_values"]] == [stamp]
+    assert (
+        cp._tx_store_snapshot()["connectors"]["1"]["charger_started_at"]
+        == datetime.fromisoformat(stamp).timestamp()
+    )
+
+
+@pytest.mark.parametrize("second", [1, 2])
+async def test_late_start_revalidates_cache(meter, second):
+    """Adopted starts stay estimates until the store supplies a real boundary."""
+    cp, read = meter
+    groups = [_group(f"2025-01-01T00:00:0{i}Z") for i in range(2)]
+    cp.on_meter_values(1, groups, transaction_id=71)
+    cp.on_start_transaction(2, "tag", 0)
+    assert "1" not in cp._tx_store_snapshot()["connectors"]
+    assert len((await read(conn_id=1))["meter_values"]) == 2
+    cp._tx_store.async_load = AsyncMock(
+        return_value={
+            "connectors": {
+                "1": {
+                    "tx_id": 71,
+                    "started_at": 1735689610,
+                    "charger_started_at": 1735689600.0 + second,
+                }
+            }
+        }
+    )
+    await cp._async_load_tx_store()
+    data = await read(conn_id=1)
+    assert len(data["meter_values"]) == 2 - second
+    assert (data["received_at"] is None) == (second == 2)
+
+
+@pytest.mark.parametrize(
+    "stamp", ["bad", "9999-12-31T23:59:59-01:00", "2025-01-01T00:00:00"]
+)
+async def test_unusable_source_start(meter, stamp):
+    """Invalid source times fall back to the existing HA baseline."""
+    cp, read = meter
+    cp.on_start_transaction(1, "tag", 0, timestamp=stamp)
+    assert (await read())["transaction_started_at"] == datetime.fromtimestamp(
+        cp._tx_started_at[1], UTC
+    ).isoformat()

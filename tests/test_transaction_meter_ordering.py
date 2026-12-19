@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_components.ocpp.enums import HAChargerSession as Session
 from custom_components.ocpp.ocppv201 import InventoryReport
 
 from .test_v201_connector_charge_state import _connector_status, _mk_cp
@@ -724,3 +725,454 @@ async def test_boot_no_evse_stop_target(hass):
     assert not cp.session_transaction_id(2)
     _event(cp, "T", 1, 2)
     assert cp.session_transaction_id(1) == "T"
+
+
+@pytest.mark.parametrize("count", [1023, 1024])
+async def test_eviction_preserves_remote_stop_owner(hass, count):
+    """History pressure cannot let a rejected update become the stop target."""
+    cp = _station(hass, 1, 1)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "A", 1, 10, offline=True)
+    _event(cp, "C", 0, 5)
+    assert cp.session_transaction_id(1) == "A"
+    before = cp.get_transaction_meter_values(1)
+    for i in range(count):
+        _event(cp, f"old{i}", 1, 2, "Ended", None, offline=True)
+    assert ("C" in cp._deferred_events) == (count == 1023)
+    _event(cp, "C", 0, 5)
+    assert cp.get_transaction_meter_values(1) == before
+    cp._get_inventory = AsyncMock()
+    cp.call = AsyncMock()
+    cp.call.return_value.status = "Accepted"
+    assert await cp.stop_transaction(1)
+    assert cp.call.await_args.args[0].transaction_id == "A"
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_offline_end_only_evse(hass, count):
+    """Only an unambiguous EVSE-only end can retire a preboot stop."""
+    cp = _station(hass, count)
+    _event(cp, "T", 0, 0, "Started")
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 1, 1, "Ended", (1,), offline=True)
+    assert bool(cp.session_transaction_id(1)) == (count == 2)
+
+
+async def test_empty_token(hass):
+    """NoAuthorization may use an empty token."""
+    cp = _station(hass, 1)
+    reply = _event(
+        cp, "A", 0, 1, "Started", id_token={"type": "NoAuthorization", "id_token": ""}
+    )
+    assert reply.id_token_info == {"status": "Invalid"}
+    assert cp.session_transaction_id(1) == "A"
+
+
+def _pending_station(hass, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 1
+    )
+    cp = _mk_cp(hass)
+    cp._inventory = None
+    cp._global_to_evse.clear()
+    cp._evse_to_global.clear()
+    return cp
+
+
+@pytest.mark.parametrize("fault_first", [False, True])
+async def test_evicted_recovery_position(hass, monkeypatch, fault_first):
+    """An evicted recovery clears only earlier faults."""
+    cp = _pending_station(hass, monkeypatch)
+
+    def fault():
+        cp.on_status_notification("2025-01-01T00:00:01Z", "Faulted", 1, 1)
+
+    if fault_first:
+        fault()
+    _event(cp, "A", 1, 2, state="Charging")
+    if not fault_first:
+        fault()
+    _event(cp, "A", 2, 3)
+    _event(cp, "A", 3, 4)
+    cp.on_status_notification("2025-01-01T00:00:05Z", "Available", 0, 0)
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._settle_inventory_boundary()
+    assert (cp.get_transaction_meter_values(1)["status"] == "available") == fault_first
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_evicted_start_retry(hass, monkeypatch, reconnect):
+    """Apply a fully addressed start once, on the original connection only."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "B", 0, 2, "Started", (2, 1))
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._settle_inventory_boundary()
+    if reconnect:
+        cp._reset_protocol_generation_state()
+    _event(cp, "A", 0, 3, "Started")
+    assert not cp.session_transaction_id(1)
+    _event(cp, "A", 0, 1, "Started")
+    current = cp.get_transaction_meter_values(1)
+    assert bool(current.get("start_observed")) == (not reconnect)
+    _event(cp, "A", 0, 1, "Started")
+    assert current == cp.get_transaction_meter_values(1)
+
+
+async def test_invalid_local_token_preserves_owner(hass):
+    """An empty credential cannot replace an authorized session."""
+    cp = _station(hass, 1)
+    _event(cp, "A", 0, 1, "Started")
+    response = _event(
+        cp, "B", 0, 2, "Started", id_token={"type": "Local", "id_token": ""}
+    )
+    assert response.id_token_info == {"status": "Invalid"}
+    assert cp.session_transaction_id(1) == "A"
+
+
+@pytest.mark.parametrize("state", ["Charging", "SuspendedEV"])
+async def test_evicted_retry_after_fault(hass, monkeypatch, state):
+    """The copy carries the original start, not a fresh recovery."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 1, "Started", state=state)
+    cp.on_status_notification("2025-01-01T00:00:02Z", "Faulted", 1, 1)
+    _event(cp, "B", 0, 3, "Started", (2, 1))
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._settle_inventory_boundary()
+    _event(cp, "A", 0, 1, "Started", state=state)
+    data = cp.get_transaction_meter_values(1)
+    assert _connector_status(cp) == "Faulted"
+    assert cp._metrics[(1, Session.meter_start)].value == pytest.approx(0.101)
+    assert data["start_observed"]
+    assert data["status"] == "no_matching_sample"
+    _event(cp, "A", 1, 1, state="Charging")
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+    _event(cp, "A", 2, 4, state="Charging")
+    assert cp.get_transaction_meter_values(1)["status"] == "available"
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.003)
+
+
+async def test_cutoff_survives_replacement(hass, monkeypatch):
+    """Replacing the owner cannot weaken ordering after a clock correction."""
+    monkeypatch.setattr("custom_components.ocpp.ocppv201._MAX_ORDERING_RECORDS", 2)
+    cp = _station(hass, 1, 1)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "A", 1, 10, offline=True)
+    _event(cp, "C", 0, 5)
+    _event(cp, "B", 0, 3, "Started")
+    for tx in ("X", "Y"):
+        _event(cp, tx, 1, 2, "Ended", None, offline=True)
+    assert "C" not in cp._deferred_events
+    _event(cp, "C", 0, 5)
+    assert cp.session_transaction_id(1) == "B"
+
+
+async def test_evicted_retry_after_successor(hass, monkeypatch):
+    """A later owner invalidates the retry regardless of clock correction."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 10, "Started")
+    _event(cp, "B", 0, 3, "Started")
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._settle_inventory_boundary()
+    assert cp.session_transaction_id(1) == "B"
+    _event(cp, "B", 1, 4, "Ended")
+    _event(cp, "A", 0, 10, "Started")
+    assert not cp.session_transaction_id(1)
+
+
+async def test_history_does_not_cancel_unapplied_start(hass, monkeypatch):
+    """An unrelated end does not prove a successor ever owned this connector."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 10, "Started")
+    _event(cp, "B", 1, 3, "Ended")
+    cp._inventory = InventoryReport(evse_count=1, connector_count=[1])
+    cp._settle_inventory_boundary()
+    _event(cp, "A", 0, 10, "Started")
+    assert cp.session_transaction_id(1) == "A"
+
+
+async def test_null_start_reading_preserves_owner(hass):
+    """Malformed energy is not grounds for losing the transaction."""
+    cp = _station(hass, 1)
+    stamp = "2025-01-01T00:00:00Z"
+    cp.on_transaction_event(
+        "Started",
+        stamp,
+        "Authorized",
+        0,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[{"timestamp": stamp, "sampled_value": [{"value": None}]}],
+    )
+    assert cp.session_transaction_id(1) == "A"
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_first_register_in_batch(hass, reverse):
+    """Use the first register even when a newer sample arrives first."""
+    cp = _station(hass, 1)
+    groups = [
+        {
+            "timestamp": f"2025-01-01T00:00:0{i}Z",
+            "sampled_value": [{"value": 100000 + 20 * i}],
+        }
+        for i in range(2)
+    ]
+    if reverse:
+        groups.reverse()
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:01Z",
+        "MeterValuePeriodic",
+        1,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=groups,
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.02)
+    assert not cp._charger_reports_session_energy
+
+
+async def test_overflow_after_scaling(hass):
+    """A bad exponent must not interrupt subsequent updates."""
+    cp = _station(hass, 1)
+    _event(cp, "A", 0, 0, "Started")
+    stamp = "2025-01-01T00:00:01Z"
+    cp.on_transaction_event(
+        "Updated",
+        stamp,
+        "MeterValuePeriodic",
+        1,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[
+            {
+                "timestamp": stamp,
+                "sampled_value": [
+                    {"value": 2000, "unit_of_measure": {"multiplier": 305}}
+                ],
+            }
+        ],
+    )
+    assert cp.get_transaction_meter_values(1)["status"] == "no_matching_sample"
+    _event(cp, "A", 2, 4)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.004)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"value": 40000, "phase": "L1"}, {"value": 0, "context": "Transaction.Begin"}],
+)
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_consistent_start_register(hass, extra, reverse):
+    """Select the same register as the energy sensor within a timestamp."""
+    cp = _station(hass, 1)
+    stamp = "2025-01-01T00:00:00Z"
+    values = [extra, {"value": 100000}]
+    cp.on_transaction_event(
+        "Updated",
+        stamp,
+        "MeterValuePeriodic",
+        1,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[
+            {"timestamp": stamp, "sampled_value": values[::-1] if reverse else values}
+        ],
+    )
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+
+
+@pytest.mark.parametrize("phase", [None, "L1", "L1-N"])
+async def test_isolated_begin_register(hass, phase):
+    """Use a lone Transaction.Begin as a baseline for subsequent consumption."""
+    cp = _station(hass, 1)
+    for seq, (kind, context, value) in enumerate(
+        [
+            ("Started", "Transaction.Begin", 100000),
+            ("Updated", "Sample.Periodic", 100250),
+        ]
+    ):
+        stamp = f"2025-01-01T00:00:0{seq}Z"
+        cp.on_transaction_event(
+            kind,
+            stamp,
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": "A"},
+            evse={"id": 1, "connector_id": 1},
+            meter_value=[
+                {
+                    "timestamp": stamp,
+                    "sampled_value": [
+                        {
+                            "value": value,
+                            "context": context,
+                            **({"phase": phase} if phase and seq == 0 else {}),
+                        }
+                    ],
+                }
+            ],
+        )
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.25)
+
+
+async def test_begin_zero_with_periodic_register(hass):
+    """Do not infer session-relative reporting from a placeholder begin."""
+    cp = _station(hass, 1)
+    groups = [
+        {
+            "timestamp": f"2025-01-01T00:00:0{i}Z",
+            "sampled_value": [{"value": 100000 * i, "context": ctx}],
+        }
+        for i, ctx in enumerate(("Transaction.Begin", "Sample.Periodic"))
+    ]
+    cp.on_transaction_event(
+        "Started",
+        groups[0]["timestamp"],
+        "Authorized",
+        0,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=groups,
+    )
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    assert not cp._charger_reports_session_energy
+
+
+async def test_three_phase_start_register(hass):
+    """Do not subtract the highest individual phase from a total."""
+    cp = _station(hass, 1)
+    groups = [
+        {
+            "timestamp": "2025-01-01T00:00:00Z",
+            "sampled_value": [
+                {"value": v, "phase": p}
+                for v, p in [(40000, "L1"), (30000, "L2"), (30000, "L3")]
+            ],
+        },
+        {"timestamp": "2025-01-01T00:00:01Z", "sampled_value": [{"value": 100250}]},
+    ]
+    cp.on_transaction_event(
+        "Started",
+        groups[0]["timestamp"],
+        "Authorized",
+        0,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=groups,
+    )
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.25)
+
+
+async def test_incomplete_start_cannot_inherit_register(hass):
+    """A lone L2 is not a total and cannot justify keeping the old baseline."""
+    cp = _station(hass, 1)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "A", 1, 2, "Ended")
+    stamp = "2025-01-01T00:00:03Z"
+    cp.on_transaction_event(
+        "Started",
+        stamp,
+        "Authorized",
+        0,
+        {"transaction_id": "B"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[
+            {
+                "timestamp": stamp,
+                "sampled_value": [
+                    {"value": 100000, "context": "Transaction.Begin", "phase": "L2"}
+                ],
+            }
+        ],
+    )
+    assert cp._metrics[(1, Session.meter_start)].value is None
+    _event(cp, "B", 1, 5)
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+
+
+async def test_two_evicted_starts(hass, monkeypatch):
+    """Only the newer of two evicted starts may become a remote stop target."""
+    cp = _pending_station(hass, monkeypatch)
+    _event(cp, "A", 0, 1, "Started")
+    _event(cp, "B", 0, 2, "Started")
+    _event(cp, "C", 0, 3, "Started", (2, 1))
+    cp._inventory = InventoryReport(evse_count=2, connector_count=[1, 1])
+    cp._settle_inventory_boundary()
+    _event(cp, "A", 0, 1, "Started")
+    assert not cp.session_transaction_id(1)
+    _event(cp, "B", 0, 2, "Started")
+    assert cp.session_transaction_id(1) == "B"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_positive_begin_precedes_periodic(hass, reverse):
+    """Keep delivered energy between a real begin and a later periodic reading."""
+    cp = _station(hass, 1)
+    groups = [
+        {
+            "timestamp": f"2025-01-01T00:00:0{i}Z",
+            "sampled_value": [{"value": 100000 + 250 * i, "context": ctx}],
+        }
+        for i, ctx in enumerate(
+            ("Transaction.Begin", "Sample.Periodic", "Sample.Periodic")
+        )
+    ]
+    cp.on_transaction_event(
+        "Started",
+        groups[0]["timestamp"],
+        "Authorized",
+        0,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=groups[1::-1] if reverse else groups[:2],
+    )
+    cp.on_transaction_event(
+        "Updated",
+        groups[2]["timestamp"],
+        "MeterValuePeriodic",
+        1,
+        {"transaction_id": "A"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=groups[2:],
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("case", ["total", "phase", "begin"])
+async def test_consistent_phase_energy(hass, case):
+    """Use the total despite periodic L1 or a set of three start registers."""
+    cp = _station(hass, 1)
+    first = [
+        {"value": 100000, "context": "Sample.Clock"},
+        {"value": 40000, "phase": "L1", "context": "Sample.Periodic"},
+    ]
+    if case == "begin":
+        first = [
+            {"value": v, "phase": p, "context": "Transaction.Begin"}
+            for p, v in zip(("L1", "L2", "L3"), (40000, 30000, 30000), strict=True)
+        ]
+    elif case == "phase":
+        first.reverse()
+    for seq, values in enumerate((first, [{"value": 100250}])):
+        stamp = f"2025-01-01T00:00:0{seq}Z"
+        cp.on_transaction_event(
+            "Updated" if seq else "Started",
+            stamp,
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": "A"},
+            evse={"id": 1, "connector_id": 1},
+            meter_value=[{"timestamp": stamp, "sampled_value": values}],
+        )
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.25)
+    assert not cp._charger_reports_session_energy
