@@ -1,5 +1,7 @@
 """Late stop ownership, changing evidence and replay protection."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
@@ -633,3 +635,17 @@ async def test_closed_retry_refresh(hass, boot):
     await hass.async_block_till_done()
     assert not cp._active_tx.get(3)
     assert cp._metrics[(3, Session.session_energy)].value == 8
+
+
+async def test_requested_boot_is_consumed(hass):
+    """Only the requested notification preserves the closed retry window."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+    cp.triggered_boot_notification = True
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    assert cp._closed_retries
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    await hass.async_block_till_done()
+    assert not cp._closed_retries

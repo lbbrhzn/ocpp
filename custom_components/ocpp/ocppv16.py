@@ -2221,6 +2221,7 @@ class ChargePoint(cp):
         if not self.triggered_boot_notification:
             self._closed_retries.clear()
         self._register_boot_notification()
+        self.triggered_boot_notification = False
         return resp
 
     @on(Action.status_notification)
