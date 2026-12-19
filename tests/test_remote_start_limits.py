@@ -214,12 +214,8 @@ async def test_zero_after_conversion(station):
     assert not frames
 
 
-@pytest.mark.parametrize("limit", [None, 6900])
-@pytest.mark.parametrize("change", ["socket", "reconnect", "boot", "offline", "cancel"])
-async def test_stale_remote_start(station, limit, change):
-    """Never carry an unsent start over to a different charger connection."""
-    cp, _, frames = station()
-    cp._connection.reply = "Accepted"
+def _watch_send_queue(cp):
+    """Signal when a start is waiting for the real send lock."""
     waiting = asyncio.Event()
 
     class Queue(asyncio.Lock):
@@ -229,6 +225,16 @@ async def test_stale_remote_start(station, limit, change):
             return await super().acquire()
 
     cp._call_lock = Queue()
+    return waiting
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["socket", "reconnect", "boot", "offline", "cancel"])
+async def test_stale_remote_start(station, limit, change):
+    """Never carry an unsent start over to a different charger connection."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
     async with asyncio.timeout(4):
         async with cp._call_lock:
             pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
@@ -253,14 +259,19 @@ async def test_stale_remote_start(station, limit, change):
     assert not cp._send_checks
 
 
-async def test_reconnect_during_start_profile(station, monkeypatch):
+@pytest.mark.parametrize("change", ["connection", "session"])
+async def test_reconnect_during_start_profile(station, monkeypatch, change):
     """Capture the connection before querying the supported units."""
     cp, start, frames = station()
     resolve = cp._resolve_charge_rate
 
     async def reconnect(*args):
         rate = await resolve(*args)
-        cp._connection = SimpleNamespace(**vars(cp._connection))
+        if change == "connection":
+            cp._connection = SimpleNamespace(**vars(cp._connection))
+        else:
+            tx = cp.on_start_transaction(1, "test", 0).transaction_id
+            cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
         return rate
 
     monkeypatch.setattr(cp, "_resolve_charge_rate", reconnect)
@@ -270,3 +281,26 @@ async def test_reconnect_during_start_profile(station, monkeypatch):
     assert not cp._send_checks
     await start()
     assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+
+
+@pytest.mark.parametrize("port", [1, 2])
+@pytest.mark.parametrize("limit", [None, 6900])
+async def test_intervening_session(station, port, limit):
+    """A complete transaction on the requested port invalidates a queued start."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            tx = cp.on_start_transaction(port, "test", 0).transaction_id
+            cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+        if port == 1:
+            with pytest.raises(HomeAssistantError, match="session changed"):
+                await pending
+            assert not frames
+        else:
+            assert await pending
+            assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+    assert not cp._send_checks

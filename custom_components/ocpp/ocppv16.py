@@ -1395,8 +1395,11 @@ class ChargePoint(cp):
         connection = self._connection
         reconnect = self._reconnect_token
         generation = self.charger_generation
+        session = self._session_tokens.get(connector_id)
 
         def check() -> None:
+            if self._session_tokens.get(connector_id) is not session:
+                raise HomeAssistantError("Remote start not sent: session changed")
             if (
                 self._connection is not connection
                 or self._reconnect_token is not reconnect
