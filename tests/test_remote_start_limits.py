@@ -1,5 +1,6 @@
 """Exercise remote starts from the HA action to the OCPP wire."""
 
+import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -211,3 +212,61 @@ async def test_zero_after_conversion(station):
     with pytest.raises(HomeAssistantError, match="after unit conversion"):
         await start(limit_watts=1)
     assert not frames
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["socket", "reconnect", "boot", "offline", "cancel"])
+async def test_stale_remote_start(station, limit, change):
+    """Never carry an unsent start over to a different charger connection."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = asyncio.Event()
+
+    class Queue(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    cp._call_lock = Queue()
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            if change == "socket":
+                cp._connection = SimpleNamespace(**vars(cp._connection))
+            elif change == "reconnect":
+                cp._reconnect_token = object()
+            elif change == "boot":
+                cp.charger_generation += 1
+            elif change == "offline":
+                cp.status = "unavailable"
+            else:
+                pending.cancel()
+        if change == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+                await pending
+    assert not frames
+    assert not cp._send_checks
+
+
+async def test_reconnect_during_start_profile(station, monkeypatch):
+    """Capture the connection before querying the supported units."""
+    cp, start, frames = station()
+    resolve = cp._resolve_charge_rate
+
+    async def reconnect(*args):
+        rate = await resolve(*args)
+        cp._connection = SimpleNamespace(**vars(cp._connection))
+        return rate
+
+    monkeypatch.setattr(cp, "_resolve_charge_rate", reconnect)
+    with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+        await start(limit_watts=6900)
+    assert not frames
+    assert not cp._send_checks
+    await start()
+    assert [action for action, _ in frames] == ["RemoteStartTransaction"]

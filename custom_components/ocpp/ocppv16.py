@@ -1391,6 +1391,22 @@ class ChargePoint(cp):
         duration: int | None = None,
     ) -> bool:
         """Optionally include a low-priority TxProfile in the remote start."""
+        # Resolving the optional profile may already await a charger reply.
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+
+        def check() -> None:
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.charger_generation != generation
+                or self.status == STATE_UNAVAILABLE
+            ):
+                raise HomeAssistantError(
+                    "Remote start not sent: charger connection changed or unavailable"
+                )
+
         profile = None
         if limit_amps is not None or limit_watts is not None:
             if not (int(self.supported_features or 0) & prof.SMART):
@@ -1424,7 +1440,12 @@ class ChargePoint(cp):
             id_tag=self._remote_id_tag,
             charging_profile=profile,
         )
-        resp = await self.call(req)
+        task = asyncio.current_task()
+        self._send_checks[task] = check
+        try:
+            resp = await self.call(req)
+        finally:
+            del self._send_checks[task]
         _LOGGER.debug(
             "RemoteStartTransaction to %s connector=%s answered: %s",
             self.id,
