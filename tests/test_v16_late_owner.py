@@ -691,3 +691,19 @@ async def test_boot_request_order(hass, response):
     await hass.async_block_till_done()
     assert cp._closed_retries
     assert not cp.triggered_boot_notification
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_delayed_closing_evidence(hass, ended):
+    """An old closing report cannot supersede newer live or closed evidence."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 17, closing=ended)
+    data = _meter_values(4242, context="Transaction.End", value="5000")
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**data)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == (0 if ended else 4242)
+    assert cp._metrics[(3, Session.session_energy)].value == (8 if ended else 0)

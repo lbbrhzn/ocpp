@@ -2431,13 +2431,17 @@ class ChargePoint(cp):
             self._last_stop_by_connector[conn] = key
 
     def _delayed_retry_sample(self, conn, tx, groups, closing):
-        """Ignore old periodic samples only for a known closed retry target."""
-        if not self._closed_retries or not tx:
+        """Reject reports that predate newer evidence for the retry target."""
+        if not tx or not (self._closed_retries or self._retry_evidence):
             return False
         key = (conn, _stop_key(tx, "", ""))
-        if key not in self._closed_retries or self._active_tx.get(conn) == tx:
+        evidence = self._retry_evidence.get(conn)
+        active = self._active_tx.get(conn) == tx
+        if active:
+            if not evidence or evidence[0] != key[1]:
+                return False
+        elif key not in self._closed_retries:
             return False
-        closed = self._closed_retries[key]
         latest = max(
             (
                 stamp
@@ -2446,6 +2450,11 @@ class ChargePoint(cp):
             ),
             default=None,
         )
+        if active:
+            return bool(evidence and latest and latest < evidence[1])
+        closed = self._closed_retries[key]
+        if latest and closed and latest < closed:
+            return True
         if closing:
             if latest and (not closed or latest > closed):
                 self._closed_retries[key] = latest
