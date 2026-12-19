@@ -20,6 +20,7 @@ from custom_components.ocpp.ocppv16 import ChargePoint as V16
 from custom_components.ocpp.ocppv201 import ChargePoint as V201
 
 from .const import MOCK_CONFIG_DATA
+from .test_v16_transaction_identity import _meter_values
 
 
 @pytest.fixture
@@ -259,7 +260,7 @@ async def test_stale_remote_start(station, limit, change):
     assert not cp._send_checks
 
 
-@pytest.mark.parametrize("change", ["connection", "session"])
+@pytest.mark.parametrize("change", ["connection", "session", "meter"])
 async def test_reconnect_during_start_profile(station, monkeypatch, change):
     """Capture the connection before querying the supported units."""
     cp, start, frames = station()
@@ -269,6 +270,9 @@ async def test_reconnect_during_start_profile(station, monkeypatch, change):
         rate = await resolve(*args)
         if change == "connection":
             cp._connection = SimpleNamespace(**vars(cp._connection))
+        elif change == "meter":
+            cp.on_meter_values(**_meter_values(42))
+            assert cp.session_transaction_id(1) == "42"
         else:
             tx = cp.on_start_transaction(1, "test", 0).transaction_id
             cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
@@ -279,14 +283,17 @@ async def test_reconnect_during_start_profile(station, monkeypatch, change):
         await start(limit_watts=6900)
     assert not frames
     assert not cp._send_checks
+    if change == "meter":
+        cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", 42)
     await start()
     assert [action for action, _ in frames] == ["RemoteStartTransaction"]
 
 
 @pytest.mark.parametrize("port", [1, 2])
 @pytest.mark.parametrize("limit", [None, 6900])
-async def test_intervening_session(station, port, limit):
-    """A complete transaction on the requested port invalidates a queued start."""
+@pytest.mark.parametrize("change", ["complete", "meter", "untagged"])
+async def test_intervening_session(station, port, limit, change):
+    """Only session changes on the requested connector invalidate a start."""
     cp, _, frames = station()
     cp._connection.reply = "Accepted"
     waiting = _watch_send_queue(cp)
@@ -294,9 +301,19 @@ async def test_intervening_session(station, port, limit):
         async with cp._call_lock:
             pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
             await waiting.wait()
-            tx = cp.on_start_transaction(port, "test", 0).transaction_id
-            cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
-        if port == 1:
+            if change == "complete":
+                tx = cp.on_start_transaction(port, "test", 0).transaction_id
+                cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+            else:
+                data = _meter_values(42)
+                data["connector_id"] = port
+                if change == "untagged":
+                    del data["transaction_id"]
+                cp.on_meter_values(**data)
+                assert cp.session_transaction_id(port) == (
+                    "42" if change == "meter" else None
+                )
+        if port == 1 and change != "untagged":
             with pytest.raises(HomeAssistantError, match="session changed"):
                 await pending
             assert not frames
