@@ -246,6 +246,7 @@ class ChargePoint(cp):
         self._recent_stops: dict[_StopKey, bytes] = {}
         self._retired_stops: dict[_StopKey, bytes] = {}
         self._discarded_candidates: dict[int, dict[_StopTime | None, bool]] = {}
+        self._closed_retries: dict[tuple[int, bytes], _StopTime | None] = {}
         self._retry_evidence: dict[int, tuple[bytes, _StopTime]] = {}
         self._last_stop_by_connector: dict[int, _StopKey] = {}
         self._settled_peers: dict[int, None] = {}
@@ -1987,6 +1988,11 @@ class ChargePoint(cp):
             for sampled_value in bucket.get(om.sampled_value.name, [])
         )
 
+        if not tx_end_context and self._delayed_retry_sample(
+            connector_id, transaction_id, meter_value
+        ):
+            return call_result.MeterValues()
+
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
         tx_key = (connector_id, csess.transaction_id)
@@ -2153,7 +2159,10 @@ class ChargePoint(cp):
         # Record it before clearing a connector held by a different stop.
         if (
             tx_has_id
-            and self._active_tx.get(connector_id) == transaction_id
+            and (
+                self._active_tx.get(connector_id) == transaction_id
+                or (tx_ended and not current_tx)
+            )
             and (
                 self._pending_stops
                 or any(self._recent_stops.values())
@@ -2209,6 +2218,7 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
+        self._closed_retries.clear()
         self._register_boot_notification()
         return resp
 
@@ -2409,6 +2419,21 @@ class ChargePoint(cp):
         if self._known_stop_connector(conn):
             self._last_stop_by_connector[conn] = key
 
+    def _delayed_retry_sample(self, conn, tx, groups):
+        """Ignore old periodic samples only for a known closed retry target."""
+        if not self._closed_retries or not tx:
+            return False
+        key = (conn, _stop_key(tx, "", ""))
+        if key not in self._closed_retries or self._active_tx.get(conn) == tx:
+            return False
+        closed = self._closed_retries[key]
+        return not any(
+            closed
+            and (stamp := _stop_time(group.get("timestamp"), reading=True))
+            and stamp > closed
+            for group in groups
+        )
+
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""
         if not self._known_stop_connector(conn):
@@ -2432,6 +2457,24 @@ class ChargePoint(cp):
                 self._retry_evidence[conn] = (fingerprint, stamp)
 
         if closing:
+            key = (conn, fingerprint)
+            evidence = self._retry_evidence.get(conn)
+            self._closed_retries.pop(key, None)
+            self._closed_retries[key] = (
+                evidence[1] if evidence and evidence[0] == fingerprint else None
+            )
+            if len(self._closed_retries) > _MAX_PENDING_STOPS:
+                del self._closed_retries[next(iter(self._closed_retries))]
+            if not self._active_tx.get(conn):
+                # Closing was the first sighting. Do not invent a session.
+                for pending in matches:
+                    pending["ambiguous"] = True
+                if not any(
+                    self._active_tx.get(c) == tx or self._metric_transaction(c) == tx
+                    for c in self._live_connectors()
+                ):
+                    self._seal_unowned(tx)
+                return
             # Settle the identified owner through the normal closing path
             # even if it was never among the original held connectors.
             self._tx_indeterminate.add(conn)

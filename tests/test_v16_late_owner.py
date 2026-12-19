@@ -579,3 +579,40 @@ async def test_single_port_closing(hass):
     await hass.async_block_till_done()
     assert cp.active_transaction_id == cp._active_tx[1] == 0
     assert await cp.stop_transaction(connector_id=1)
+
+
+@pytest.mark.parametrize("retired", [False, True])
+async def test_closing_first_for_waiting_stop(hass, retired):
+    """A delayed periodic reading cannot reopen a closed retry target."""
+    cp = await pending(hass)
+    if retired:
+        for port in (1, 2):
+            cp.on_status_notification(port, "NoError", "Charging")
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 16, closing=True)
+    assert cp._metrics[(3, Session.session_energy)].value == 8
+    sample(cp, 3, 14)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    cp.on_status_notification(1, "NoError", "Available")
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(3)
+    assert cp._metrics[(3, Session.session_energy)].value == 8
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+
+
+async def test_closed_retries_are_bounded(hass, monkeypatch):
+    """The oldest closed target expires without blocking a newer sample."""
+    monkeypatch.setattr("custom_components.ocpp.ocppv16._MAX_PENDING_STOPS", 2)
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    for tx in (4242, 4243, 4244):
+        cp.on_stop_transaction(5000, STOP, tx)
+        data = _meter_values(tx, context="Transaction.End")
+        data["meter_value"][0]["timestamp"] = STOP
+        cp.on_meter_values(**data)
+    assert len(cp._closed_retries) == 2
+    data = _meter_values(4244)
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:17:00Z"
+    cp.on_meter_values(**data)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4244
