@@ -1,11 +1,13 @@
 """Late stop ownership, changing evidence and replay protection."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
+from custom_components.ocpp.enums import HAChargerStatuses as Status
 
 from .test_v16_transaction_identity import _meter_values, _mk_cp, _settle
 
@@ -816,11 +818,14 @@ async def test_bad_end_after_dated_sample(hass):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_mixed_groups_on_released_peer(hass, reverse):
+@pytest.mark.parametrize("retired", [False, True])
+async def test_mixed_groups_on_released_peer(hass, reverse, retired):
     """The peer's own ID differs from the unknown stop under review."""
     cp = await pending(hass)
     tx = cp._active_tx[1]
     sample(cp, 3)
+    if retired:
+        cp.on_stop_transaction(5000, STOP, 4242)
     end = _meter_values(tx, context="Transaction.End", value="5000")
     end["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
     live = _meter_values(tx)["meter_value"][0]
@@ -883,3 +888,476 @@ async def test_reopening_uses_consistent_precision(hass):
     cp.on_meter_values(**data)
     await hass.async_block_till_done()
     assert cp._active_tx[3] == 4242
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_retired_peer_idle(hass, replacement):
+    """Late idle settles the released session, never its replacement."""
+    cp = await pending(hass)
+    tx = cp._active_tx[1]
+    sample(cp, 3)
+    cp.on_stop_transaction(5000, STOP, 4242, reason="Local")
+    if replacement:
+        tx = cp.on_start_transaction(1, "new", 2000).transaction_id
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:14:00Z"
+    )
+    assert cp._active_tx[1] == tx
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp="2026-12-18T07:17:00Z"
+    )
+    assert cp._active_tx[1] == (tx if replacement else 0)
+    assert cp._stop_owner(tx, allow_legacy=False) == (1 if replacement else None)
+    assert cp._metrics[(1, Status.stop_reason)].value != "Local"
+
+
+async def test_exact_idle_order(hass):
+    """An earlier timestamp must not round up to equal the stop."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    cp.on_start_transaction(2, "B", 1000)
+    cp.on_stop_transaction(5000, STOP[:-1] + ".1234567892Z", 4242)
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp=STOP[:-1] + ".1234567891Z"
+    )
+    assert cp._active_tx[1] == tx
+    cp.on_status_notification(
+        1, "NoError", "Available", timestamp=STOP[:-1] + ".12345678920Z"
+    )
+    assert not cp._active_tx[1]
+
+
+@pytest.mark.parametrize("refusal", ["Rejected", "timeout"])
+async def test_early_unsolicited_boot(hass, refusal):
+    """Notify once when a provisional report turns out to be unsolicited."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+    generation = cp.charger_generation
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        sample(cp, 4, 17, closing=True)
+        if refusal == "timeout":
+            raise TimeoutError
+        return SimpleNamespace(status=refusal)
+
+    cp.call = reply
+    if refusal == "timeout":
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert [port for port, _ in cp._closed_retries] == [4]
+    data = _meter_values(4242, context="Trigger")
+    data["connector_id"] = 4
+    cp.on_meter_values(**data)
+    assert not cp._active_tx.get(4)
+    cp.notify_ha.assert_awaited_once()
+    assert cp.charger_generation == generation + 1
+
+
+async def test_overlapping_boot_requests(hass):
+    """A refused trigger cannot consume a second accepted trigger."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+    replies = iter(["Rejected", "Accepted"])
+
+    async def reply(request):
+        status = next(replies)
+        await asyncio.sleep(0)
+        return SimpleNamespace(status=status)
+
+    cp.call = reply
+    assert await asyncio.gather(
+        cp.trigger_boot_notification(), cp.trigger_boot_notification()
+    ) == [False, True]
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    await hass.async_block_till_done()
+    assert cp._closed_retries
+    cp.notify_ha.assert_not_awaited()
+
+
+async def test_trigger_does_not_move_end(hass):
+    """A later Trigger is not itself a closing timestamp."""
+    cp = await pending(hass)
+    data = _meter_values(4242, context="Transaction.End")
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    trigger = _meter_values(4242, context="Trigger")["meter_value"][0]
+    trigger["timestamp"] = "2026-12-18T07:18:00Z"
+    data["meter_value"].append(trigger)
+    cp.on_meter_values(**data)
+    sample(cp, 3, 17)
+    assert cp._active_tx[3] == 4242
+
+
+async def test_end_without_history(hass):
+    """The first sighting of an end blocks Trigger but allows later periodic activity."""
+    cp = _mk_cp(hass, connectors=4)
+    await _settle(hass, cp)
+    sample(cp, 3, 14, closing=True)
+    data = _meter_values(4242, context="Trigger")
+    data["connector_id"] = 3
+    data["meter_value"][0]["timestamp"] = STOP
+    cp.on_meter_values(**data)
+    assert not cp._active_tx.get(3)
+    sample(cp, 3, 16)
+    assert cp._active_tx[3] == 4242
+    cp._hold_discarded(range(1, 200), None)
+    assert set(cp._discarded_candidates) == {1, 2, 3, 4}
+
+
+async def test_equal_context_free_final(hass):
+    """Keep corrected energy at the boundary without reactivating the session."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 16, closing=True)
+    sample(cp, 3, 17)
+    stamp = "2026-12-18T07:18:00.1234567892Z"
+    cp.on_stop_transaction(5000, stamp, 4242)
+    data = _meter_values(4242, value="9000")
+    data["connector_id"] = 3
+    group = data["meter_value"][0]
+    del group["sampled_value"][0]["context"]
+    group["timestamp"] = stamp[:-2] + "1Z"
+    cp.on_meter_values(**data)
+    assert cp._metrics[(3, Session.session_energy)].value == 4
+    group["timestamp"] = stamp
+    cp.on_meter_values(**data)
+    assert cp._metrics[(3, Session.session_energy)].value == 8
+    assert not cp._active_tx.get(3)
+
+
+async def test_late_end_cannot_weaken_known_stop(hass):
+    """A delayed end must not move an ordinary stop boundary backwards."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    sample(cp, 1, 14)
+    cp.on_stop_transaction(5000, "2026-12-18T07:18:00Z", 4242)
+    sample(cp, 1, 16, closing=True)
+    sample(cp, 1, 17)
+    assert not cp._active_tx[1]
+    assert cp._stop_owner(4242, allow_legacy=False) is None
+
+
+@pytest.mark.parametrize("response", ["Rejected", "Accepted", "timeout"])
+async def test_clock_reset_during_boot_request(hass, response):
+    """An unsolicited boot can roll the station clock back."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        sample(cp, 3, 13)
+        assert not cp._active_tx.get(3)
+        if response == "timeout":
+            raise TimeoutError
+        return SimpleNamespace(status=response)
+
+    cp.call = reply
+    if response == "timeout":
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert bool(cp._active_tx.get(3)) == (response != "Accepted")
+    assert not cp._boot_samples
+
+
+async def test_coalesce_outstanding_trigger(hass):
+    """An accepted trigger needs just one boot report."""
+    cp = await pending(hass)
+    cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
+    assert await cp.trigger_boot_notification()
+    assert await cp.trigger_boot_notification()
+    cp.call.assert_awaited_once()
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    assert not cp.triggered_boot_notification
+
+
+async def test_quiet_stop_preserves_shared_history(hass):
+    """Retrying a per-port receipt must not shorten another port's window."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "A", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, first)
+    cp.on_meter_values(**_meter_values(first, context="Transaction.End"))
+    transactions = []
+    for _ in range(64):
+        tx = cp.on_start_transaction(2, "B", 1000).transaction_id
+        transactions.append(tx)
+        cp.on_stop_transaction(5000, STOP, tx)
+    current = cp.on_start_transaction(2, "C", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, first)
+    cp.on_stop_transaction(5000, STOP, transactions[0])
+    assert cp._active_tx[2] == current
+
+
+@pytest.mark.parametrize("order", ["end_first", "end_last", "newest_first"])
+async def test_boot_replay_uses_latest_group(hass, order):
+    """The latest dated end or periodic sample wins across the reboot."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 16, closing=True)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        old = _meter_values(4242, value="2000")["meter_value"][0]
+        old["timestamp"] = "2026-12-18T07:13:00Z"
+        latest = _meter_values(
+            4242,
+            context="Sample.Periodic" if order == "newest_first" else "Transaction.End",
+            value="4000",
+        )["meter_value"][0]
+        latest["timestamp"] = "2026-12-18T07:14:00Z"
+        if order == "newest_first":
+            for group in (latest, old):
+                cp.on_meter_values(3, [group], transaction_id=4242)
+        else:
+            cp.on_meter_values(
+                3,
+                [latest, old] if order == "end_first" else [old, latest],
+                transaction_id=4242,
+            )
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert bool(cp._active_tx.get(3)) == (order == "newest_first")
+    assert cp._metrics[(3, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("restored", [False, True])
+async def test_duplicate_owner_excludes_unrelated_peer(hass, restored):
+    """Consider restored and live IDs together, never a third unrelated owner."""
+    cp = _mk_cp(hass, connectors=3)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    cp._metrics[(2, Session.transaction_id)].value = tx
+    if not restored:
+        cp._active_tx[2] = tx
+    third = cp.on_start_transaction(3, "B", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, tx, reason="Local")
+    assert cp._tx_indeterminate == {1, 2}
+    cp.on_status_notification(3, "NoError", "Available")
+    assert cp._active_tx[1] == tx
+    assert cp._active_tx[3] == third
+    assert cp._metrics[(3, Session.session_energy)].value == 0
+
+
+async def test_failed_stop_does_not_follow_replacement(hass):
+    """A failed clear cannot repeat fallback against a new owner."""
+    from unittest.mock import patch
+
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    with (
+        patch.object(cp, "_zero_flow_measurands", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        cp.on_stop_transaction(5000, STOP, tx)
+    new = cp.on_start_transaction(1, "B", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, tx)
+    assert cp._active_tx[1] == new
+
+
+async def test_failed_stop_then_duplicate(hass):
+    """Retry must hold both candidates if a second owner has appeared."""
+    from unittest.mock import patch
+
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    with (
+        patch.object(cp, "_zero_flow_measurands", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        cp.on_stop_transaction(5000, STOP, tx)
+    cp._metrics[(2, Session.transaction_id)].value = tx
+    cp.on_stop_transaction(5000, STOP, tx)
+    assert cp._tx_indeterminate == {1, 2}
+    cp._metrics[(2, Session.meter_start)].value = 1
+    cp.on_status_notification(2, "NoError", "Available")
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    assert cp._metrics[(2, Session.session_energy)].value == 4
+
+
+async def test_boot_sample_cannot_follow_successor(hass):
+    """An old sample cannot inherit a replacement session's token."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        sample(cp, 3, 14)
+        new = cp.on_start_transaction(3, "B", 1000).transaction_id
+        cp.on_stop_transaction(5000, STOP, new)
+        sample(cp, 3, 13, closing=True)
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(3)
+
+
+@pytest.mark.parametrize("order", ["normal", "reverse", "single", "tie"])
+async def test_boot_replay_selects_latest_transaction(hass, order):
+    """Only unambiguous post-boot evidence may reopen a stopped connector."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    ids = []
+    for _ in range(1 if order == "single" else 2):
+        tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+        cp.on_stop_transaction(5000, STOP, tx)
+        ids.append(tx)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        for tx in reversed(ids) if order == "reverse" else ids:
+            data = _meter_values(tx)
+            minute = 14 if tx == ids[-1] or order == "tie" else 13
+            data["meter_value"][0]["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+            cp.on_meter_values(**data)
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == (0 if order == "tie" else ids[-1])
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        "before",
+        "after",
+        "later_end",
+        "after_end",
+        "final",
+        "bundle",
+        "bundle_reverse",
+        "two_before_end",
+        "two_after_end",
+    ],
+)
+async def test_boot_generation_order(hass, when):
+    """The response time cannot decide ownership or undo a newer end."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 1, 12)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    if when.startswith("two"):
+        second = cp.on_start_transaction(1, "B", 1000).transaction_id
+        cp.on_stop_transaction(5000, STOP, second)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        if "after" not in when and not when.startswith("bundle"):
+            sample(cp, 1, 13)
+        if when.startswith("bundle"):
+            old = _meter_values(4242)["meter_value"][0]
+            old["timestamp"] = "2026-12-18T07:13:00Z"
+            final = _meter_values(4242)["meter_value"][0]
+            final["timestamp"] = STOP
+            del final["sampled_value"][0]["context"]
+            cp.on_meter_values(
+                1,
+                [old, final] if when == "bundle" else [final, old],
+                transaction_id=4242,
+            )
+        if when == "final":
+            data = _meter_values(4242)
+            data["meter_value"][0]["timestamp"] = STOP
+            del data["meter_value"][0]["sampled_value"][0]["context"]
+            cp.on_meter_values(**data)
+        if when.endswith("_end"):
+            data = _meter_values(555, context="Transaction.End")
+            data["meter_value"][0]["timestamp"] = "2026-12-18T07:16:00Z"
+            cp.on_meter_values(**data)
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    if "after" in when:
+        sample(cp, 1, 13)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == (0 if when.endswith("_end") else 4242)
+
+
+async def test_two_boot_reports_cancel_provisional_replay(hass):
+    """No observation from the first report may cross the next boot."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        sample(cp, 3, 13)
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(3)
+    assert cp._stop_owner(4242, allow_legacy=False) is None
+
+
+async def test_context_free_end_after_boot(hass):
+    """A missing context cannot reactivate a stopped transaction across boot."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 1, 12)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    sample(cp, 2, 14, closing=True)
+    data = _meter_values(4242)
+    del data["meter_value"][0]["sampled_value"][0]["context"]
+    cp.on_meter_values(**data)
+    assert not cp._active_tx.get(1)
+    assert cp._stop_owner(4242, allow_legacy=False) is None
+    sample(cp, 1, 13)
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 4242
+
+
+async def test_failed_fallback_with_new_peer(hass):
+    """Retain the original candidate when single-port fallback becomes unsafe."""
+    from unittest.mock import patch
+
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "A", 1000).transaction_id
+    with (
+        patch.object(cp, "_zero_flow_measurands", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        cp.on_stop_transaction(5000, STOP, 4242)
+    second = cp.on_start_transaction(2, "B", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._tx_indeterminate == {1}
+    assert first in cp._unsafe_transaction_ids()
+    assert cp._stop_owner(second, allow_legacy=False) == 2
