@@ -741,10 +741,7 @@ class ChargePoint(cp):
             if self.num_connectors == 1 and self.active_transaction_id == tx:
                 self.active_transaction_id = 0
             if tx and self._known_stop_connector(connector_id):
-                self._settled_peers.pop(tx, None)
-                self._settled_peers[tx] = None
-                if len(self._settled_peers) > _MAX_PENDING_STOPS:
-                    del self._settled_peers[next(iter(self._settled_peers))]
+                self._remember_settled_peer(tx)
             if pending is not None:
                 self._apply_stop_energy(connector_id, pending.get("meter_stop"))
             self._zero_flow_measurands(connector_id)
@@ -2440,10 +2437,10 @@ class ChargePoint(cp):
 
     def _retry_samples(self, conn, tx, groups):
         """Filter stale groups only for known retry targets."""
-        if not tx or not self._known_stop_connector(conn):
-            return groups
         evidence = self._retry_evidence.get(conn)
-        if not evidence and not self._closed_retries and len(groups) < 2:
+        if not tx or (not evidence and not self._closed_retries and len(groups) < 2):
+            return groups
+        if not self._known_stop_connector(conn):
             return groups
         fingerprint = _stop_key(tx, "", "")
         key = (conn, fingerprint)
@@ -2464,7 +2461,7 @@ class ChargePoint(cp):
         retained = []
         for group in groups:
             stamp = _stop_time(group.get("timestamp"), reading=True)
-            if stamp and boundary and stamp < boundary:
+            if boundary and (stamp is None or stamp < boundary):
                 continue
             if (
                 closed
@@ -2474,12 +2471,16 @@ class ChargePoint(cp):
                 continue
             retained.append((stamp, group))
         if all(stamp for stamp, _ in retained):
-            retained.sort(key=lambda pair: pair[0] or ())
+            retained.sort(
+                key=lambda pair: (pair[0] or (), self._closing_group(pair[1]))
+            )
         latest = max((stamp for stamp, _ in retained if stamp), default=None)
         return [
             group
             for stamp, group in retained
-            if not (stamp and latest and stamp < latest and self._closing_group(group))
+            if not (
+                latest and (not stamp or stamp < latest) and self._closing_group(group)
+            )
         ]
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
@@ -2517,6 +2518,7 @@ class ChargePoint(cp):
             if not self._active_tx.get(conn):
                 # Closing was the first sighting. Do not invent a session.
                 self._retry_evidence.pop(conn, None)
+                self._remember_settled_peer(tx)
                 for pending in matches:
                     pending["ambiguous"] = True
                 if not any(
@@ -2578,6 +2580,13 @@ class ChargePoint(cp):
         if self._active_tx.get(conn) == self._metric_transaction(conn) == tx:
             return conn
         return None
+
+    def _remember_settled_peer(self, tx):
+        """Keep bounded evidence against fallback to another session."""
+        self._settled_peers.pop(tx, None)
+        self._settled_peers[tx] = None
+        if len(self._settled_peers) > _MAX_PENDING_STOPS:
+            del self._settled_peers[next(iter(self._settled_peers))]
 
     def _already_settled(self, tx: int) -> bool:
         """Prefer exact live ownership over evidence of a past session."""

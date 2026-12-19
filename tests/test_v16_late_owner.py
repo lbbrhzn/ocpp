@@ -786,3 +786,27 @@ async def test_disconnected_boot_request(hass):
     await hass.async_block_till_done()
     assert cp._active_tx[3] == 4242
     cp.notify_ha.assert_awaited_once()
+
+
+async def test_changed_final_after_first_end(hass):
+    """A distinct final reading for a closed retry target cannot end a peer."""
+    cp = await pending(hass)
+    other = cp._active_tx[2]
+    sample(cp, 3, 16, closing=True)
+    cp.on_status_notification(1, "NoError", "Available")
+    cp.on_status_notification(2, "NoError", "Charging")
+    cp.on_stop_transaction(6000, STOP, 4242)
+    await hass.async_block_till_done()
+    assert cp._active_tx[2] == other
+
+
+async def test_bad_end_after_dated_sample(hass):
+    """An invalid closing time cannot supersede known activity."""
+    cp = await pending(hass)
+    sample(cp, 3, 17)
+    end = _meter_values(4242, context="Transaction.End", value="5000")
+    end["connector_id"] = 3
+    end["meter_value"][0]["timestamp"] = "invalid"
+    cp.on_meter_values(**end)
+    await hass.async_block_till_done()
+    assert cp._active_tx[3] == 4242
