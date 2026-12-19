@@ -1488,3 +1488,120 @@ async def test_delayed_session_register(hass):
     closing["meter_value"][0]["sampled_value"][0]["value"] = "2000"
     cp.on_meter_values(**closing)
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+def _closing(minute, value="4000", *, voltage=False):
+    """Build a closing register or a group without an energy reading."""
+    group = _meter_values(4242, context="Transaction.End", value=value)["meter_value"][
+        0
+    ]
+    group["timestamp"] = f"2026-12-18T07:{minute}:00Z"
+    if voltage:
+        group["sampled_value"][0].update(measurand="Voltage", unit="V", value="231")
+    return group
+
+
+async def _stopped_session(hass):
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    data = _meter_values(tx)
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:10:00Z"
+    cp.on_meter_values(**data)
+    cp.on_stop_transaction(5000, STOP, tx)
+    return cp, tx
+
+
+@pytest.mark.parametrize("minute", [14, 16])
+async def test_final_successor(hass, minute):
+    """A newly adopted session must not inherit the previous final register."""
+    cp, tx = await _stopped_session(hass)
+    cp.on_meter_values(**_meter_values(tx + 1, value="2000"))
+    lifetime = cp._metrics[(1, "Energy.Active.Import.Register")].value
+    cp.on_meter_values(1, [_closing(minute)], transaction_id=tx)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == lifetime
+    assert cp._active_tx[1] == tx + 1
+
+
+async def test_final_voltage_first(hass):
+    """A voltage report does not settle the energy register."""
+    cp, tx = await _stopped_session(hass)
+    cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
+    cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_final_trigger(hass):
+    """An accepted early boot preserves the closing energy on the old clock."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 1
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = reply
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert not cp._active_tx.get(1)
+    cp.notify_ha.assert_not_awaited()
+
+
+async def test_final_peer_mode(hass):
+    """Late session energy cannot change how another port reports a cumulative meter."""
+    cp, tx = await _stopped_session(hass)
+    other = cp.on_start_transaction(2, "B", 100000).transaction_id
+    cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+    data = _meter_values(other, value="101000")
+    data["connector_id"] = 2
+    cp.on_meter_values(**data)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert cp._metrics[(2, Session.session_energy)].value == 1
+
+
+@pytest.mark.parametrize("bad", ["-1", "nan", "inf", "invalid"])
+async def test_final_corrected_register(hass, bad):
+    """An unusable register cannot consume a timestamp."""
+    cp, tx = await _stopped_session(hass)
+    cp.on_meter_values(1, [_closing(14, bad)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_final_unlabelled_voltage(hass):
+    """A context-free voltage reading updates telemetry without reopening the session."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(16, voltage=True)
+    del group["sampled_value"][0]["context"]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 231
+    assert not cp._active_tx.get(1)
+
+
+async def test_final_pending_energy(hass):
+    """An exact late owner retains meterStop when the closing group lacks energy."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3)
+    cp.on_meter_values(3, [_closing(15, voltage=True)], transaction_id=4242)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._metrics[(3, Session.session_energy)].value == 4
+    assert not cp._active_tx.get(3)
+
+
+@pytest.mark.parametrize("minute, register, expected", [(15, True, 8), (16, False, 0)])
+async def test_final_pending_precedence(hass, minute, register, expected):
+    """Do not replace an explicit register or apply meterStop to a later close."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3)
+    cp.on_meter_values(
+        3, [_closing(minute, "9000", voltage=not register)], transaction_id=4242
+    )
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._metrics[(3, Session.session_energy)].value == expected
