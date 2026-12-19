@@ -373,3 +373,34 @@ def test_bad_sample_invalidates_timestamp(bad):
     assert cache.meter_values == []
     cache.record([_group(timestamp)], 1735689602, None)
     assert cache.meter_values == []
+
+
+async def test_unattributed_stop_hides_samples_until_each_connector_settles(meter):
+    """An unknown stop must not expose one connector's cached data on another."""
+    cp, read = meter
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    other = cp.on_start_transaction(2, "B", 0).transaction_id
+    stamp = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(stamp, "7000")], transaction_id=tx)
+    cp.on_meter_values(2, [_group(stamp, "3000")], transaction_id=other)
+    before = await read()
+    assert before["status"] == "available"
+    assert (await read(conn_id=2))["status"] == "available"
+
+    cp.on_stop_transaction(5000, stamp, max(tx, other) + 1)
+    for port in (1, 2):
+        held = await read(conn_id=port)
+        assert held["status"] == "no_matching_sample"
+        assert held["meter_values"] == []
+        assert held["session_key"] is None
+
+    fresh = datetime.now(UTC).isoformat()
+    cp.on_meter_values(1, [_group(fresh, "4500")], transaction_id=tx)
+    current = await read()
+    assert current["session_key"] == before["session_key"]
+    assert current["meter_values"] == [_group(fresh, 4500)]
+    assert (await read(conn_id=2))["status"] == "no_matching_sample"
+    cp.on_status_notification(2, "NoError", "Available")
+    assert (await read(conn_id=2))["status"] == "no_transaction"
+    assert await read() == current
+    cp._connection.send.assert_not_awaited()
