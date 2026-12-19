@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, UTC
 import hashlib
 import logging
 import math
+import re
 
 import time
 
@@ -100,6 +101,45 @@ _REMOTE_START_PROFILE_BASE_ID = 4000
 # Limit connectors to prevent OOM in case a corrupted charger reports an invalid number.
 _MAX_CONNECTORS = 10
 
+# StopTransaction identity: transaction ID, timestamp and final reading.
+_StopKey = bytes
+_MAX_PENDING_STOPS = 128
+
+
+_StopTime = tuple[datetime, str]
+
+
+def _stop_time(value) -> _StopTime | None:
+    """Compare aware RFC 3339 times without changing the replay key."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.([0-9]+))?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    )
+    if not match:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.upper())
+    except ValueError:
+        return None
+    # datetime truncates after six digits. Compare the remaining decimal
+    # digits exactly, ignoring trailing zeroes. Bound retained input.
+    extra = (match[1] or "")[6:].rstrip("0")
+    return (stamp, extra) if len(extra) <= 64 else None
+
+
+def _stop_key(tx: int, timestamp, reading) -> bytes:
+    """Keep fixed-size fingerprints instead of untrusted fields."""
+    digest = hashlib.sha256()
+    for field in (tx, timestamp, reading):
+        raw = str(field).encode("utf-8", "surrogatepass")
+        digest.update(len(raw).to_bytes(8))
+        digest.update(raw)
+    return digest.digest()
+
+
 # Persisted transaction identity: the last id handed out (so ids stay unique
 # across restarts) and each running transaction's start time (so a session
 # adopted after a restart keeps its real duration). Best effort by design: a
@@ -184,6 +224,10 @@ class ChargePoint(cp):
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
+        self._reboot_ended: set[int] = set()
+        # Session-only registers can arrive before the stop in source time.
+        # Their ordering must never move the restart boundary backwards.
+        self._final_register: dict[int, _StopTime | None] = {}
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
         # and doubled as the session start epoch: two connectors starting in
@@ -200,7 +244,25 @@ class ChargePoint(cp):
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
         # figures are omitted rather than knowingly cross-applied.
-        self._pending_stops: list[dict] = []
+        self._pending_stops: dict[_StopKey, dict] = {}
+        # Retries may arrive after a new start has replaced _ended_tx.
+        # A transaction fingerprint means received without any owner, not completed.
+        self._recent_stops: dict[_StopKey, bytes] = {}
+        self._retired_stops: dict[_StopKey, bytes] = {}
+        self._discarded_candidates: dict[int, dict[_StopTime | None, bool]] = {}
+        self._failed_stops: dict[bytes, tuple[int, object | None]] = {}
+        self._released_peers: dict[_StopKey, tuple[_StopTime | None, dict]] = {}
+        self._boot_samples: dict[
+            tuple[int, bytes], tuple[object | None, int, list]
+        ] = {}
+        self._pre_boot_retries: set[tuple[int, bytes]] = set()
+        self._boot_lock = asyncio.Lock()
+        self._boot_pending = False
+        self._early_boot = False
+        self._closed_retries: dict[tuple[int, bytes], _StopTime | None] = {}
+        self._retry_evidence: dict[int, tuple[bytes, _StopTime]] = {}
+        self._last_stop_by_connector: dict[int, _StopKey] = {}
+        self._settled_peers: dict[int, None] = {}
         # Not atomic on purpose: Home Assistant's atomic writes fsync, which it
         # documents as able to block for seconds, and this state is best
         # effort - the loader tolerates a torn file and the clock still bounds
@@ -336,6 +398,7 @@ class ChargePoint(cp):
         """Return an id unique for this charge point, even within one second."""
         tx_id = max(int(time.time()), self._last_tx_id + 1)
         self._last_tx_id = tx_id
+        self._seal_unowned(tx_id)
         return tx_id
 
     def _set_session_start(
@@ -379,6 +442,14 @@ class ChargePoint(cp):
                 live.add(conn)
         return sorted(live)
 
+    def _matching_stop_owners(self, tx, live):
+        """Check both active and restored IDs before relying on fallback."""
+        return [
+            c
+            for c in live
+            if tx and tx in (self._active_tx.get(c), self._metric_transaction(c))
+        ]
+
     def _resolve_stop_connector(self, transaction_id: int) -> int | None:
         """Find the connector a StopTransaction belongs to, or None if unsure.
 
@@ -387,21 +458,10 @@ class ChargePoint(cp):
         None means the caller must contain the uncertainty instead.
         """
         tx = int(transaction_id or 0)
-        by_map = [c for c, t in self._active_tx.items() if t and int(t) == tx]
-        if len(by_map) == 1:
-            return by_map[0]
-        if by_map:
-            return None  # duplicate ids on several connectors: cannot tell
-        by_metric = [
-            c
-            for c in range(1, int(self.num_connectors or 1) + 1)
-            if self._metric_transaction(c) == tx
-        ]
-        if len(by_metric) == 1:
-            return by_metric[0]
-        if by_metric:
-            return None
         live = self._live_connectors()
+        owners = self._matching_stop_owners(tx, live)
+        if owners:
+            return owners[0] if len(owners) == 1 else None
         if len(live) == 1:
             _LOGGER.info(
                 "%s: StopTransaction for unrecorded id=%s applied to connector %s, "
@@ -418,7 +478,10 @@ class ChargePoint(cp):
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
         self._report_transaction_end(connector_id, transaction_id)
+        self._release_stop_owner(connector_id, transaction_id)
+        self._discarded_candidates.pop(connector_id, None)
         self._session_tokens[connector_id] = object()
+        self._reboot_ended.discard(connector_id)
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._tx_started_at.pop(connector_id, None)
@@ -435,7 +498,7 @@ class ChargePoint(cp):
         try:
             session_kwh = int(meter_stop) / 1000.0 - float(self._metrics[ms_key].value)
         except Exception:
-            session_kwh = 0.0
+            return
         # A stop below the start value can't be told apart from a
         # session-relative meter, a meter replacement, a reset or a rollover,
         # so keep the session value already derived instead of publishing a
@@ -450,9 +513,29 @@ class ChargePoint(cp):
         Used when the connector proves its transaction is still running: the
         stop was not its, so it is kept for the remaining candidates.
         """
-        for pending in self._pending_stops:
-            pending["candidates"].discard(connector_id)
-        self._pending_stops = [p for p in self._pending_stops if p["candidates"]]
+        self._discarded_candidates.pop(connector_id, None)
+        for key, pending in list(self._pending_stops.items()):
+            candidates = pending["candidates"]
+            if connector_id in candidates:
+                candidates.remove(connector_id)
+                if not candidates:
+                    # No status can claim this stop. A later exact match
+                    # may still settle it, regardless of peer update order.
+                    self._retire_pending_stop(key, pending["waiting"])
+
+    def _hold_discarded(self, candidates, stopped, *, lost=True):
+        """Track stop times and whether an unassigned reading was lost."""
+        for port in candidates:
+            if not self._known_stop_connector(port) and not (
+                1 <= port <= _MAX_CONNECTORS and self._active_tx.get(port)
+            ):
+                continue
+            times = self._discarded_candidates.setdefault(port, {})
+            times[stopped] = lost or times.get(stopped, False)
+            if len(times) > _MAX_PENDING_STOPS:
+                times.pop(
+                    None if None in times else min(t for t in times if t is not None)
+                )
 
     def _invalidate_pending_stops(self, connector_id: int, evidence: str) -> None:
         """Drop every pending stop this connector could have owned.
@@ -462,11 +545,17 @@ class ChargePoint(cp):
         it - means an unattributed stop naming it may have been a malformed
         duplicate for it, so no other candidate can be shown to own it.
         """
-        remaining = [
-            p for p in self._pending_stops if connector_id not in p["candidates"]
-        ]
-        dropped = len(self._pending_stops) - len(remaining)
-        self._pending_stops = remaining
+        # A dropped payload cannot prove its other candidates are running.
+        # Keep their holds until the charger reports their own status.
+        for pending in self._pending_stops.values():
+            if connector_id in pending["candidates"]:
+                self._hold_discarded(pending["candidates"], pending["stopped"])
+        self._discarded_candidates.pop(connector_id, None)
+        dropped = 0
+        for key, pending in list(self._pending_stops.items()):
+            if connector_id in pending["candidates"]:
+                self._retire_pending_stop(key, pending["waiting"])
+                dropped += 1
         if dropped:
             _LOGGER.warning(
                 "%s: connector %s %s; %s unattributed stop(s) that could have been "
@@ -501,12 +590,35 @@ class ChargePoint(cp):
         first, so both sessions keep their last periodic figures rather than
         knowingly receiving another session's final reading and reason.
         """
-        mine = [p for p in self._pending_stops if connector_id in p["candidates"]]
+        if any(self._discarded_candidates.get(connector_id, {}).values()):
+            self._mark_ambiguous(connector_id)
+            self._forget_stop_candidate(connector_id)
+            return None
+        mine = [
+            (k, p)
+            for k, p in self._pending_stops.items()
+            if connector_id in p["candidates"]
+        ]
+        provisional = any(
+            connector_id in p["released"]
+            and p["released"][connector_id] is self._session_tokens.get(connector_id)
+            for p in self._pending_stops.values()
+        )
+        if len(mine) == 1 and not provisional and not mine[0][1]["ambiguous"]:
+            key, pending = mine[0]
+            self._hold_discarded(
+                pending["candidates"] - {connector_id}, pending["stopped"], lost=False
+            )
+            self._pending_stops.pop(key, None)
+            self._remember_stop(key)
+            self._remember_connector_stop(connector_id, key)
+            return pending
         self._forget_stop_candidate(connector_id)
-        if len(mine) == 1:
-            self._pending_stops = [p for p in self._pending_stops if p is not mine[0]]
-            return mine[0]
         if mine:
+            # Removing an idle candidate proves nothing about which reading
+            # was its own. Later eliminations cannot make these claims safe.
+            for _, pending in mine:
+                pending["ambiguous"] = True
             _LOGGER.warning(
                 "%s: %s unattributed stops could belong to connector %s; its final "
                 "energy and stop reason are not recorded",
@@ -525,8 +637,108 @@ class ChargePoint(cp):
         unsafe.discard(0)
         return unsafe
 
+    def _confirm_peer(self, connector_id, running, samples, *, closing):
+        """Check each stop independently, including already released peers."""
+        latest = None
+        if samples is not None:
+            latest = max(
+                (
+                    stamp
+                    for group in samples
+                    if (stamp := _stop_time(group.get("timestamp"))) is not None
+                ),
+                default=None,
+            )
+
+        def newer(stopped):
+            return samples is None or (
+                latest is not None
+                and (
+                    stopped is None
+                    or latest > stopped
+                    or (not running and latest == stopped)
+                )
+            )
+
+        confirmed = self._confirm_candidates(connector_id, running, newer)
+        # A released peer is no longer a candidate for this stop. A dated
+        # end for its own session can close it independently of the owner.
+        own_end = closing and latest is not None and confirmed
+        # An exact owner's stop may have arrived before its peers report
+        # idle. Never settle a successor or transfer the owner's energy.
+        for key, (stopped, peers) in list(self._released_peers.items()):
+            if connector_id not in peers or not (own_end or newer(stopped)):
+                continue
+            if (
+                peers[connector_id] is self._session_tokens.get(connector_id)
+                and not running
+            ):
+                if not closing and latest is None:
+                    continue
+                self._mark_ambiguous(connector_id)
+                self._tx_indeterminate.add(connector_id)
+                confirmed = True
+            del peers[connector_id]
+            if not peers:
+                del self._released_peers[key]
+        for key, pending in list(self._pending_stops.items()):
+            released = pending["released"]
+            if connector_id not in released or not (
+                own_end or newer(pending["stopped"])
+            ):
+                continue
+            if not running and released[connector_id] is self._session_tokens.get(
+                connector_id
+            ):
+                self._mark_ambiguous(connector_id)
+                if not closing and latest is None:
+                    # An undated idle report alone cannot settle a released
+                    # peer. Keep the token in case the owner is refuted.
+                    continue
+                # This same session is known idle after its earlier stop.
+                # A later disputed stop cannot supply its closing values.
+                confirmed = True
+                self._tx_indeterminate.add(connector_id)
+            del released[connector_id]
+            if not released and not pending["candidates"]:
+                self._retire_pending_stop(key, pending["waiting"])
+        return confirmed
+
+    def _mark_ambiguous(self, connector_id):
+        """Prevent provisional ownership from proving a different stop."""
+        for pending in self._pending_stops.values():
+            if connector_id in pending["candidates"]:
+                pending["ambiguous"] = True
+
+    def _confirm_candidates(self, connector_id, running, newer):
+        """Exclude only the stops predating a running report."""
+        times = self._discarded_candidates.get(connector_id, {})
+        verdicts = [newer(t) for t in times]
+        if running and times:
+            for t in list(times):
+                if newer(t):
+                    del times[t]
+            if not times:
+                self._discarded_candidates.pop(connector_id)
+        for key, pending in list(self._pending_stops.items()):
+            candidates = pending["candidates"]
+            if connector_id not in candidates:
+                continue
+            eligible = newer(pending["stopped"])
+            verdicts.append(eligible)
+            if running and eligible:
+                candidates.remove(connector_id)
+                if not candidates:
+                    self._retire_pending_stop(key, pending["waiting"])
+        if not running and any(verdicts) and not all(verdicts):
+            # An idle report between stops settles the session without
+            # proving which final reading, if any, belongs to it.
+            self._mark_ambiguous(connector_id)
+            return True
+        return all(verdicts)
+
     def _resolve_indeterminate(
-        self, connector_id: int, *, running: bool, claim: bool = True
+        self, connector_id: int, *, running: bool, claim: bool = True, samples=None
     ) -> None:
         """Settle a connector whose transaction state was held as unresolved.
 
@@ -535,12 +747,12 @@ class ChargePoint(cp):
         Any other evidence that its transaction ended (closing values) passes
         claim=False, and the stops it could have owned are discarded instead.
         """
+        if not self._confirm_peer(connector_id, running, samples, closing=not claim):
+            return
         if connector_id not in self._tx_indeterminate:
             return
         if running:
             self._tx_indeterminate.discard(connector_id)
-            # It did not end, so no unattributed stop can be its.
-            self._forget_stop_candidate(connector_id)
             _LOGGER.info(
                 "%s: connector %s is still in its transaction", self.id, connector_id
             )
@@ -557,11 +769,16 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "sent its own closing meter values"
                 )
-            self._clear_transaction_state(
-                connector_id,
-                self._active_tx.get(connector_id, 0),
-                pending.get("reason") if pending else None,
+            tx = self._active_tx.get(connector_id) or self._metric_transaction(
+                connector_id
             )
+            self._clear_transaction_state(
+                connector_id, tx, pending.get("reason") if pending else None
+            )
+            if self.num_connectors == 1 and self.active_transaction_id == tx:
+                self.active_transaction_id = 0
+            if tx and self._known_stop_connector(connector_id):
+                self._remember_settled_peer(tx)
             if pending is not None:
                 self._apply_stop_energy(connector_id, pending.get("meter_stop"))
             self._zero_flow_measurands(connector_id)
@@ -835,17 +1052,89 @@ class ChargePoint(cp):
                 )
         return features
 
+    def _reset_protocol_generation_state(self) -> None:
+        """Expire a pending boot request when its connection is replaced."""
+        super()._reset_protocol_generation_state()
+        self.triggered_boot_notification = False
+        self._boot_pending = False
+        # A serialized trigger may still be awaiting its response. The
+        # report belongs to that request even across a silent reconnect.
+        if not self._early_boot:
+            self._pre_boot_retries.clear()
+            self._boot_samples.clear()
+
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
-            self.triggered_boot_notification = True
-            return True
-        else:
-            self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+        # A report has no request ID. Serialize requests, but never block
+        # the inbound handler waiting for the TriggerMessage response.
+        async with self._boot_lock:
+            if self.triggered_boot_notification:
+                # One accepted report is still outstanding. Do not send a
+                # second indistinguishable trigger.
+                return True
+            self._boot_pending = True
+            accepted = False
+            try:
+                resp = await self.call(req)
+                accepted = resp.status == TriggerMessageStatus.accepted
+                if not accepted:
+                    _LOGGER.warning("Failed with response: %s", resp.status)
+                return accepted
+            finally:
+                replay = {}
+                if self._boot_pending or self._early_boot:
+                    if accepted and not self._early_boot:
+                        self.triggered_boot_notification = True
+                    elif self._early_boot:
+                        for key in self._pre_boot_retries:
+                            saved = self._boot_samples.get(key)
+                            port = key[0]
+                            ended = self._ended_tx.get(port)
+                            if accepted:
+                                # Same clock: recover only a withheld closing
+                                # register, never a provisional restart.
+                                if not (
+                                    saved
+                                    and port in self._final_register
+                                    and ended == saved[1]
+                                    and self._closing_group(saved[2][0])
+                                ):
+                                    continue
+                            else:
+                                self._closed_retries.pop(key, None)
+                                if ended and key[1] == _stop_key(ended, "", ""):
+                                    self._reboot_ended.add(port)
+                                    self._final_register.pop(port, None)
+                            if saved and saved[0] is self._session_tokens.get(port):
+                                _, tx, groups = saved
+                                group = groups[0]
+                                rank = (
+                                    _stop_time(group["timestamp"]),
+                                    self._closing_group(group),
+                                )
+                                if port not in replay or rank > replay[port][0]:
+                                    replay[port] = (rank, tx, groups)
+                                elif rank == replay[port][0]:
+                                    # Equally recent IDs cannot establish ownership.
+                                    replay[port] = (rank, None, [])
+                        if not accepted:
+                            self._notify_reboot()
+                self._boot_pending = False
+                self._early_boot = False
+                self._pre_boot_retries.clear()
+                self._boot_samples.clear()
+                for port, (rank, tx, groups) in replay.items():
+                    if (
+                        tx
+                        and not self._active_tx.get(port)
+                        and not self._superseded_after_boot(
+                            port,
+                            rank[0],
+                            ignore=_stop_key(tx, "", "") if accepted else None,
+                        )
+                    ):
+                        self.on_meter_values(port, groups, transaction_id=tx)
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -1788,7 +2077,7 @@ class ChargePoint(cp):
         )
 
     @on(Action.meter_values)
-    def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
+    def on_meter_values(self, connector_id: int, meter_value: list[dict], **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
 
         self._ensure_tx_store_loaded()
@@ -1804,11 +2093,10 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
-        tx_end_context = any(
-            sampled_value.get(om.context) == ReadingContext.transaction_end.value
-            for bucket in meter_value
-            for sampled_value in bucket.get(om.sampled_value.name, [])
-        )
+        meter_value = self._retry_samples(connector_id, transaction_id, meter_value)
+        if not meter_value:
+            return call_result.MeterValues()
+        tx_end_context = any(self._closing_group(group) for group in meter_value)
 
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
@@ -1896,6 +2184,7 @@ class ChargePoint(cp):
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
+            self._final_register.pop(connector_id, None)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -1964,7 +2253,17 @@ class ChargePoint(cp):
                 )
             meter_values.append(measurands)
 
-        self.process_measurands(meter_values, transaction_matches, connector_id)
+        # Processing a stopped port may detect session energy from its
+        # zero baseline. Do not export that decision to a live peer.
+        previous_mode = self._charger_reports_session_energy
+        stopped = tx_ended and not current_tx
+        try:
+            if stopped and connector_id in self._final_register:
+                self._charger_reports_session_energy = True
+            self.process_measurands(meter_values, transaction_matches, connector_id)
+        finally:
+            if stopped:
+                self._charger_reports_session_energy = previous_mode
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
@@ -1972,21 +2271,59 @@ class ChargePoint(cp):
         if tx_ended:
             self._zero_flow_measurands(connector_id)
 
+        # A newer matching closing reading also vetoes an older stop.
+        # Record it before clearing a connector held by a different stop.
+        if (
+            tx_has_id
+            and (
+                self._active_tx.get(connector_id) == transaction_id
+                or (tx_ended and not current_tx)
+            )
+            and (
+                (tx_end_context and not current_tx)
+                or self._pending_stops
+                or any(self._recent_stops.values())
+                or any(self._retired_stops.values())
+                or self._closed_retries
+            )
+        ):
+            self._observe_retry_owner(
+                connector_id, transaction_id, meter_value, closing=tx_ended
+            )
+
         # A sample for the transaction a held connector still has settles it as
         # running; the closing values of that transaction settle it as over.
-        if connector_id in self._tx_indeterminate and tx_has_id:
+        if tx_has_id and (
+            connector_id in self._tx_indeterminate
+            or self._pending_stops
+            or self._released_peers
+        ):
             if tx_ended:
                 # The connector's own transaction is over, which is evidence
                 # of how it ended; an unattributed stop is not claimed here.
-                self._resolve_indeterminate(connector_id, running=False, claim=False)
+                self._resolve_indeterminate(
+                    connector_id,
+                    running=False,
+                    claim=False,
+                    samples=[
+                        group for group in meter_value if self._closing_group(group)
+                    ],
+                )
             elif transaction_matches:
-                self._resolve_indeterminate(connector_id, running=True)
+                self._resolve_indeterminate(
+                    connector_id, running=True, samples=meter_value
+                )
 
         # Session time comes from the recorded start, never from the id. The
         # closing values leave the final figure alone. A held connector only
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
-        if tx_has_id and transaction_matches and not tx_ended:
+        if (
+            tx_has_id
+            and transaction_matches
+            and not tx_ended
+            and connector_id not in self._tx_indeterminate
+        ):
             started_at = self._ensure_session_start(connector_id, transaction_id)
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)
@@ -2008,7 +2345,22 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
+        if not self.triggered_boot_notification:
+            if self._boot_pending and not self._early_boot:
+                self._pre_boot_retries = set(self._closed_retries)
+                self._early_boot = True
+                self.triggered_boot_notification = True
+            else:
+                # A second report supersedes all provisional evidence.
+                self._early_boot = False
+                self._boot_pending = False
+                self._boot_samples.clear()
+                self._pre_boot_retries.clear()
+                self._closed_retries.clear()
+                self._reboot_ended = set(self._ended_tx)
+                self._final_register.clear()
         self._register_boot_notification()
+        self.triggered_boot_notification = False
         return resp
 
     @on(Action.status_notification)
@@ -2041,10 +2393,12 @@ class ChargePoint(cp):
             # is settled only by a status that proves something: Faulted or
             # Preparing leave it held rather than end a session that may be
             # running.
-            if status in _TX_RUNNING_STATUSES:
-                self._resolve_indeterminate(connector_id, running=True)
-            elif status in _TX_ENDED_STATUSES:
-                self._resolve_indeterminate(connector_id, running=False)
+            if status in _TX_RUNNING_STATUSES or status in _TX_ENDED_STATUSES:
+                self._resolve_indeterminate(
+                    connector_id,
+                    running=status in _TX_RUNNING_STATUSES,
+                    samples=[kwargs] if "timestamp" in kwargs else None,
+                )
 
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StatusNotification()
@@ -2095,7 +2449,9 @@ class ChargePoint(cp):
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
             tx_id = self._allocate_transaction_id()
+            self._release_stop_owner(connector_id)
             self._session_tokens[connector_id] = object()
+            self._reboot_ended.discard(connector_id)
             self._ended_tx.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
@@ -2154,12 +2510,536 @@ class ChargePoint(cp):
         self.hass.async_create_task(self.update(self.settings.cpid))
         return result
 
+    def _retire_pending_stop(self, key: _StopKey, waiting: bytes = b"") -> None:
+        """Keep a bounded receipt without displacing more recent stops."""
+        pending = self._pending_stops.pop(key)
+        if pending["released"]:
+            self._released_peers[key] = (pending["stopped"], pending["released"])
+        self._retired_stops[key] = waiting
+        if len(self._retired_stops) > _MAX_PENDING_STOPS:
+            oldest = next(iter(self._retired_stops))
+            del self._retired_stops[oldest]
+            self._released_peers.pop(oldest, None)
+
+    def _release_stop_owner(self, port: int, tx: int = 0) -> None:
+        """Seal only IDs no other live connector can still resolve."""
+        self._retry_evidence.pop(port, None)
+        self._final_register.pop(port, None)
+        leaving = {tx, self._active_tx.get(port), self._metric_transaction(port)}
+        for other in self._live_connectors():
+            if other != port:
+                leaving.discard(self._active_tx.get(other))
+                leaving.discard(self._metric_transaction(other))
+        for previous in leaving:
+            if previous:
+                self._seal_unowned(previous)
+
+    def _seal_unowned(self, tx: int | None) -> None:
+        """Close the retry window on a new local start or end."""
+        if tx:
+            fingerprint = _stop_key(tx, "", "")
+            for key, pending in list(self._pending_stops.items()):
+                if pending["waiting"] == fingerprint:
+                    if pending["candidates"]:
+                        pending["waiting"] = b""
+                    else:
+                        self._retire_pending_stop(key)
+            for history in (self._recent_stops, self._retired_stops):
+                for key, waiting in history.items():
+                    if waiting == fingerprint:
+                        history[key] = b""
+
+    def _remember_stop(self, key: bytes, waiting: int = 0) -> None:
+        """Bound the combined receipt and completion history."""
+        # A newly completed stop gets its full retention window.
+        self._recent_stops.pop(key, None)
+        self._recent_stops[key] = _stop_key(waiting, "", "") if waiting else b""
+        if len(self._recent_stops) > 64:
+            del self._recent_stops[next(iter(self._recent_stops))]
+
+    def _known_stop_connector(self, conn: int) -> bool:
+        """Only reserve per-port replay state within the station's known range."""
+        return 1 <= conn <= min(int(self.num_connectors or 1), _MAX_CONNECTORS)
+
+    def _remember_connector_stop(self, conn: int, key: _StopKey) -> None:
+        """Keep out-of-range stops only in the bounded shared history."""
+        if self._known_stop_connector(conn):
+            self._last_stop_by_connector[conn] = key
+
+    @staticmethod
+    def _closing_group(group):
+        """Check for a closing context within one timestamped group."""
+        return any(
+            value.get(om.context) == ReadingContext.transaction_end.value
+            for value in group.get(om.sampled_value.name, [])
+        )
+
+    def _superseded_after_boot(self, port, stamp, *, ignore=None):
+        """Apply the same post-boot evidence to delayed and direct samples."""
+        return any(
+            conn == port and fingerprint != ignore and (end is None or end >= stamp)
+            for (conn, fingerprint), end in self._closed_retries.items()
+        )
+
+    def _retry_samples(self, conn, tx, groups):
+        """Filter stale groups only for known retry targets."""
+        # After a reset, protect against context-free final values while
+        # allowing explicit activity on the charger's new clock.
+        if tx and conn in self._reboot_ended and not self._active_tx.get(conn):
+            ordered, periodic = self._ordered_retry_groups(groups, False, None, True)
+            if periodic and not any(self._closing_group(group) for group in ordered):
+                if self._superseded_after_boot(conn, periodic):
+                    return []
+                if self._ended_tx.get(conn) == tx:
+                    self._reboot_ended.discard(conn)
+                    self._ended_tx.pop(conn, None)
+            groups = ordered
+        evidence = self._retry_evidence.get(conn)
+        if not tx or (not evidence and not self._closed_retries and len(groups) < 2):
+            return groups
+        if not self._known_stop_connector(conn):
+            return groups
+        fingerprint = _stop_key(tx, "", "")
+        key = (conn, fingerprint)
+        closed = key in self._closed_retries and self._active_tx.get(conn) != tx
+        if closed:
+            if self._ended_tx.get(conn) == tx and (
+                self._active_tx.get(conn) or self._metric_transaction(conn)
+            ):
+                # A successor adopted via MeterValues owns this port now.
+                return []
+            boundary = self._closed_retries[key]
+        elif evidence and evidence[0] == fingerprint:
+            boundary = evidence[1]
+        elif len(groups) > 1 and (
+            any(
+                p["waiting"] == fingerprint
+                or conn in p["released"]
+                or conn in p["candidates"]
+                for p in self._pending_stops.values()
+            )
+            or any(
+                conn in peers and peers[conn] is self._session_tokens.get(conn)
+                for _, peers in self._released_peers.values()
+            )
+            or fingerprint in self._recent_stops.values()
+            or fingerprint in self._retired_stops.values()
+        ):
+            boundary = None
+        else:
+            return groups
+
+        result, latest = self._ordered_retry_groups(
+            groups, closed, boundary, self._ended_tx.get(conn) == tx
+        )
+
+        if (
+            closed
+            and conn in self._final_register
+            and self._ended_tx.get(conn) == tx
+            and boundary
+        ):
+            # Admit only a dated final register for the exact stopped owner.
+            # Do not let a delayed reading override a more recent final value.
+            registers = [
+                _stop_time(group["timestamp"])
+                for group in result
+                if self._has_register(group)
+            ]
+            if registers:
+                self._final_register[conn] = max(registers)
+            elif key not in self._pre_boot_retries and latest is None:
+                final = self._late_final_register(conn, groups, boundary)
+                if final:
+                    result.insert(0, final)
+
+        # A provisional report may be a real restart with a reset clock.
+        # Keep the latest dated activity per target across messages.
+        # An end wins a tie, just as in the normal ordering path.
+        if key in self._pre_boot_retries:
+            previous = self._boot_samples.get(key)
+            candidates = (
+                list(previous[2])
+                if previous and previous[0] is self._session_tokens.get(conn)
+                else []
+            )
+            candidates.extend(
+                group
+                for group in groups
+                if group not in result
+                and _stop_time(group.get("timestamp"))
+                and (
+                    self._closing_group(group)
+                    or any(
+                        s.get(om.context) == ReadingContext.sample_periodic.value
+                        for s in group.get(om.sampled_value.name, [])
+                    )
+                )
+            )
+            if candidates:
+                latest_group = max(
+                    candidates,
+                    key=lambda group: (
+                        _stop_time(group["timestamp"]) or (),
+                        self._closing_group(group),
+                    ),
+                )
+                self._boot_samples[key] = (
+                    self._session_tokens.get(conn),
+                    tx,
+                    [latest_group],
+                )
+
+        # Only an explicitly periodic reading newer than the known end
+        # can distinguish resumed activity from context-free final values.
+        if (
+            closed
+            and self._ended_tx.get(conn) == tx
+            and latest is not None
+            and not any(self._closing_group(group) for group in result)
+        ):
+            self._ended_tx.pop(conn, None)
+        return result
+
+    @staticmethod
+    def _usable_register(sample):
+        """Only a usable import register can settle a final reading."""
+        if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
+            return False
+        if sample.get(om.context) == ReadingContext.transaction_begin.value:
+            return False
+        try:
+            value = float(sample.get(om.value))
+        except (ValueError, TypeError, OverflowError):
+            return False
+        return math.isfinite(value) and value >= 0
+
+    @classmethod
+    def _has_register(cls, group):
+        return any(
+            cls._usable_register(sample)
+            for sample in group.get(om.sampled_value.name, [])
+        )
+
+    def _late_final_register(self, conn, groups, boundary):
+        """Recover only session energy, without adopting an old transaction."""
+        latest = self._final_register[conn]
+        result = None
+        for group in groups:
+            stamp = _stop_time(group.get("timestamp"))
+            if stamp is None or stamp >= boundary or (latest and stamp <= latest):
+                continue
+            values = [
+                s
+                for s in group.get(om.sampled_value.name, [])
+                if s.get(om.context) == ReadingContext.transaction_end.value
+                and self._usable_register(s)
+            ]
+            if values:
+                latest = stamp
+                result = {**group, om.sampled_value.name: values}
+        self._final_register[conn] = latest
+        return result
+
+    def _ordered_retry_groups(self, groups, closed, boundary, ended):
+        """Keep valid groups and compare closing and periodic times separately."""
+        retained = []
+        for group in groups:
+            stamp = _stop_time(group.get("timestamp"))
+            if boundary and (stamp is None or stamp < boundary):
+                continue
+            if closed and not self._closing_group(group):
+                samples = group.get(om.sampled_value.name, [])
+                final = (
+                    ended
+                    and bool(samples)
+                    and (
+                        all(om.context not in s for s in samples)
+                        or any(
+                            om.context not in s and self._usable_register(s)
+                            for s in samples
+                        )
+                    )
+                )
+                periodic = any(
+                    s.get(om.context) == ReadingContext.sample_periodic.value
+                    for s in samples
+                )
+                if not (
+                    stamp and boundary and (final or (periodic and stamp > boundary))
+                ):
+                    continue
+            retained.append((stamp, group))
+        if all(stamp for stamp, _ in retained):
+            retained.sort(
+                key=lambda pair: (pair[0] or (), self._closing_group(pair[1]))
+            )
+        latest = max(
+            (
+                stamp
+                for stamp, group in retained
+                if stamp
+                and any(
+                    sample.get(om.context) == ReadingContext.sample_periodic.value
+                    for sample in group.get(om.sampled_value.name, [])
+                )
+                and not self._closing_group(group)
+            ),
+            default=None,
+        )
+        result = [
+            group
+            for stamp, group in retained
+            if not (
+                latest and (not stamp or stamp < latest) and self._closing_group(group)
+            )
+        ]
+
+        return result, latest
+
+    def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
+        """Keep the latest charger timestamp only for potential retries."""
+        if not self._known_stop_connector(conn):
+            return
+        fingerprint = _stop_key(tx, "", "")
+        matches = [
+            p for p in self._pending_stops.values() if p["waiting"] == fingerprint
+        ]
+        if (
+            not (closing and not self._active_tx.get(conn))
+            and not matches
+            and (conn, fingerprint) not in self._closed_retries
+            and fingerprint not in self._recent_stops.values()
+            and fingerprint not in self._retired_stops.values()
+        ):
+            return
+        # A late owner must already be known before its closing report.
+        # A first sighting or a conflict must not transfer a pending meterStop.
+        exact = (
+            closing
+            and len(matches) == 1
+            and self._exact_stop_owner(tx, matches[0]["stopped"]) == conn
+        )
+        last_end = None
+        for group in groups:
+            stamp = _stop_time(group.get("timestamp"))
+            if stamp is None:
+                continue
+            if self._closing_group(group) and (last_end is None or stamp > last_end):
+                last_end = stamp
+            previous = self._retry_evidence.get(conn)
+            if not previous or previous[0] != fingerprint or stamp > previous[1]:
+                self._retry_evidence[conn] = (fingerprint, stamp)
+
+        if closing:
+            if (
+                (
+                    conn in self._reboot_ended
+                    or (conn, fingerprint) in self._pre_boot_retries
+                )
+                and self._ended_tx.get(conn) == tx
+                and last_end is None
+            ):
+                # A context-free final value is not a new stop boundary.
+                self._retry_evidence.pop(conn, None)
+                return
+            self._remember_closed_retry(conn, fingerprint, last_end)
+            if not self._active_tx.get(conn):
+                # Closing was the first sighting. Do not invent a session.
+                self._retry_evidence.pop(conn, None)
+                self._remember_settled_peer(tx)
+                for pending in matches:
+                    pending["ambiguous"] = True
+                if not any(
+                    self._active_tx.get(c) == tx or self._metric_transaction(c) == tx
+                    for c in self._live_connectors()
+                ):
+                    self._seal_unowned(tx)
+                return
+            if (
+                exact
+                and last_end is not None
+                and last_end == matches[0]["stopped"]
+                and not any(self._has_register(group) for group in groups)
+                and self._exact_stop_owner(tx, last_end) == conn
+            ):
+                self._apply_stop_energy(conn, matches[0]["meter_stop"])
+            # Settle the identified owner through the normal closing path
+            # even if it was never among the original held connectors.
+            self._tx_indeterminate.add(conn)
+        for pending in matches:
+            # Even conflicting adoptions preclude attribution by elimination.
+            # Only a later exact match can prove which owner to settle.
+            pending["ambiguous"] = True
+            self._reconcile_stop_owner(pending, tx)
+
+    def _remember_closed_retry(self, conn, fingerprint, last_end):
+        """Retain a bounded closing time per connector and transaction."""
+        key = (conn, fingerprint)
+        self._pre_boot_retries.discard(key)
+        previous = self._closed_retries.pop(key, None)
+        self._closed_retries[key] = (
+            max(previous, last_end) if previous and last_end else last_end or previous
+        )
+        if len(self._closed_retries) > _MAX_PENDING_STOPS:
+            del self._closed_retries[next(iter(self._closed_retries))]
+
+    def _reconcile_stop_owner(self, pending, tx):
+        """Reconsider provisional releases when ownership evidence changes."""
+        owner = self._exact_stop_owner(tx, pending["stopped"])
+        candidates = pending["candidates"]
+        released = pending["released"]
+        if owner is None:
+            # Revoking an attribution restores uncertainty, not the right
+            # to give its final reading to an idle peer.
+            # Never restore a hold on a replacement transaction.
+            candidates.update(
+                c
+                for c, token in released.items()
+                if self._session_tokens.get(c) is token
+                and (self._active_tx.get(c) or self._metric_transaction(c))
+            )
+            released.clear()
+            self._tx_indeterminate.update(candidates)
+        elif candidates:
+            released.update({c: self._session_tokens.get(c) for c in candidates})
+            candidates.clear()
+            held = set(self._discarded_candidates)
+            for other in self._pending_stops.values():
+                held.update(other["candidates"])
+            self._tx_indeterminate.difference_update(released.keys() - held)
+        return owner
+
+    def _exact_stop_owner(self, tx: int, stopped: _StopTime | None) -> int | None:
+        """Only complete a previously unowned receipt on unambiguous evidence."""
+        owners = [
+            conn
+            for conn in self._live_connectors()
+            if tx in (self._active_tx.get(conn), self._metric_transaction(conn))
+        ]
+        if len(owners) != 1:
+            return None
+        conn = owners[0]
+        evidence = self._retry_evidence.get(conn)
+        if not evidence or evidence[0] != _stop_key(tx, "", ""):
+            return None
+        if stopped is None or evidence[1] > stopped:
+            return None
+        if self._active_tx.get(conn) == self._metric_transaction(conn) == tx:
+            return conn
+        return None
+
+    def _remember_settled_peer(self, tx):
+        """Keep bounded evidence against fallback to another session."""
+        self._settled_peers.pop(tx, None)
+        self._settled_peers[tx] = None
+        if len(self._settled_peers) > _MAX_PENDING_STOPS:
+            del self._settled_peers[next(iter(self._settled_peers))]
+
+    def _already_settled(self, tx: int) -> bool:
+        """Prefer exact live ownership over evidence of a past session."""
+        return tx in self._settled_peers and not any(
+            tx in (self._active_tx.get(c), self._metric_transaction(c))
+            for c in self._live_connectors()
+        )
+
     @on(Action.stop_transaction)
     def on_stop_transaction(self, meter_stop, timestamp, transaction_id, **kwargs):
-        """Stop the current transaction (multi-connector)."""
+        """Acknowledge retries without repeating single-connector fallback."""
+        tx = int(transaction_id or 0)
+        key = _stop_key(tx, timestamp, meter_stop)
+        pending = self._pending_stops.get(key)
+        receipt = self._retired_stops.get(key, self._recent_stops.get(key))
+        response = call_result.StopTransaction(
+            id_tag_info={om.status: AuthorizationStatus.accepted.value}
+        )
+        if key in self._last_stop_by_connector.values():
+            # A quiet connector's own receipt must not displace another
+            # connector's still protected stop from shared history.
+            return response
+        if pending is None and receipt is None and self._already_settled(tx):
+            # A status or closing reading settled this session before the
+            # first StopTransaction. Never guess a different live connector.
+            self._remember_stop(key)
+        else:
+            if pending is None and receipt is None:
+                self._ensure_tx_store_loaded()
+                conn = self._resolve_stop_connector(tx)
+                failed = self._failed_stops.get(key)
+                token = self._session_tokens.get(conn) if conn is not None else None
+                if (
+                    failed
+                    and conn is None
+                    and failed[1] is self._session_tokens.get(failed[0])
+                    and failed[0] in self._live_connectors()
+                    and not self._matching_stop_owners(tx, self._live_connectors())
+                ):
+                    # Only the original fallback owner was present when
+                    # processing failed. A newcomer cannot inherit the stop.
+                    self._tx_indeterminate.add(failed[0])
+                    self._hold_discarded([failed[0]], _stop_time(timestamp))
+                    self._remember_stop(key)
+                    self._failed_stops.pop(key, None)
+                    self.hass.async_create_task(self.update(self.settings.cpid))
+                elif failed is None or (
+                    failed[1] is self._session_tokens.get(failed[0])
+                    and (
+                        failed[0] == conn
+                        or (
+                            conn is None
+                            and failed[0]
+                            in self._matching_stop_owners(tx, self._live_connectors())
+                        )
+                    )
+                ):
+                    try:
+                        self._apply_transaction_stop(
+                            key,
+                            tx,
+                            conn,
+                            meter_stop,
+                            kwargs.get(om.reason.name),
+                            timestamp,
+                        )
+                    except Exception:
+                        # If processing fails before a receipt is committed,
+                        # never retry against a replacement session.
+                        if conn is not None:
+                            self._failed_stops[key] = (
+                                conn,
+                                token,
+                            )
+                            if len(self._failed_stops) > _MAX_PENDING_STOPS:
+                                del self._failed_stops[next(iter(self._failed_stops))]
+                        raise
+                    self._failed_stops.pop(key, None)
+                    self.hass.async_create_task(self.update(self.settings.cpid))
+            elif pending["waiting"] if pending else receipt:
+                # A conflicting owner may have gone away since the sample.
+                conn = (
+                    self._reconcile_stop_owner(pending, tx)
+                    if pending
+                    else self._exact_stop_owner(tx, _stop_time(timestamp))
+                )
+                if conn is not None:
+                    self._apply_transaction_stop(
+                        key, tx, conn, meter_stop, kwargs.get(om.reason.name), timestamp
+                    )
+                    self.hass.async_create_task(self.update(self.settings.cpid))
+        return response
 
-        self._ensure_tx_store_loaded()
-        conn = self._resolve_stop_connector(transaction_id)
+    def _apply_transaction_stop(
+        self,
+        key: _StopKey,
+        transaction_id: int,
+        conn: int | None,
+        meter_stop,
+        reason,
+        timestamp,
+    ) -> None:
+        """Apply one new stop or hold it until ownership can be resolved."""
+        if not isinstance(reason, str) or len(reason) > 64:
+            reason = None
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
@@ -2167,17 +3047,32 @@ class ChargePoint(cp):
             # instead: its timer stops advancing and the next status report
             # from the charger settles it.
             live = self._live_connectors()
+            matches = self._matching_stop_owners(transaction_id, live)
+            if matches:
+                live = matches
             if live:
                 self._tx_indeterminate.update(live)
                 # Keep the stop's payload for whichever of them ended.
-                self._pending_stops.append(
-                    {
-                        "transaction_id": transaction_id,
-                        "meter_stop": meter_stop,
-                        "reason": kwargs.get(om.reason.name, None),
+                if len(self._pending_stops) >= _MAX_PENDING_STOPS:
+                    # Never infer a unique final reading after dropping a candidate.
+                    self._hold_discarded(live, _stop_time(timestamp))
+                else:
+                    # Duplicate live IDs are not late adoption. A later
+                    # disappearance of one owner cannot disambiguate them.
+                    unknown = transaction_id and not matches
+                    self._pending_stops[key] = {
+                        "stopped": _stop_time(timestamp),
+                        "waiting": _stop_key(transaction_id, "", "")
+                        if unknown
+                        else b"",
+                        "meter_stop": meter_stop
+                        if len(str(meter_stop)) <= 32
+                        else None,
+                        "reason": reason,
                         "candidates": set(live),
+                        "released": {},
+                        "ambiguous": False,
                     }
-                )
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s; cannot "
                     "tell which of connectors %s it ends, holding their session "
@@ -2193,29 +3088,49 @@ class ChargePoint(cp):
                     self.id,
                     transaction_id,
                 )
-            self.hass.async_create_task(self.update(self.settings.cpid))
-            return call_result.StopTransaction(
-                id_tag_info={om.status: AuthorizationStatus.accepted.value}
+            self._remember_stop(
+                key,
+                transaction_id if not live and transaction_id else 0,
             )
+            return
 
-        # Reset active transaction (global + per-connector). A stop that names
-        # this connector as a possible owner could have been a malformed
-        # duplicate of this one, so it is discarded rather than left for
-        # another connector to claim.
-        self._invalidate_pending_stops(conn, "received its own StopTransaction")
-        self._clear_transaction_state(
-            conn, transaction_id, kwargs.get(om.reason.name, None)
-        )
-        self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
-
+        # Finalize the readings while a failed attempt still has a known
+        # owner. A retry must never resolve against a different connector.
         self._zero_flow_measurands(conn)
-        self._schedule_tx_store_save()
-
-        self.hass.async_create_task(self.update(self.settings.cpid))
-        return call_result.StopTransaction(
-            id_tag_info={om.status: AuthorizationStatus.accepted.value}
+        self._apply_stop_energy(conn, meter_stop)
+        self._invalidate_pending_stops(conn, "received its own StopTransaction")
+        target = (conn, _stop_key(transaction_id, "", ""))
+        if (
+            target not in self._closed_retries
+            and self._known_stop_connector(conn)
+            and (boundary := _stop_time(timestamp)) is not None
+        ):
+            self._remember_closed_retry(conn, target[1], boundary)
+        elif target in self._closed_retries:
+            self._pre_boot_retries.discard(target)
+            previous = self._closed_retries[target]
+            # Use the same precision as the periodic samples compared here.
+            stopped = _stop_time(timestamp)
+            self._closed_retries[target] = (
+                max((stamp for stamp in (previous, stopped) if stamp), default=None)
+                if stopped
+                else None
+            )
+        direct = (
+            self._charger_reports_session_energy
+            and self._known_stop_connector(conn)
+            and self._active_tx.get(conn) == transaction_id
+            and bool(transaction_id)
         )
+        self._clear_transaction_state(conn, transaction_id, reason)
+        if direct:
+            self._final_register[conn] = None
+        # Once the owner is cleared a retry can no longer be attributed
+        # safely, even if scheduling persistence fails.
+        self._remember_stop(key)
+        self._remember_connector_stop(conn, key)
+        self.active_transaction_id = 0
+        self._schedule_tx_store_save()
 
     @on(Action.data_transfer)
     def on_data_transfer(self, vendor_id, **kwargs):

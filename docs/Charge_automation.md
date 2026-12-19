@@ -119,6 +119,38 @@ Upgrade notes:
 * After enabling or disabling the option, set each limit once. The managed profiles keep their ids (`1000`, `2000+n`, `3000+n`), so each new profile replaces the one left at the old level. There is no need for `ocpp.clear_profile`, which on 1.6 also removes custom and vendor profiles.
 * Disable the option before installing release 0.12.0 or older. Those releases fail to start a charger whose configuration has a setting they do not know. Release 0.12.1 and later ignore it. The option is stored only while it is enabled, so a charger that never used it is unaffected.
 
+### Repeated stop notifications (OCPP 1.6)
+
+If a charger retries a `StopTransaction`, Home Assistant acknowledges each
+request but applies the stop only once. This prevents a retry from clearing
+another connector's transaction or putting it on hold. The integration
+compares the transaction ID, timestamp and final meter reading as received,
+even if the OCPP message ID changes. A change to any of these three fields
+is treated as a distinct stop.
+
+If the transaction ID is initially unknown, a retry can finish an adopted
+session even when other connectors were active. Exactly one configured
+connector must match the ID and its latest dated `MeterValues` reading
+must be no later than the stop. This assumes a consistent charger clock.
+Once the evidence identifies that connector, the other connectors cannot
+inherit its final reading. If a newer reading contradicts that identification,
+the affected sessions can be put on hold again until the charger confirms
+their state. A retry never guesses from a single remaining
+connector while the stop is remembered.
+
+Each charge point remembers the last 64 distinct stops, the latest attributed
+stop per configured connector and up to 128 stops awaiting attribution.
+When pending stops are retired, up to 128 fingerprints are kept separately
+so that resolving a backlog cannot displace newer receipts. The last 128
+transaction IDs settled by status or closing readings also guard against
+a delayed first stop being assigned to a different connector.
+Up to 128 closed connector and transaction pairs retain timing evidence
+for retries. A requested boot report preserves it. An unsolicited boot
+report clears this timing evidence.
+On overflow, ambiguous final readings are discarded. A stop outside this
+history can be handled as new. Reloading the integration or restarting Home Assistant clears
+the history.
+
 ### Session Current Limit as a default profile
 
 Some chargers refuse both the station-wide `ChargePointMaxProfile` and a transaction-bound `TxProfile`, but accept a `TxDefaultProfile` on the connector and apply it to the running transaction too (#2158: Timxon A0, ABB Terra AC, Morek MEV11). Those three reject profiles at their reported maximum stack level, so try the [stack level option](#charging-profile-stack-level) first. For chargers that still need it, enable **Send Session Current Limit as a default profile** in the charge point's options. The option changes only how `Session Current Limit` works:

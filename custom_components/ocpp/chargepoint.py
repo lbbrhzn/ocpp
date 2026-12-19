@@ -599,7 +599,7 @@ class ChargePoint(cp):
             # stop setup
             _LOGGER.debug("New measurand notification failed: %r", ex)
 
-    async def trigger_boot_notification(self):
+    async def trigger_boot_notification(self) -> bool | None:
         """Trigger a boot notification."""
         pass
 
@@ -1277,9 +1277,13 @@ class ChargePoint(cp):
     def _register_boot_notification(self):
         self.charger_generation += 1
         if self.triggered_boot_notification is False:
-            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
-            if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+            self._notify_reboot()
+
+    def _notify_reboot(self):
+        """Apply unsolicited boot effects without advancing generation twice."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True
