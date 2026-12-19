@@ -637,7 +637,12 @@ class ChargePoint(cp):
 
         def newer(stopped):
             return samples is None or (
-                latest is not None and (stopped is None or latest > stopped)
+                latest is not None
+                and (
+                    stopped is None
+                    or latest > stopped
+                    or (not running and latest == stopped)
+                )
             )
 
         confirmed = self._confirm_candidates(connector_id, running, newer)

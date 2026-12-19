@@ -649,3 +649,17 @@ async def test_requested_boot_is_consumed(hass):
     cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
     await hass.async_block_till_done()
     assert not cp._closed_retries
+
+
+@pytest.mark.parametrize("status", ["Charging", "Available"])
+async def test_same_second_status(hass, status):
+    """Idle can coincide with a stop. Continued charging must postdate it."""
+    cp = await pending(hass)
+    cp.on_status_notification(1, "NoError", status, timestamp=STOP)
+    await hass.async_block_till_done()
+    if status == "Available":
+        assert not cp._active_tx[1]
+        assert cp._metrics[(1, Session.session_energy)].value == 4
+        assert cp._tx_indeterminate == {2}
+    else:
+        assert cp._tx_indeterminate == {1, 2}
