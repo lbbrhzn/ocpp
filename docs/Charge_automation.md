@@ -144,6 +144,9 @@ When pending stops are retired, up to 128 fingerprints are kept separately
 so that resolving a backlog cannot displace newer receipts. The last 128
 transaction IDs settled by status or closing readings also guard against
 a delayed first stop being assigned to a different connector.
+Up to 128 closed connector and transaction pairs retain timing evidence
+for retries. A requested boot report preserves it. An unsolicited boot
+report clears this timing evidence.
 On overflow, ambiguous final readings are discarded. A stop outside this
 history can be handled as new. Reloading the integration or restarting Home Assistant clears
 the history.

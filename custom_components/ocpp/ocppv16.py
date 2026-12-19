@@ -1988,8 +1988,8 @@ class ChargePoint(cp):
             for sampled_value in bucket.get(om.sampled_value.name, [])
         )
 
-        if not tx_end_context and self._delayed_retry_sample(
-            connector_id, transaction_id, meter_value
+        if self._delayed_retry_sample(
+            connector_id, transaction_id, meter_value, tx_end_context
         ):
             return call_result.MeterValues()
 
@@ -2218,7 +2218,8 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
-        self._closed_retries.clear()
+        if not self.triggered_boot_notification:
+            self._closed_retries.clear()
         self._register_boot_notification()
         return resp
 
@@ -2419,7 +2420,7 @@ class ChargePoint(cp):
         if self._known_stop_connector(conn):
             self._last_stop_by_connector[conn] = key
 
-    def _delayed_retry_sample(self, conn, tx, groups):
+    def _delayed_retry_sample(self, conn, tx, groups, closing):
         """Ignore old periodic samples only for a known closed retry target."""
         if not self._closed_retries or not tx:
             return False
@@ -2427,12 +2428,19 @@ class ChargePoint(cp):
         if key not in self._closed_retries or self._active_tx.get(conn) == tx:
             return False
         closed = self._closed_retries[key]
-        return not any(
-            closed
-            and (stamp := _stop_time(group.get("timestamp"), reading=True))
-            and stamp > closed
-            for group in groups
+        latest = max(
+            (
+                stamp
+                for group in groups
+                if (stamp := _stop_time(group.get("timestamp"), reading=True))
+            ),
+            default=None,
         )
+        if closing:
+            if latest and (not closed or latest > closed):
+                self._closed_retries[key] = latest
+            return False
+        return not (closed and latest and latest > closed)
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""

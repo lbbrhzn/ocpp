@@ -616,3 +616,20 @@ async def test_closed_retries_are_bounded(hass, monkeypatch):
     cp.on_meter_values(**data)
     await hass.async_block_till_done()
     assert cp._active_tx[1] == 4244
+
+
+@pytest.mark.parametrize("boot", [False, True])
+async def test_closed_retry_refresh(hass, boot):
+    """Triggered boot reports preserve the latest closing timestamp."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1
+    sample(cp, 3, 16, closing=True)
+    if boot:
+        cp.triggered_boot_notification = True
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    else:
+        sample(cp, 3, 18, closing=True)
+    sample(cp, 3, 14 if boot else 17)
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(3)
+    assert cp._metrics[(3, Session.session_energy)].value == 8
