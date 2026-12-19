@@ -1,5 +1,6 @@
 """Late stop ownership, changing evidence and replay protection."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -663,3 +664,30 @@ async def test_same_second_status(hass, status):
         assert cp._tx_indeterminate == {2}
     else:
         assert cp._tx_indeterminate == {1, 2}
+
+
+@pytest.mark.parametrize("response", ["early", "Rejected", "timeout"])
+async def test_boot_request_order(hass, response):
+    """The charger may report boot before the trigger caller resumes."""
+    cp = await pending(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 3, 16, closing=True)
+
+    async def reply(request):
+        if response == "timeout":
+            raise TimeoutError
+        if response == "early":
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+            return SimpleNamespace(status="Accepted")
+        return SimpleNamespace(status=response)
+
+    cp.call = reply
+    if response == "timeout":
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert await cp.trigger_boot_notification() == (response == "early")
+    await hass.async_block_till_done()
+    assert cp._closed_retries
+    assert not cp.triggered_boot_notification

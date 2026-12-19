@@ -1021,14 +1021,18 @@ class ChargePoint(cp):
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
-            self.triggered_boot_notification = True
-            return True
-        else:
-            self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+        # The inbound notification can run before the call resumes.
+        self.triggered_boot_notification = True
+        accepted = False
+        try:
+            resp = await self.call(req)
+            accepted = resp.status == TriggerMessageStatus.accepted
+            if not accepted:
+                _LOGGER.warning("Failed with response: %s", resp.status)
+            return accepted
+        finally:
+            if not accepted:
+                self.triggered_boot_notification = False
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
