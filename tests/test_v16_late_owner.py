@@ -1357,7 +1357,134 @@ async def test_failed_fallback_with_new_peer(hass):
     ):
         cp.on_stop_transaction(5000, STOP, 4242)
     second = cp.on_start_transaction(2, "B", 1000).transaction_id
+    await hass.async_block_till_done()
+    cp.update = AsyncMock()
     cp.on_stop_transaction(5000, STOP, 4242)
+    await hass.async_block_till_done()
+    cp.update.assert_awaited_once()
     assert cp._tx_indeterminate == {1}
     assert first in cp._unsafe_transaction_ids()
     assert cp._stop_owner(second, allow_legacy=False) == 2
+    cp.on_stop_transaction(6000, STOP, second)
+    assert cp._active_tx[1] == first
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._active_tx[1] == first
+    assert cp._tx_indeterminate == {1}
+    cp.on_status_notification(
+        1, "NoError", "Charging", timestamp="2026-12-18T07:16:00Z"
+    )
+    assert not cp._tx_indeterminate
+    cp.on_stop_transaction(5000, STOP, 4242)
+    assert cp._active_tx[1] == first
+
+
+async def test_live_peer_during_discovery(hass):
+    """The discovery count can lag behind sessions already in use."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "A", 1000).transaction_id
+    second = cp.on_start_transaction(2, "B", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, 4242)
+    cp.on_stop_transaction(6000, STOP, first)
+    data = _meter_values(second)
+    data["connector_id"] = 2
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**data)
+    assert cp._tx_indeterminate == {2}
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:16:00Z"
+    cp.on_meter_values(**data)
+    assert not cp._tx_indeterminate
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-18T07:14:00Z", "bad", STOP])
+async def test_held_closing_time(hass, stamp):
+    """A newer unrelated sample cannot date a closing reading."""
+    cp = await pending(hass)
+    data = _meter_values(cp._active_tx[1], context="Transaction.End")
+    data["meter_value"][0]["timestamp"] = stamp
+    cp.on_meter_values(**data)
+    assert bool(cp._active_tx[1]) == (stamp != STOP)
+    assert (1 in cp._tx_indeterminate) == (stamp != STOP)
+
+
+async def test_mixed_final_energy(hass):
+    """Trigger voltage must not hide a context-free final register."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    cp.on_stop_transaction(5000, STOP, tx)
+    data = _meter_values(tx, value="9000")
+    group = data["meter_value"][0]
+    group["timestamp"] = "2026-12-18T07:16:00Z"
+    del group["sampled_value"][0]["context"]
+    group["sampled_value"].append(
+        {"context": "Trigger", "measurand": "Voltage", "value": "231", "unit": "V"}
+    )
+    cp.on_meter_values(**data)
+    assert cp._metrics[(1, Session.session_energy)].value == 8
+    assert not cp._active_tx.get(1)
+
+
+async def test_boot_end_orders_other_ids(hass):
+    """An end on the new clock bounds older updates under different IDs."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 1, 12)
+    cp.on_stop_transaction(5000, STOP, 4242)
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    sample(cp, 1, 14, closing=True)
+    data = _meter_values(555)
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:13:00Z"
+    cp.on_meter_values(**data)
+    assert not cp._active_tx.get(1)
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:16:00Z"
+    cp.on_meter_values(**data)
+    assert cp._active_tx[1] == 555
+
+
+@pytest.mark.parametrize("response", ["Rejected", "Accepted"])
+async def test_boot_outlives_transport(hass, response):
+    """A replacement connection may stay silent after an early report."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    sample(cp, 1, 12)
+    cp.on_stop_transaction(5000, STOP, 4242)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp._reset_protocol_generation_state()
+        return SimpleNamespace(status=response)
+
+    cp.call = reply
+    await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp.notify_ha.await_count == int(response == "Rejected")
+    assert (1 in cp._reboot_ended) == (response == "Rejected")
+    assert not cp.triggered_boot_notification
+
+
+async def test_delayed_session_register(hass):
+    """Report the final session energy without relaxing the stop boundary."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    data = _meter_values(tx, value="1000")
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:10:00Z"
+    cp.on_meter_values(**data)
+    assert cp._charger_reports_session_energy
+    cp.on_stop_transaction(5000, STOP, tx)
+    closing = _meter_values(tx, context="Transaction.End", value="4000")
+    closing["meter_value"][0]["timestamp"] = "2026-12-18T07:13:00Z"
+    cp.on_meter_values(**closing)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    data["meter_value"][0]["timestamp"] = "2026-12-18T07:14:00Z"
+    cp.on_meter_values(**data)
+    assert not cp._active_tx.get(1)
+    closing["meter_value"][0]["timestamp"] = "2026-12-18T07:12:00Z"
+    closing["meter_value"][0]["sampled_value"][0]["value"] = "2000"
+    cp.on_meter_values(**closing)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
