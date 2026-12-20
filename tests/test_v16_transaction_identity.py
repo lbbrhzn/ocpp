@@ -187,7 +187,7 @@ async def test_running_session_is_persisted_for_a_restart(
     tx = cp.on_start_transaction(1, "tag", 0).transaction_id
     assert cp._tx_store_snapshot() == {
         "last_tx_id": tx,
-        "connectors": {"1": {"tx_id": tx, "started_at": NOW}},
+        "connectors": {"1": {"tx_id": tx, "started_at": NOW, "start_confirmed": True}},
     }
     # Nothing is written synchronously from the handler.
     assert key not in hass_storage
@@ -352,7 +352,9 @@ async def test_adopted_transaction_matching_the_persisted_one_keeps_its_start(
         "key": key,
         "data": {
             "last_tx_id": 4242,
-            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
+            "connectors": {
+                "1": {"tx_id": 4242, "started_at": NOW - 1800, "start_confirmed": True}
+            },
         },
     }
     cp = _mk_cp(hass, entry=entry)
@@ -476,7 +478,9 @@ async def test_a_store_that_loads_late_still_corrects_an_estimated_start(
         "key": key,
         "data": {
             "last_tx_id": 4242,
-            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
+            "connectors": {
+                "1": {"tx_id": 4242, "started_at": NOW - 1800, "start_confirmed": True}
+            },
         },
     }
     cp = _mk_cp(hass, entry=entry)
@@ -497,6 +501,7 @@ async def test_a_store_that_loads_late_still_corrects_an_estimated_start(
     }
 
     await cp._tx_store_load
+    assert cp._metrics[(1, csess.session_time)].value == 30
     frozen_time["now"] = NOW + 60
     cp.on_meter_values(**_meter_values(4242))
     await hass.async_block_till_done()
@@ -1128,6 +1133,10 @@ async def test_malformed_connector_records_are_skipped(hass, hass_storage, froze
             "connectors": {
                 "x": {"tx_id": 1, "started_at": 1.0},
                 "2": {"tx_id": "abc", "started_at": 1.0},
+                "4": {"tx_id": 705.2, "started_at": 1.0},
+                "5": {"tx_id": 699, "started_at": 10**400},
+                "6": None,
+                "7": {"tx_id": 699, "started_at": True},
                 "3": {"tx_id": 9},
                 "1": {"tx_id": 700, "started_at": NOW - 60},
             },
@@ -1136,7 +1145,7 @@ async def test_malformed_connector_records_are_skipped(hass, hass_storage, froze
     cp = _mk_cp(hass, entry=entry)
     await _settle(hass, cp)
 
-    assert cp._persisted_tx == {1: (700, NOW - 60)}
+    assert cp._persisted_tx == {1: (700, NOW - 60, True)}
     assert cp._last_tx_id == 700
 
 

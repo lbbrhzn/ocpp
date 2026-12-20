@@ -430,7 +430,7 @@ async def test_late_start_revalidates_cache(meter, second):
     groups = [_group(f"2025-01-01T00:00:0{i}Z") for i in range(2)]
     cp.on_meter_values(1, groups, transaction_id=71)
     cp.on_start_transaction(2, "tag", 0)
-    assert "1" not in cp._tx_store_snapshot()["connectors"]
+    assert cp._tx_store_snapshot()["connectors"]["1"]["start_confirmed"] is False
     assert len((await read(conn_id=1))["meter_values"]) == 2
     cp._tx_store.async_load = AsyncMock(
         return_value={
@@ -438,6 +438,7 @@ async def test_late_start_revalidates_cache(meter, second):
                 "1": {
                     "tx_id": 71,
                     "started_at": 1735689610,
+                    "start_confirmed": True,
                     "charger_started_at": 1735689600.0 + second,
                 }
             }
@@ -459,3 +460,73 @@ async def test_unusable_source_start(meter, stamp):
     assert (await read())["transaction_started_at"] == datetime.fromtimestamp(
         cp._tx_started_at[1], UTC
     ).isoformat()
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_unmarked_start_is_not_a_sample_cutoff(hass, meter, late):
+    """Legacy first sightings preserve duration without excluding earlier samples."""
+    cp, read = meter
+    cp._tx_store.async_load = AsyncMock(
+        return_value={"connectors": {"1": {"tx_id": 71, "started_at": 1735689610}}}
+    )
+    if not late:
+        await cp._async_load_tx_store()
+    cp.on_meter_values(1, [_group("2025-01-01T00:00:00Z")], transaction_id=71)
+    if late:
+        await cp._async_load_tx_store()
+    result = await read(conn_id=1)
+    assert result["transaction_started_at"] is None
+    assert result["status"] == "available"
+    assert cp._tx_started_at[1] == 1735689610
+    assert cp._tx_store_snapshot()["connectors"]["1"]["start_confirmed"] is False
+    assert cp._last_tx_id >= 71
+
+    again = _mk_cp(hass)
+    await _settle(hass, again)
+    again._tx_store.async_load = AsyncMock(return_value=cp._tx_store_snapshot())
+    await again._async_load_tx_store()
+    again.on_meter_values(1, [_group("2025-01-01T00:00:00Z")], transaction_id=71)
+    assert again._tx_started_at[1] == 1735689610
+    assert again._meter_session_start(1) is None
+    await hass.async_block_till_done()
+
+
+async def test_restored_hint_survives_peer_write(meter):
+    """A retained hint is not a live owner and expires on a stop."""
+    cp, _ = meter
+    cp._restore_session_start(1, {"tx_id": 71, "started_at": 1735689610})
+    cp.on_start_transaction(2, "tag", 0)
+    assert cp._tx_store_snapshot()["connectors"]["1"]["started_at"] == 1735689610
+    assert not cp._active_tx.get(1)
+    cp.on_meter_values(1, [_group("2025-01-01T00:00:00Z")], transaction_id=71)
+    cp.on_stop_transaction(1000, "2025-01-01T00:01:00Z", 71)
+    assert "1" not in cp._tx_store_snapshot()["connectors"]
+    cp._restore_session_start(1, {"tx_id": 71, "started_at": 1735689610})
+    assert 1 not in cp._persisted_tx
+
+
+async def test_late_load_keeps_held_time_frozen(meter):
+    """The persisted start can change while a held timer remains frozen."""
+    cp, _ = meter
+    cp.on_meter_values(1, [_group("2025-01-01T00:00:00Z")], transaction_id=71)
+    cp.on_start_transaction(2, "tag", 0)
+    cp.on_stop_transaction(1000, "2025-01-01T00:01:00Z", 999)
+    assert 1 in cp._tx_indeterminate
+    cp._restore_session_start(1, {"tx_id": 71, "started_at": 1735689610})
+    assert cp._metrics[(1, "Time.Session")].value == 0
+    assert cp._tx_started_at[1] == 1735689610
+
+
+async def test_restored_start_requires_matching_transaction(meter):
+    """Neither an invalid owner nor a different active ID can supply the start."""
+    cp, _ = meter
+    cp.on_meter_values(1, [_group("2025-01-01T00:00:00Z")], transaction_id=71)
+    before = cp._tx_started_at[1]
+    row = {"tx_id": 72, "started_at": 1735689610, "start_confirmed": True}
+    cp._restore_session_start(0, row)
+    cp._restore_session_start(2, {**row, "tx_id": 0})
+    assert not cp._persisted_tx
+    cp._restore_session_start(1, row)
+    assert cp._tx_started_at[1] == before
+    assert cp._meter_session_start(1) is None
+    assert cp._tx_store_snapshot()["connectors"]["1"]["tx_id"] == 71

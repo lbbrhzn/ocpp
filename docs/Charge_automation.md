@@ -219,6 +219,8 @@ The transaction ID is a string for both protocols. Compare the opaque
 `session_key` for equality only. It can be available before the first
 measurement and changes on a new session, reconnect or reboot. Unknown
 fields are null. In particular, an estimated start is reported as null.
+This includes starts restored from older versions that did not distinguish
+observed starts from estimates. They still contribute to session duration.
 Without measurements, `meter_values` is empty and `received_at` is null.
 
 `connection_open` reports the websocket state at read time. `start_observed`
