@@ -49,7 +49,7 @@ def cp_v16():
     cp._attr_supported_features = prof.SMART  # can be overridden in tests
     cp._ocpp_version = "1.6"
     cp.active_transaction_id = 0
-    cp._limit_checks = {}
+    cp._send_checks = {}
     cp._connection = object()
     cp._reconnect_token = None
     cp.status = "ok"

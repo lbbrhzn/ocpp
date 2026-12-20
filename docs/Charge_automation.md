@@ -74,6 +74,7 @@ data:
   duration: 60
 ```
 
+* On OCPP 1.6, a remote start waiting to be sent fails if the charger reconnects, announces a new boot or becomes unavailable. Check the current charger state before requesting another start. This also applies to the Charge Control switch.
 * Identify the charger with `devid`. The connector defaults to 1. Without either limit the action sends a plain remote start.
 * Supply at most one positive limit, in whole watts or amps with up to one decimal place. The integration uses the same [unit conversion](#what-ocppset_charge_rate-does-with-limit_amps) as managed limits.
 * A limit requires Smart Charging. Its optional `duration` is a positive whole number of seconds from transaction start. **Charging can continue at a higher rate after expiry.** Keep an independent station ceiling where needed.
@@ -157,6 +158,16 @@ If the fallback ever ran on your charger, because the station profile was refuse
 ```
 
 It remains the right tool for an occasional limit change, and it handles the details below for you. A hand-written `TxProfile` gives session scope, but OCPP does **not** guarantee that a charger keeps it out of non-volatile storage. Confirm the charger's behaviour before updating any profile frequently.
+
+### Remote stops in the OCPP 1.6 queue
+
+A remote stop can wait behind another request. Immediately before sending,
+the integration checks that the original connection and transaction still
+belong to the selected connector. If that check fails, Home Assistant reports
+an error and no stop is sent. A global stop never switches to a different
+transaction while waiting. A pause or a new meter reading alone does not
+invalidate the stop. With only a station-wide transaction ID and no connector
+evidence, a stop requires a single-connector station.
 
 ### Read the composite schedule
 

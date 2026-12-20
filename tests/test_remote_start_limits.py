@@ -1,5 +1,6 @@
 """Exercise remote starts from the HA action to the OCPP wire."""
 
+import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from custom_components.ocpp.ocppv16 import ChargePoint as V16
 from custom_components.ocpp.ocppv201 import ChargePoint as V201
 
 from .const import MOCK_CONFIG_DATA
+from .test_v16_transaction_identity import _meter_values
 
 
 @pytest.fixture
@@ -211,3 +213,111 @@ async def test_zero_after_conversion(station):
     with pytest.raises(HomeAssistantError, match="after unit conversion"):
         await start(limit_watts=1)
     assert not frames
+
+
+def _watch_send_queue(cp):
+    """Signal when a start is waiting for the real send lock."""
+    waiting = asyncio.Event()
+
+    class Queue(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    cp._call_lock = Queue()
+    return waiting
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["socket", "reconnect", "boot", "offline", "cancel"])
+async def test_stale_remote_start(station, limit, change):
+    """Never carry an unsent start over to a different charger connection."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            if change == "socket":
+                cp._connection = SimpleNamespace(**vars(cp._connection))
+            elif change == "reconnect":
+                cp._reconnect_token = object()
+            elif change == "boot":
+                cp.charger_generation += 1
+            elif change == "offline":
+                cp.status = "unavailable"
+            else:
+                pending.cancel()
+        if change == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+                await pending
+    assert not frames
+    assert not cp._send_checks
+
+
+@pytest.mark.parametrize("change", ["connection", "session", "meter"])
+async def test_reconnect_during_start_profile(station, monkeypatch, change):
+    """Capture the connection before querying the supported units."""
+    cp, start, frames = station()
+    resolve = cp._resolve_charge_rate
+
+    async def reconnect(*args):
+        rate = await resolve(*args)
+        if change == "connection":
+            cp._connection = SimpleNamespace(**vars(cp._connection))
+        elif change == "meter":
+            cp.on_meter_values(**_meter_values(42))
+            assert cp.session_transaction_id(1) == "42"
+        else:
+            tx = cp.on_start_transaction(1, "test", 0).transaction_id
+            cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+        return rate
+
+    monkeypatch.setattr(cp, "_resolve_charge_rate", reconnect)
+    with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+        await start(limit_watts=6900)
+    assert not frames
+    assert not cp._send_checks
+    if change == "meter":
+        cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", 42)
+    await start()
+    assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+
+
+@pytest.mark.parametrize("port", [1, 2])
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["complete", "meter", "untagged"])
+async def test_intervening_session(station, port, limit, change):
+    """Only session changes on the requested connector invalidate a start."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            if change == "complete":
+                tx = cp.on_start_transaction(port, "test", 0).transaction_id
+                cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+            else:
+                data = _meter_values(42)
+                data["connector_id"] = port
+                if change == "untagged":
+                    del data["transaction_id"]
+                cp.on_meter_values(**data)
+                assert cp.session_transaction_id(port) == (
+                    "42" if change == "meter" else None
+                )
+        if port == 1 and change != "untagged":
+            with pytest.raises(HomeAssistantError, match="session changed"):
+                await pending
+            assert not frames
+        else:
+            assert await pending
+            assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+    assert not cp._send_checks
