@@ -4459,6 +4459,7 @@ async def test_session_energy_mode_kept_while_another_connector_runs(
     detects the mode. A StartTransaction on connector 2 while connector 1 is
     still charging must not clear it, or connector 1's next sample, now above
     its meter_start, would be derived as EAIR - meter_start.
+    Connector 2 reports a cumulative register and must not inherit that mode.
     """
     cs = setup_config_entry
     async with websockets.connect(
@@ -4495,7 +4496,10 @@ async def test_session_energy_mode_kept_while_another_connector_runs(
                 f"connector 1 lost the mode when connector 2 started: {session(1)}"
             )
             assert await client.call(_eair_sample(2, tx2, 21000)) is not None
-            assert session(2) == pytest.approx(21.0, rel=1e-6)
+            assert session(2) == pytest.approx(1.0, rel=1e-6)
+            assert await client.call(_eair_sample(1, tx1, 5300)) is not None
+            assert session(1) == pytest.approx(5.3, rel=1e-6)
+            assert session(2) == pytest.approx(1.0, rel=1e-6)
 
         finally:
             task.cancel()
