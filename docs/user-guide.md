@@ -3,13 +3,8 @@ User guide
 
 ## Installing the OCPP Integration
 
-Follow the steps listed in [README.md](https://github.com/lbbrhzn/ocpp/blob/main/README.md) to get started.  Below are some additional notes which may save you some time.
-
-## Installing HACS (Home Assistant Community Store)
-
-Installation of the HACS integration is a pre-requisite before you can install OCPP.  However, it's worth noting that HACS brings a lot of baggage along with it, which is annoying, but this is the price to pay for using a 3rd party repository installer such as HACS.  Having said that, once it's up and running, HACS stays out of the way unless you need to `Redownload` or `Remove` OCPP.
-
-The 'baggage' referred to above, is every single repository available through HACS.  As you can imagine, this adds up to a huge amount of data being downloaded from the Github servers, and they get upset about it, displaying `Rate Limit` error messages.  You will see these error messages whenever you install HACS, but don't worry, the rate limit will reset after a few hours and HACS will be installed.  It's worth remembering never to remove HACS unless there is no other way to achieve whatever it is you're wanting to do.  Each time you reinstall, you'll be in for a wait of several hours so it's best avoided unless there is no other alternative.
+Follow the [installation guide](installation.md) to install OCPP and connect your charger.
+The sections below explain the configuration options in more detail.
 
 ## Configuring the Central System
 
