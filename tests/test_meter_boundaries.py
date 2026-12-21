@@ -1,6 +1,9 @@
 """Regression tests for transaction event and sample boundaries."""
 
 from unittest.mock import AsyncMock, patch
+
+import pytest
+from websockets.protocol import State
 from .test_transaction_meter_ordering import _station, _event, _mk_cp, InventoryReport
 from custom_components.ocpp.transaction_meter import _sample
 
@@ -424,3 +427,65 @@ def test_malformed_measurand_is_not_energy():
     """Reject invalid measurand types before interpreting unit defaults."""
     assert _sample({"value": 5})["unit"] == "Wh"
     assert _sample({"value": 5, "measurand": None}) is None
+
+
+@pytest.mark.parametrize("state", ["SuspendedEV", "SuspendedEVSE"])
+@pytest.mark.parametrize(
+    "replayed", ["2025-01-01T00:00:00Z", "2025-01-01T00:00:01Z"], ids=["older", "equal"]
+)
+async def test_evicted_offline_pause(hass, state, replayed):
+    """Reject the paused sample on resume but accept a later observation."""
+    cp = _pending(hass)
+    cp._connection.state = State.OPEN
+    with patch("custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 1):
+        _event(cp, "A", 0, 1, state=state, offline=True)
+        _custom(cp, 1, [])
+    _settle(cp)
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:03Z",
+        "MeterValuePeriodic",
+        2,
+        {"transaction_id": "A", "charging_state": "Charging"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[{"timestamp": replayed, "sampled_value": [{"value": 101}]}],
+    )
+    result = cp.get_transaction_meter_values(1)
+    assert result["connection_open"]
+    assert result["status"] == "no_matching_sample"
+    assert result["meter_values"] == []
+    fresh = "2025-01-01T00:00:01.001Z"
+    cp.on_transaction_event(
+        "Updated",
+        "2025-01-01T00:00:04Z",
+        "MeterValuePeriodic",
+        3,
+        {"transaction_id": "A", "charging_state": "Charging"},
+        evse={"id": 1, "connector_id": 1},
+        meter_value=[{"timestamp": fresh, "sampled_value": [{"value": 102}]}],
+    )
+    resumed = cp.get_transaction_meter_values(1)
+    assert resumed["status"] == "available"
+    assert resumed["transaction_id"] == "A"
+    assert resumed["connector_id"] == 1
+    [group] = resumed["meter_values"]
+    assert group["timestamp"] == fresh
+    assert group["sampled_value"][0]["value"] == 102
+
+
+@pytest.mark.parametrize("seq,state", [(0, "SuspendedEV"), (1, "Charging")])
+async def test_evicted_history_cannot_mask_live_sample(hass, seq, state):
+    """Neither an old sequence nor offline charging can advance a pause cutoff."""
+    cp = _pending(hass)
+    with patch("custom_components.ocpp.ocppv201._MAX_PENDING_TRANSACTION_EVENTS", 1):
+        _event(cp, "A", 0, 1, state="SuspendedEV", offline=True)
+        _event(cp, "A", seq, 5, state=state, offline=True)
+        _custom(cp, 2, [])
+    _settle(cp)
+    _event(cp, "A", 3, 3, state="Charging")
+    result = cp.get_transaction_meter_values(1)
+    assert result["status"] == "available"
+    assert result["transaction_id"] == "A"
+    [group] = result["meter_values"]
+    assert group["timestamp"] == "2025-01-01T00:00:03Z"
+    assert group["sampled_value"][0]["value"] == 103

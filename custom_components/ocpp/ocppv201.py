@@ -494,7 +494,18 @@ class ChargePoint(cp):
     def _remember_evicted(self, tx, seq, kind, info, data, timestamp, trigger):
         """Keep the measurement cutoff when dropping a buffered pause."""
         unseen = tx not in self._tx_event_state and tx not in self._deferred_events
-        if not self._remember_unmapped(tx, seq, kind, info, data.get("offline", False)):
+        if data.get("offline"):
+            # A historical pause fences its samples without changing live
+            # connector state, claiming a start or clearing a fault.
+            if not self._advance_transaction_event(tx, seq, kind, mapped=False):
+                return
+            if info.get("charging_state") in (
+                ChargingStateEnumType.suspended_ev,
+                ChargingStateEnumType.suspended_evse,
+            ):
+                self._remember_pause_cutoff(tx, data)
+            return
+        if not self._remember_unmapped(tx, seq, kind, info, False):
             return
         record = self._tx_event_state.get(tx) or self._deferred_events[tx]
         address = data.get("evse") or {}
@@ -515,8 +526,12 @@ class ChargePoint(cp):
                 (address["id"], address.get("connector_id")),
                 self._status_position + data["_status_count"],
             )
-        if record.get("state") in (None, ChargingStateEnumType.charging):
-            return
+        if record.get("state") not in (None, ChargingStateEnumType.charging):
+            self._remember_pause_cutoff(tx, data)
+
+    def _remember_pause_cutoff(self, tx, data):
+        """Keep only the latest timestamp for the addressed paused outlet."""
+        record = self._tx_event_state.get(tx) or self._deferred_events[tx]
         if not (data.get("evse") or {}).get("id") or not isinstance(
             data.get("meter_value"), list
         ):
