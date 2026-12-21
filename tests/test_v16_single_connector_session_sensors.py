@@ -516,3 +516,22 @@ async def test_a_late_stop_does_not_bring_back_an_earlier_meter_start(
 
     assert cp._metrics[(1, csess.meter_start)].value == 200.0
     assert cp._metrics[(1, csess.session_energy)].value == 5.0
+
+
+@pytest.mark.parametrize(
+    ("value", "unit"),
+    [(None, "kWh"), (START_WH, "Wh"), ("unknown", "kWh"), (float("nan"), "kWh")],
+)
+async def test_an_unusable_meter_start_is_not_persisted(hass, frozen_time, value, unit):
+    """The session is still stored, only without the meter start."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", START_WH).transaction_id
+    cp._metrics[(1, csess.meter_start)].value = value
+    cp._metrics[(1, csess.meter_start)].unit = unit
+    await hass.async_block_till_done()
+
+    assert cp._tx_store_snapshot()["connectors"]["1"] == {
+        "tx_id": tx,
+        "started_at": NOW,
+    }
