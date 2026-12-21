@@ -259,6 +259,7 @@ class ChargePoint(cp):
         self._boot_registers: dict[
             tuple[int, bytes], tuple[object | None, int, list]
         ] = {}
+        self._failed_boot_samples: dict[int, tuple[object | None, int, int, list]] = {}
         self._pre_boot_retries: set[tuple[int, bytes]] = set()
         self._boot_lock = asyncio.Lock()
         self._boot_pending = False
@@ -484,6 +485,7 @@ class ChargePoint(cp):
         self._report_transaction_end(connector_id, transaction_id)
         self._release_stop_owner(connector_id, transaction_id)
         self._discarded_candidates.pop(connector_id, None)
+        self._failed_boot_samples.pop(connector_id, None)
         self._session_tokens[connector_id] = object()
         self._reboot_ended.discard(connector_id)
         self._ended_tx[connector_id] = int(transaction_id or 0)
@@ -493,6 +495,33 @@ class ChargePoint(cp):
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
         self._metrics[(connector_id, cstat.stop_reason)].value = stop_reason
+
+    def _process_session_samples(self, port, values, matches, stopped):
+        """Scope the shared synchronous parser's energy mode to this session."""
+        previous = self._charger_reports_session_energy
+        try:
+            self._charger_reports_session_energy = (
+                port in self._final_register if stopped else self._direct_meter(port)
+            )
+            self.process_measurands(values, matches, port)
+            if (
+                matches
+                and self._active_tx.get(port)
+                and self._charger_reports_session_energy
+            ):
+                self._direct_energy.add(port)
+        finally:
+            if stopped or not matches:
+                self._charger_reports_session_energy = previous
+
+    def _record_final_register(self, port, groups):
+        """Only advance the cutoff after the parser accepted the register."""
+        for group in groups:
+            if self._has_final_total(group):
+                stamp = _stop_time(group.get("timestamp"))
+                previous = self._final_register[port]
+                if stamp and (not previous or stamp > previous):
+                    self._final_register[port] = stamp
 
     def _reset_meter_mode(self, connector_id):
         """Forget the previous session when adopting a new transaction."""
@@ -1128,7 +1157,8 @@ class ChargePoint(cp):
                                 self._closed_retries.pop(key, None)
                                 if ended and key[1] == _stop_key(ended, "", ""):
                                     self._reboot_ended.add(port)
-                                    self._final_register.pop(port, None)
+                                    if port in self._final_register:
+                                        self._final_register[port] = None
                             if saved and saved[0] is self._session_tokens.get(port):
                                 _, tx, groups = saved
                                 group = groups[0]
@@ -1136,6 +1166,25 @@ class ChargePoint(cp):
                                     _stop_time(group["timestamp"]),
                                     self._closing_group(group),
                                 )
+                                # Rank ownership by the latest activity. A newer
+                                # voltage-only end cannot replace closing energy.
+                                final = self._boot_registers.get(key)
+                                extra = groups[1:]
+                                groups = [group]
+                                if (
+                                    not accepted
+                                    and rank[1]
+                                    and (
+                                        extra
+                                        or (
+                                            final
+                                            and final[0] is saved[0]
+                                            and final[1] == tx
+                                        )
+                                    )
+                                    and not self._has_final_total(group)
+                                ):
+                                    groups = [*(extra or final[2]), group]
                                 if port not in replay or rank > replay[port][0]:
                                     replay[port] = (rank, tx, groups)
                                 elif rank == replay[port][0]:
@@ -1158,16 +1207,40 @@ class ChargePoint(cp):
                             ignore=_stop_key(tx, "", "") if accepted else None,
                         )
                     ):
-                        self._replay_boot_sample(port, tx, groups)
+                        self._failed_boot_samples[port] = (
+                            self._session_tokens.get(port),
+                            self.charger_generation,
+                            tx,
+                            groups,
+                        )
+                        if not self._replay_boot_sample(port, tx):
+                            # Give other connectors priority over a transient failure.
+                            self.hass.loop.call_soon(self._replay_boot_sample, port, tx)
 
-    def _replay_boot_sample(self, port, tx, groups):
-        """One malformed report cannot discard the remaining ports' reports."""
-        try:
-            self.on_meter_values(port, groups, transaction_id=tx)
-        except Exception:
-            _LOGGER.exception(
-                "Could not replay buffered meter values for connector %s", port
-            )
+    def _replay_boot_sample(self, port, tx):
+        """Retry only the selected session, with at most one saved batch per port."""
+        pending = self._failed_boot_samples.get(port)
+        if pending is None or pending[2] != tx:
+            return True
+        token, generation, _, groups = self._failed_boot_samples.pop(port)
+        if (
+            token is not self._session_tokens.get(port)
+            or generation != self.charger_generation
+            or self._active_tx.get(port) not in (None, 0, tx)
+        ):
+            return True
+        failed = []
+        for group in groups:
+            try:
+                self.on_meter_values(port, [group], transaction_id=tx)
+            except Exception:
+                failed.append(group)
+                _LOGGER.exception(
+                    "Could not replay buffered meter values for connector %s", port
+                )
+        if failed:
+            self._failed_boot_samples[port] = (token, generation, tx, failed)
+        return not failed
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -2112,33 +2185,6 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
-    def _process_session_samples(self, port, values, matches, stopped):
-        """Scope the shared synchronous parser's energy mode to this session."""
-        previous = self._charger_reports_session_energy
-        try:
-            self._charger_reports_session_energy = (
-                port in self._final_register if stopped else self._direct_meter(port)
-            )
-            self.process_measurands(values, matches, port)
-            if (
-                matches
-                and self._active_tx.get(port)
-                and self._charger_reports_session_energy
-            ):
-                self._direct_energy.add(port)
-        finally:
-            if stopped or not matches:
-                self._charger_reports_session_energy = previous
-
-    def _record_final_register(self, port, groups):
-        """Only advance the cutoff after the parser accepted the register."""
-        for group in groups:
-            if self._has_final_total(group):
-                stamp = _stop_time(group.get("timestamp"))
-                previous = self._final_register[port]
-                if stamp and (not previous or stamp > previous):
-                    self._final_register[port] = stamp
-
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: list[dict], **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
@@ -2156,6 +2202,9 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
+        if tx_has_id and connector_id in self._failed_boot_samples:
+            self._replay_boot_sample(connector_id, transaction_id)
+        reopening = tx_has_id and self._ended_tx.get(connector_id) == transaction_id
         meter_value = self._retry_samples(connector_id, transaction_id, meter_value)
         if not meter_value:
             return call_result.MeterValues()
@@ -2261,7 +2310,8 @@ class ChargePoint(cp):
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
             self._final_register.pop(connector_id, None)
-            self._reset_meter_mode(connector_id)
+            if not reopening:
+                self._reset_meter_mode(connector_id)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -2319,8 +2369,17 @@ class ChargePoint(cp):
                 # Where an empty string is supplied convert to 0
                 try:
                     value = float(value)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
+                    # Preserve the zero fallback for an isolated malformed value.
+                    # Never let that fallback outrank a usable phase reading.
+                    if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND and any(
+                        self._usable_register({**other, om.phase: None})
+                        for other in bucket.get(om.sampled_value.name, [])
+                    ):
+                        continue
                     value = 0.0
+                if not math.isfinite(value):
+                    continue
                 unit = sampled_value.get(om.unit, None)
                 phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
@@ -2333,6 +2392,23 @@ class ChargePoint(cp):
         self._process_session_samples(
             connector_id, meter_values, transaction_matches, tx_ended and not current_tx
         )
+        pending = self._failed_boot_samples.get(connector_id)
+        if pending and pending[2] == transaction_id:
+            # Successful newer energy supersedes an earlier failed replay.
+            old = _stop_time(pending[3][0].get("timestamp"))
+            if (
+                old
+                and self._has_final_total(pending[3][0])
+                and any(
+                    (_stop_time(group.get("timestamp")) or ()) >= old
+                    and any(
+                        self._usable_register(s)
+                        for s in group.get(om.sampled_value.name, [])
+                    )
+                    for group in meter_value
+                )
+            ):
+                self._failed_boot_samples.pop(connector_id, None)
         if tx_ended and not current_tx and connector_id in self._final_register:
             self._record_final_register(connector_id, meter_value)
 
@@ -2423,6 +2499,7 @@ class ChargePoint(cp):
                 self.triggered_boot_notification = True
             else:
                 # A second report supersedes all provisional evidence.
+                self._failed_boot_samples.clear()
                 self._early_boot = False
                 self._boot_pending = False
                 self._boot_samples.clear()
@@ -2430,7 +2507,11 @@ class ChargePoint(cp):
                 self._pre_boot_retries.clear()
                 self._closed_retries.clear()
                 self._reboot_ended = set(self._ended_tx)
-                self._final_register.clear()
+                self._final_register = dict.fromkeys(self._final_register)
+        elif self._failed_boot_samples:
+            # Retry on the existing generation before the requested report advances it.
+            for port, (_, _, tx, _) in list(self._failed_boot_samples.items()):
+                self._replay_boot_sample(port, tx)
         self._register_boot_notification()
         self.triggered_boot_notification = False
         return resp
@@ -2523,6 +2604,7 @@ class ChargePoint(cp):
             tx_id = self._allocate_transaction_id()
             self._release_stop_owner(connector_id)
             self._direct_energy.discard(connector_id)
+            self._failed_boot_samples.pop(connector_id, None)
             self._session_tokens[connector_id] = object()
             self._reboot_ended.discard(connector_id)
             self._ended_tx.pop(connector_id, None)
@@ -2707,6 +2789,8 @@ class ChargePoint(cp):
         ended = self._ended_tx.get(conn) == tx
         direct = closed and ended and conn in self._final_register
         if direct:
+            groups = self._group_final_samples(groups)
+            original = groups
             groups = self._filter_final_registers(conn, groups, boundary)
         result, latest = self._ordered_retry_groups(groups, closed, boundary, ended)
         if direct and boundary and latest is None:
@@ -2736,6 +2820,18 @@ class ChargePoint(cp):
                 )
             )
             if candidates:
+                # Keep the latest closing energy independently of the old clock.
+                final = max(
+                    (
+                        g
+                        for g in candidates
+                        if direct
+                        and self._closing_group(g)
+                        and self._has_final_total(g)
+                    ),
+                    key=lambda g: _stop_time(g["timestamp"]),
+                    default=None,
+                )
                 latest_group = max(
                     candidates,
                     key=lambda group: (
@@ -2746,7 +2842,9 @@ class ChargePoint(cp):
                 self._boot_samples[key] = (
                     self._session_tokens.get(conn),
                     tx,
-                    [latest_group],
+                    [latest_group, final]
+                    if final and latest_group is not final
+                    else [latest_group],
                 )
 
         # Only an explicitly periodic reading newer than the known end
@@ -2775,6 +2873,47 @@ class ChargePoint(cp):
             return False
         return math.isfinite(value) and value >= 0
 
+    @staticmethod
+    def _group_final_samples(groups):
+        """Keep all phases of a dated observation together before selection."""
+        merged = {}
+        for index, group in enumerate(groups):
+            key = _stop_time(group.get("timestamp")) or index
+            if key not in merged:
+                merged[key] = {**group, om.sampled_value.name: []}
+            merged[key][om.sampled_value.name].extend(
+                group.get(om.sampled_value.name, [])
+            )
+        return [ChargePoint._normalize_final_group(group) for group in merged.values()]
+
+    @staticmethod
+    def _normalize_final_group(group):
+        """Match the parser's isolated L1 rule before filtering late registers."""
+        samples = group.get(om.sampled_value.name, [])
+        registers = [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and ChargePoint._usable_register({**s, om.phase: None})
+            and not (
+                ChargePoint._closing_group(group)
+                and s.get(om.context) == ReadingContext.sample_periodic.value
+            )
+        ]
+        if not registers or registers[0].get(om.phase) not in ("L1", "L1-N"):
+            return group
+        if any(s.get(om.phase) != registers[0][om.phase] for s in registers):
+            return group
+        return {
+            **group,
+            om.sampled_value.name: [
+                {**s, om.phase: None}
+                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                else s
+                for s in samples
+            ],
+        }
+
     def _filter_final_registers(self, conn, groups, boundary):
         """Compare periodic activity to the final totals even within one batch."""
         cutoff = self._final_register[conn]
@@ -2798,6 +2937,16 @@ class ChargePoint(cp):
                 for s in group.get(om.sampled_value.name, [])
                 if self._keep_final_sample(s, closing, stamp, cutoff)
             ]
+            if closing and not any(
+                s.get(om.context) == ReadingContext.transaction_end.value
+                for s in samples
+            ):
+                # Filtering an older end must never turn telemetry into a restart.
+                samples = [
+                    s
+                    for s in samples
+                    if s.get(om.context) != ReadingContext.sample_periodic.value
+                ]
             if samples:
                 result.append({**group, om.sampled_value.name: samples})
         return result
@@ -2814,22 +2963,21 @@ class ChargePoint(cp):
     @classmethod
     def _keep_final_sample(cls, sample, closing, stamp, cutoff):
         """Preserve unrelated telemetry, even beside a stale register."""
-        if (
-            sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            and sample.get(om.phase) is None
-            and not cls._usable_register(sample)
-        ):
+        if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
+            return closing or not (
+                sample.get(om.context) == ReadingContext.sample_periodic.value
+                and cutoff
+                and stamp
+                and stamp <= cutoff
+            )
+        if cutoff and stamp and stamp < cutoff:
+            return False
+        if sample.get(om.phase) is None and not cls._usable_register(sample):
             return False
         if sample.get(om.context) == ReadingContext.sample_periodic.value:
-            if closing and cls._usable_register(sample):
+            if closing or (cutoff and stamp and stamp <= cutoff):
                 return False
-            if cutoff and stamp and stamp <= cutoff:
-                return False
-        return (
-            not cls._usable_register(sample)
-            or not cutoff
-            or (stamp and stamp >= cutoff)
-        )
+        return not cutoff or stamp is not None
 
     def _recover_final_register(self, key, tx, groups, boundary, result):
         """Keep provisional closing energy separate from reboot activity."""
@@ -2854,12 +3002,27 @@ class ChargePoint(cp):
             stamp = _stop_time(group.get("timestamp"))
             if stamp is None or stamp >= boundary or (latest and stamp <= latest):
                 continue
+            samples = group.get(om.sampled_value.name, [])
+            # A context-free total beside closing phase registers belongs to
+            # that same end. Preserve the end context when replaying it alone.
+            end = ReadingContext.transaction_end.value
+            phase_end = any(
+                s.get(om.context) == end
+                and s.get(om.phase)
+                and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                for s in samples
+            )
             values = [
                 s
-                for s in group.get(om.sampled_value.name, [])
-                if s.get(om.context) == ReadingContext.transaction_end.value
-                and self._usable_register(s)
+                for s in samples
+                if s.get(om.context) == end and self._usable_register(s)
             ]
+            if not values and phase_end:
+                values = [
+                    {**s, om.context: end}
+                    for s in samples
+                    if om.context not in s and self._usable_register(s)
+                ]
             if values:
                 latest = stamp
                 result = {**group, om.sampled_value.name: values}

@@ -1903,3 +1903,232 @@ async def test_adopted_single_port_drops_old_mode(hass):
     cp.on_meter_values(1, [group], transaction_id=tx + 1)
     cp.on_stop_transaction(104000, STOP, tx + 1)
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("kind", ["aggregate", "mixed", "L1", "L1-N"])
+@pytest.mark.parametrize("minute", [14, 16])
+async def test_final_energy_phase_selection(hass, kind, minute):
+    """Identify the aggregate before ranking closing contexts."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(minute)
+    values = group["sampled_value"]
+    if kind == "mixed":
+        del values[0]["context"]
+        for phase in ("L1", "L2"):
+            values.append(
+                dict(values[0], value="1500", phase=phase, context="Transaction.End")
+            )
+    elif kind != "aggregate":
+        values[0]["phase"] = kind
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_reopen_direct_register(hass):
+    """A resumed session retains its previously detected register mode."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 5000).transaction_id
+    for minute, value in [(10, "4900"), (17, "7000")]:
+        group = _closing(minute, value)
+        group["sampled_value"][0]["context"] = "Sample.Periodic"
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        if minute == 10:
+            assert cp._metrics[(1, Session.session_energy)].value == 4.9
+            cp.on_stop_transaction(5000, STOP, tx)
+    assert cp._active_tx[1] == tx
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+
+
+@pytest.mark.parametrize("mode", ["Accepted", "Rejected", "timeout", "transient"])
+@pytest.mark.parametrize("detected", [False, True])
+async def test_boot_energy_recovery(hass, mode, detected):
+    """Recover a buffered total across trigger outcomes and a transient failure."""
+    if detected:
+        cp = _mk_cp(hass, connectors=1)
+        await _settle(hass, cp)
+        tx = cp.on_start_transaction(1, "A", 5000).transaction_id
+        early = _closing(10, "4900")
+        early["sampled_value"][0]["context"] = "Sample.Periodic"
+        cp.on_meter_values(1, [early], transaction_id=tx)
+        cp.on_stop_transaction(5000, STOP, tx)
+    else:
+        cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    process = cp.process_measurands
+    count = 0
+
+    def flaky(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 1:
+            raise RuntimeError("temporary")
+        return process(*args, **kwargs)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13, "7000")], transaction_id=tx)
+        if mode == "transient":
+            cp.process_measurands = flaky
+        else:
+            cp.on_meter_values(1, [_closing(14, voltage=True)], transaction_id=tx)
+        if mode == "timeout":
+            raise TimeoutError
+        return SimpleNamespace(status="Accepted" if mode == "transient" else mode)
+
+    cp.call = reply
+    try:
+        await cp.trigger_boot_notification()
+    except TimeoutError:
+        assert mode == "timeout"
+    await hass.async_block_till_done()
+    assert not cp._failed_boot_samples
+    if mode == "transient":
+        assert count == 2
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+
+
+@pytest.mark.parametrize("change", ["same", "successor", "generation", "triggered"])
+async def test_boot_retry_ownership(hass, monkeypatch, change):
+    """Retry a persistent failure only on the same connection and session."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    process = cp.process_measurands
+
+    def fail(*args):
+        raise RuntimeError("unavailable")
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13)], transaction_id=tx)
+        monkeypatch.setattr(cp, "process_measurands", fail)
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = reply
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert 1 in cp._failed_boot_samples
+    monkeypatch.setattr(cp, "process_measurands", process)
+    if change == "successor":
+        next_id = cp.on_start_transaction(1, "B", 0).transaction_id
+        assert 1 not in cp._failed_boot_samples
+        assert cp._active_tx[1] == next_id
+        return
+    if change == "generation":
+        cp.charger_generation += 1
+    if change == "triggered":
+        cp.triggered_boot_notification = True
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
+    assert 1 not in cp._failed_boot_samples
+    assert cp._metrics[(1, Session.session_energy)].value == (
+        4 if change in ("same", "triggered") else 1
+    )
+
+
+async def test_stale_total_cannot_promote_phase(hass):
+    """Filtering out an old total must not turn a phase into a new total."""
+    cp, tx = await _stopped_session(hass)
+    cp.on_meter_values(1, [_closing(18, "7000")], transaction_id=tx)
+    older = _closing(16)
+    older["sampled_value"].append(
+        dict(older["sampled_value"][0], phase="L1", value="1500")
+    )
+    cp.on_meter_values(1, [older], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_split_final_total(hass, reverse):
+    """Group boundaries within one timestamp do not determine the final total."""
+    cp, tx = await _stopped_session(hass)
+    total = _closing(14, "5000")
+    del total["sampled_value"][0]["context"]
+    phases = _closing(14, "2000")
+    phases["sampled_value"][0]["phase"] = "L1"
+    phases["sampled_value"].append(
+        dict(phases["sampled_value"][0], phase="L2", value="2500")
+    )
+    cp.on_meter_values(
+        1, [total, phases] if reverse else [phases, total], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+@pytest.mark.parametrize(
+    "context,value",
+    [
+        ("Transaction.Begin", "0"),
+        ("Transaction.End", "1e999"),
+        ("Sample.Periodic", "9000"),
+    ],
+)
+async def test_invalid_total_does_not_mask_l1(hass, context, value):
+    """Only usable totals take precedence over a single phase."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(14)
+    sample = group["sampled_value"][0]
+    group["sampled_value"].append(dict(sample, context=context, value=value))
+    sample["phase"] = "L1"
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_closing_energy_keeps_periodic_voltage(hass):
+    """The energy cutoff does not invalidate voltage within the same group."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(16, voltage=True)
+    group["sampled_value"][0]["context"] = "Sample.Periodic"
+    group["sampled_value"].extend(_closing(16)["sampled_value"])
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 231
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_reset_clock_keeps_earlier_energy(hass):
+    """A later voltage-only end cannot replace energy on the new clock."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    cp.on_meter_values(1, [_closing(18, "9000")], transaction_id=tx)
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13, "7000")], transaction_id=tx)
+        cp.on_meter_values(1, [_closing(14, voltage=True)], transaction_id=tx)
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+    assert cp._metrics[(1, "Voltage")].value == 231
+
+
+async def test_stale_end_does_not_resume_on_voltage(hass):
+    """Filtering the end context cannot make voltage evidence of a restart."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(16, voltage=True)
+    group["sampled_value"][0]["context"] = "Sample.Periodic"
+    group["sampled_value"].extend(_closing(16)["sampled_value"])
+    newer = _closing(18, "7000")
+    del newer["sampled_value"][0]["context"]
+    cp.on_meter_values(1, [group, newer], transaction_id=tx)
+    assert not cp._active_tx.get(1)
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+
+
+@pytest.mark.parametrize("value", ["1e999", "invalid"])
+async def test_unusable_total_cannot_override_live_phase(hass, value):
+    """Invalid totals must not become zero or infinity in the live parser."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    group = _closing(10)
+    sample = group["sampled_value"][0]
+    group["sampled_value"].append(dict(sample, context="Sample.Clock", value=value))
+    sample.update(phase="L1", context="Sample.Periodic")
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
