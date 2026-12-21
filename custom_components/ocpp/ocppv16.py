@@ -1170,21 +1170,20 @@ class ChargePoint(cp):
                                 # voltage-only end cannot replace closing energy.
                                 final = self._boot_registers.get(key)
                                 extra = groups[1:]
+                                if (
+                                    not extra
+                                    and final
+                                    and final[0] is saved[0]
+                                    and final[1] == tx
+                                ):
+                                    extra = final[2]
                                 groups = [group]
                                 if (
                                     not accepted
                                     and rank[1]
-                                    and (
-                                        extra
-                                        or (
-                                            final
-                                            and final[0] is saved[0]
-                                            and final[1] == tx
-                                        )
-                                    )
                                     and not self._has_final_total(group)
                                 ):
-                                    groups = [*(extra or final[2]), group]
+                                    groups = [*extra, group]
                                 if port not in replay or rank > replay[port][0]:
                                     replay[port] = (rank, tx, groups)
                                 elif rank == replay[port][0]:
@@ -2401,14 +2400,24 @@ class ChargePoint(cp):
                 and self._has_final_total(pending[3][0])
                 and any(
                     (_stop_time(group.get("timestamp")) or ()) >= old
-                    and any(
-                        self._usable_register(s)
-                        for s in group.get(om.sampled_value.name, [])
-                    )
+                    and self._has_final_total(group)
                     for group in meter_value
                 )
             ):
-                self._failed_boot_samples.pop(connector_id, None)
+                remaining = pending[3][1:]
+                # Supersede only energy, not other samples in the failed group.
+                first = pending[3][0]
+                telemetry = [
+                    s
+                    for s in first.get(om.sampled_value.name, [])
+                    if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                ]
+                if telemetry:
+                    remaining.insert(0, {**first, om.sampled_value.name: telemetry})
+                if remaining:
+                    self._failed_boot_samples[connector_id] = (*pending[:3], remaining)
+                else:
+                    self._failed_boot_samples.pop(connector_id, None)
         if tx_ended and not current_tx and connector_id in self._final_register:
             self._record_final_register(connector_id, meter_value)
 
@@ -2508,7 +2517,7 @@ class ChargePoint(cp):
                 self._closed_retries.clear()
                 self._reboot_ended = set(self._ended_tx)
                 self._final_register = dict.fromkeys(self._final_register)
-        elif self._failed_boot_samples:
+        if self.triggered_boot_notification and self._failed_boot_samples:
             # Retry on the existing generation before the requested report advances it.
             for port, (_, _, tx, _) in list(self._failed_boot_samples.items()):
                 self._replay_boot_sample(port, tx)
@@ -2809,7 +2818,7 @@ class ChargePoint(cp):
             candidates.extend(
                 group
                 for group in original
-                if group not in result
+                if (group not in result or (direct and self._closing_group(group)))
                 and _stop_time(group.get("timestamp"))
                 and (
                     self._closing_group(group)
@@ -2820,6 +2829,9 @@ class ChargePoint(cp):
                 )
             )
             if candidates:
+                # Coalesce complementary closing samples even across messages.
+                if direct:
+                    candidates = self._group_final_samples(candidates)
                 # Keep the latest closing energy independently of the old clock.
                 final = max(
                     (
@@ -2829,7 +2841,7 @@ class ChargePoint(cp):
                         and self._closing_group(g)
                         and self._has_final_total(g)
                     ),
-                    key=lambda g: _stop_time(g["timestamp"]),
+                    key=lambda g: _stop_time(g["timestamp"]) or (),
                     default=None,
                 )
                 latest_group = max(
@@ -2897,7 +2909,8 @@ class ChargePoint(cp):
             and ChargePoint._usable_register({**s, om.phase: None})
             and not (
                 ChargePoint._closing_group(group)
-                and s.get(om.context) == ReadingContext.sample_periodic.value
+                and s.get(om.context)
+                not in (None, ReadingContext.transaction_end.value)
             )
         ]
         if not registers or registers[0].get(om.phase) not in ("L1", "L1-N"):
@@ -2972,7 +2985,7 @@ class ChargePoint(cp):
             )
         if cutoff and stamp and stamp < cutoff:
             return False
-        if sample.get(om.phase) is None and not cls._usable_register(sample):
+        if not cls._usable_register({**sample, om.phase: None}):
             return False
         if sample.get(om.context) == ReadingContext.sample_periodic.value:
             if closing or (cutoff and stamp and stamp <= cutoff):

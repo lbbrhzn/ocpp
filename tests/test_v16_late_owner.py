@@ -1989,7 +1989,9 @@ async def test_boot_energy_recovery(hass, mode, detected):
     assert cp._metrics[(1, Session.session_energy)].value == 7
 
 
-@pytest.mark.parametrize("change", ["same", "successor", "generation", "triggered"])
+@pytest.mark.parametrize(
+    "change", ["same", "successor", "generation", "triggered", "early"]
+)
 async def test_boot_retry_ownership(hass, monkeypatch, change):
     """Retry a persistent failure only on the same connection and session."""
     cp, tx = await _stopped_session(hass)
@@ -2018,13 +2020,21 @@ async def test_boot_retry_ownership(hass, monkeypatch, change):
         return
     if change == "generation":
         cp.charger_generation += 1
+    if change == "early":
+
+        async def accepted(request):
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+            return SimpleNamespace(status="Accepted")
+
+        cp.call = accepted
+        assert await cp.trigger_boot_notification()
     if change == "triggered":
         cp.triggered_boot_notification = True
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
     cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
     assert 1 not in cp._failed_boot_samples
     assert cp._metrics[(1, Session.session_energy)].value == (
-        4 if change in ("same", "triggered") else 1
+        4 if change in ("same", "triggered", "early") else 1
     )
 
 
@@ -2063,6 +2073,7 @@ async def test_split_final_total(hass, reverse):
         ("Transaction.Begin", "0"),
         ("Transaction.End", "1e999"),
         ("Sample.Periodic", "9000"),
+        ("Sample.Clock", "9000"),
     ],
 )
 async def test_invalid_total_does_not_mask_l1(hass, context, value):
@@ -2132,3 +2143,98 @@ async def test_unusable_total_cannot_override_live_phase(hass, value):
     sample.update(phase="L1", context="Sample.Periodic")
     cp.on_meter_values(1, [group], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_invalid_phase_cannot_restart_session(hass):
+    """A nonfinite phase value cannot establish activity."""
+    cp, tx = await _stopped_session(hass)
+    group = _closing(18, "1e999")
+    group["sampled_value"][0].update(phase="L1", context="Sample.Periodic")
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert not cp._active_tx.get(1)
+
+
+@pytest.mark.parametrize("kind", ["newer", "same", "failed", "superseded"])
+async def test_early_boot_interleaved_end(hass, kind):
+    """Order energy separately from voltage during a reset."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    process = cp.process_measurands
+
+    def fail(*args):
+        raise RuntimeError("unavailable")
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13, "7000")], transaction_id=tx)
+        if kind == "newer":
+            cp.on_meter_values(1, [_closing(16, "9000")], transaction_id=tx)
+        else:
+            cp.on_meter_values(
+                1,
+                [_closing(13 if kind == "same" else 14, voltage=True)],
+                transaction_id=tx,
+            )
+        if kind in ("failed", "superseded"):
+            cp.process_measurands = fail
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    if kind in ("failed", "superseded"):
+
+        def newer_only(*args, **kwargs):
+            if any(sample.value != 9000 for bucket in args[0] for sample in bucket):
+                raise RuntimeError("stale")
+            return process(*args, **kwargs)
+
+        cp.process_measurands = newer_only
+        cp.on_meter_values(
+            1, [_closing(16 if kind == "superseded" else 14, "9000")], transaction_id=tx
+        )
+        cp.process_measurands = process
+        [pending] = cp._failed_boot_samples[1][3]
+        assert pending["sampled_value"][0]["measurand"] == "Voltage"
+        assert cp._replay_boot_sample(1, tx)
+        assert not cp._failed_boot_samples
+    if kind == "superseded":
+        # A newer confirmed end also rules out stale voltage on replay.
+        assert cp._metrics[(1, "Voltage")].value is None
+    elif kind != "newer":
+        assert cp._metrics[(1, "Voltage")].value == 231
+    assert cp._metrics[(1, Session.session_energy)].value == (
+        7 if kind == "same" else 9
+    )
+
+
+@pytest.mark.parametrize("with_voltage", [False, True])
+async def test_supersede_failed_energy_only(hass, with_voltage):
+    """Replacing buffered energy keeps any unprocessed telemetry in the bucket."""
+    cp, tx = await _stopped_session(hass)
+    process = cp.process_measurands
+    old = _closing(16, "7000")
+    if with_voltage:
+        old["sampled_value"].extend(_closing(16, voltage=True)["sampled_value"])
+    cp._failed_boot_samples[1] = (
+        cp._session_tokens.get(1),
+        cp.charger_generation,
+        tx,
+        [old],
+    )
+
+    def fail_old(values, *args):
+        if any(s.value == 7000 for bucket in values for s in bucket):
+            raise RuntimeError("unavailable")
+        return process(values, *args)
+
+    cp.process_measurands = fail_old
+    cp.on_meter_values(1, [_closing(16, "9000")], transaction_id=tx)
+    assert (1 in cp._failed_boot_samples) == with_voltage
+    cp.process_measurands = process
+    assert cp._replay_boot_sample(1, tx)
+    assert not cp._failed_boot_samples
+    assert cp._metrics[(1, Session.session_energy)].value == 9
+    if with_voltage:
+        assert cp._metrics[(1, "Voltage")].value == 231
