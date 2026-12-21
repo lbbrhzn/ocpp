@@ -1966,18 +1966,27 @@ class ChargePoint(cp):
         recorded_tx = int(self._metrics[tx_key].value or 0)
         active_tx = int(self._active_tx.get(connector_id, 0) or 0)
 
+        if (
+            transaction_id > active_tx > 0
+            and not tx_end_context
+            and transaction_id == self._persisted_tx.get(connector_id, (0, 0.0))[0]
+        ):
+            # HA's sensors can be a session behind after an unclean shutdown.
+            # The store and the charger agree on a later transaction, so forget
+            # the one HA restored, its meter start included, and let the sample
+            # be adopted below. A late sample from an earlier session has a
+            # lower id, as ids are allocated in rising order.
+            self._session_tokens[connector_id] = object()
+            self._tx_started_at.pop(connector_id, None)
+            self._active_tx[connector_id] = active_tx = 0
+            self._metrics[tx_key].value = recorded_tx = 0
+            self._metrics[ms_key].value = None
+
         # The meter start persisted for a session beats the fallback above,
-        # which belongs to whatever the sensor showed last. HA's transaction
-        # can be a session behind after an unclean shutdown, and a sample can
-        # be a late one from an earlier session. Ids are allocated in rising
-        # order, so the later of the two is the session running now. Closing
-        # values say nothing about that and only count if none is known.
-        self._restore_meter_start(
-            connector_id,
-            (active_tx or transaction_id)
-            if tx_end_context
-            else max(active_tx, transaction_id),
-        )
+        # which belongs to whatever the sensor showed last. The transaction the
+        # connector has decides; the sample's own counts if none is known,
+        # closing values included.
+        self._restore_meter_start(connector_id, active_tx or transaction_id)
 
         # A transaction's closing values arrive after its StopTransaction, so
         # adopting their id below would revive the session that just ended. A

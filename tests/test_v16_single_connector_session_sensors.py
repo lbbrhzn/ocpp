@@ -403,10 +403,15 @@ async def test_a_stop_after_a_restart_uses_the_persisted_meter_start(
     assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
 
 
+@pytest.mark.parametrize("untagged_first", [False, True])
 async def test_a_running_sample_outranks_a_stale_ha_transaction(
-    hass, hass_storage, frozen_time
+    hass, hass_storage, frozen_time, untagged_first
 ):
-    """The store is right when Home Assistant's sensors are a session behind."""
+    """The store is right when Home Assistant's sensors are a session behind.
+
+    The whole session is taken up, not only its meter start, and a late sample
+    from the session before it changes nothing.
+    """
     entry = _mk_entry(hass)
     _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
     hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
@@ -414,7 +419,36 @@ async def test_a_running_sample_outranks_a_stale_ha_transaction(
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
 
+    if untagged_first:
+        cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+        assert cp._active_tx[1] == 4241
     cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    cp.on_meter_values(**_meter_values(4241, value="2959000"))
     await hass.async_block_till_done()
 
+    assert cp._active_tx[1] == 4242
+    assert cp.active_transaction_id == 4242
+    assert cp._metrics[(1, csess.transaction_id)].value == 4242
     assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
+    assert cp._metrics[(1, csess.session_time)].value == 60
+    assert cp._metrics[(1, csess.session_time)].extra_attr == {}
+
+
+async def test_a_late_sample_does_not_replace_a_later_transaction(
+    hass, hass_storage, frozen_time
+):
+    """The store can be the one behind, when its last save failed."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4241, 100.0)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4241, value="150000"))
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == 4242
+    assert cp._metrics[(1, csess.transaction_id)].value == 4242
+    assert cp._metrics[(1, csess.meter_start)].value == 200.0
