@@ -1,0 +1,277 @@
+"""Session sensors of a single-connector 1.6 charger that also meters connector 0.
+
+Reported on a Wallbox Pulsar Plus (firmware 6.13.6). It sends its station meter
+as clock-aligned MeterValues on connector 0 every 15 minutes, besides the
+connector's own samples during a transaction. Two faults followed:
+
+- `sensor.<cpid>_transaction_id` read 0 for the whole session from the first
+  station sample on, and `sensor.<cpid>_energy_meter_start` never changed from
+  one session to the next. A charger-level sensor reads connector 0 first, and
+  connector 0 holds a placeholder for both: its transaction id is settled to 0
+  (#2170) and its meter start is restored once and never updated.
+- After a Home Assistant restart mid-session, the session energy was computed
+  from a meter start restored from that stale sensor (189 kWh for a 4 kWh
+  session), or from the first sample after the restart (near zero).
+"""
+
+from datetime import datetime, UTC
+from types import SimpleNamespace
+
+import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+from custom_components.ocpp import ocppv16
+from custom_components.ocpp.enums import HAChargerSession as csess
+
+from .test_v16_transaction_identity import (
+    NOW,
+    _meter_values,
+    _mk_cp,
+    _mk_entry,
+    _settle,
+    _station_meter_values,
+    _store_key,
+)
+
+STALE_START = "2774.435"  # kWh, a meter start from sessions ago
+START_WH = 2_959_900  # the running session's StartTransaction meterStart
+NOW_WH = 2_963_801  # the register now, 3.901 kWh into the session
+
+
+@pytest.fixture
+def frozen_time(monkeypatch):
+    """Pin time.time() as the 1.6 handlers see it; tests move it explicitly."""
+    clock = {"now": NOW}
+    monkeypatch.setattr(ocppv16, "time", SimpleNamespace(time=lambda: clock["now"]))
+    return clock
+
+
+def _central(hass, cp):
+    from .test_api_paths import _available_central_system
+
+    cs, _ = _available_central_system(hass)
+    cs.charge_points["CP_OK"] = cp
+    return cs
+
+
+async def test_station_samples_do_not_hide_the_running_session(hass, frozen_time):
+    """The charger-level sensors show connector 1's session, not connector 0's."""
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    tx = cp.on_start_transaction(1, "tag", START_WH).transaction_id
+    cp.on_meter_values(**_meter_values(tx, value=str(START_WH + 1000)))
+    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
+    await hass.async_block_till_done()
+
+    # Connector 0 keeps its placeholders (#2170) ...
+    assert cp._metrics[(0, csess.transaction_id)].value == 0
+    # ... but they no longer stand in for the session on the flat sensors.
+    assert cs.get_metric("ok", csess.transaction_id) == tx
+    assert cs.get_metric("ok", csess.meter_start) == START_WH / 1000
+    assert cs.get_metric("ok", csess.session_energy) == 1.0
+
+
+async def test_the_meter_start_sensor_follows_each_new_session(hass, frozen_time):
+    """A second session's meter start replaces the first one's on the sensor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    first = cp.on_start_transaction(1, "tag", 1_000_000).transaction_id
+    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
+    cp.on_stop_transaction(
+        meter_stop=1_005_000, timestamp=None, transaction_id=first, reason="Local"
+    )
+    frozen_time["now"] += 3600
+    cp.on_start_transaction(1, "tag", 1_005_000)
+    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.meter_start) == 1005.0
+
+
+async def test_meter_start_is_persisted_with_the_running_session(
+    hass, hass_storage, frozen_time
+):
+    """StartTransaction's meter start is written with the id and start time."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    key = cp._tx_store.key
+
+    tx = cp.on_start_transaction(1, "tag", START_WH).transaction_id
+    assert cp._tx_store_snapshot()["connectors"]["1"] == {
+        "tx_id": tx,
+        "started_at": NOW,
+        "meter_start": START_WH / 1000,
+    }
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == (
+        START_WH / 1000
+    )
+
+
+async def test_restart_mid_session_keeps_the_session_energy(
+    hass, hass_storage, frozen_time
+):
+    """After a restart the session energy still counts from its own meter start.
+
+    In the order the charger sends it: a station sample at the quarter hour,
+    then the connector's next sample of the session that was running.
+    """
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {
+                    "tx_id": 4242,
+                    "started_at": NOW - 3600,
+                    "meter_start": START_WH / 1000,
+                }
+            },
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == 3.901
+    assert cs.get_metric("ok", csess.session_energy) == 3.901
+    assert cs.get_metric("ok", csess.transaction_id) == 4242
+    assert cp._metrics[(1, csess.session_time)].value == 60
+
+
+async def test_restart_mid_session_with_connector_samples_first(
+    hass, hass_storage, frozen_time
+):
+    """The same, when the connector's sample arrives before any station sample."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {
+                    "tx_id": 4242,
+                    "started_at": NOW - 3600,
+                    "meter_start": START_WH / 1000,
+                }
+            },
+        },
+    }
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.session_energy)].value == 3.901
+
+
+async def test_a_persisted_meter_start_is_not_given_to_another_session(
+    hass, hass_storage, frozen_time
+):
+    """A session that is not the persisted one keeps its own baseline."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {
+                    "tx_id": 4242,
+                    "started_at": NOW - 3600,
+                    "meter_start": START_WH / 1000,
+                }
+            },
+        },
+    }
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    other = cp.on_start_transaction(1, "tag", NOW_WH).transaction_id
+    cp.on_meter_values(**_meter_values(other, value=str(NOW_WH + 500)))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == NOW_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == 0.5
+
+
+async def test_an_old_store_without_meter_start_still_loads(
+    hass, hass_storage, frozen_time
+):
+    """Files written before meter start was persisted restore as before."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
+        },
+    }
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._persisted_meter_start == {}
+    assert cp._metrics[(1, csess.session_time)].value == 30
+
+
+async def test_a_baseline_taken_after_an_old_store_is_persisted(
+    hass, hass_storage, frozen_time
+):
+    """A session restored with no meter start keeps the one it gets next time.
+
+    Seen live: a session begun before meter start was persisted took a new
+    baseline at every restart, so its energy fell back to near zero each time.
+    """
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
+        },
+    }
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+    baseline = cp._metrics[(1, csess.meter_start)].value
+    assert baseline is not None
+    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline
+
+    # A second restart restores that baseline instead of taking another one.
+    restarted = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, restarted)
+    restarted.on_meter_values(**_meter_values(4242, value=str(NOW_WH + 2000)))
+    await hass.async_block_till_done()
+
+    assert restarted._metrics[(1, csess.meter_start)].value == baseline
+    assert restarted._metrics[(1, csess.session_energy)].value == 2.0

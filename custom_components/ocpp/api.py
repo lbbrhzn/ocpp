@@ -53,6 +53,9 @@ from .chargepoint import SetVariableResult
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
+# Per-connector session metrics: read from the connectors before connector 0.
+_SESSION_METRICS: frozenset[str] = frozenset(m.value for m in csess)
+
 
 class RedactAuthorization(logging.Filter):
     """Hide the credentials in the request headers websockets logs at debug level."""
@@ -647,7 +650,20 @@ class CentralSystem:
             conn = self._norm_conn(connector_id)
             return _try_val((conn, measurand))
 
-        # 2) No connector_id: try CHARGER level (conn=0)
+        # 2) A session metric (transaction id, meter start, session energy and
+        # time) belongs to a connector, never to the charge point. Connector 0
+        # holds a placeholder for it: on 1.6 its transaction id is settled to 0
+        # by the station meter's MeterValues (#2170), and its meter start is
+        # restored once and never updated. Read first, either one hid the
+        # running session from the charger-level sensor of a single-connector
+        # charger for good, so the connectors come first here.
+        if measurand in _SESSION_METRICS:
+            for c in range(1, int(n_connectors) + 1):
+                val = _try_val((c, measurand))
+                if val is not None:
+                    return val
+
+        # 3) No connector_id: try CHARGER level (conn=0)
         val = _try_val((0, measurand))
         if val is not None:
             return val
