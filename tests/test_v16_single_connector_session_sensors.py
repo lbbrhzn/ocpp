@@ -335,3 +335,86 @@ async def test_closing_values_after_a_restart_use_the_persisted_meter_start(
 
     assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
     assert cp._metrics[(1, csess.session_energy)].value == 3.901
+
+
+def _persisted_session(entry, hass_storage, tx_id, meter_start):
+    """Store a session as it was persisted before a restart."""
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": tx_id,
+            "connectors": {
+                "1": {
+                    "tx_id": tx_id,
+                    "started_at": NOW - 3600,
+                    "meter_start": meter_start,
+                }
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("context", ["Transaction.End", "Sample.Periodic"])
+async def test_late_closing_values_leave_the_running_session_its_meter_start(
+    hass, hass_storage, frozen_time, context
+):
+    """Closing values of the persisted session must not touch the one after it.
+
+    OCPP leaves the context optional, so they can look like a running sample.
+    """
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4241, 100.0)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4241, context=context, value="150000"))
+    cp.on_meter_values(**_meter_values(4242, value="205000"))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == 200.0
+    assert cp._metrics[(1, csess.session_energy)].value == 5.0
+
+
+@pytest.mark.parametrize("ha_tx", ["4242", "4241"])
+async def test_a_stop_after_a_restart_uses_the_persisted_meter_start(
+    hass, hass_storage, frozen_time, ha_tx
+):
+    """A stop can be the first message to name the session after a restart.
+
+    The untagged sample before it takes its transaction from Home Assistant,
+    whose sensors can also be a session behind if it did not shut down cleanly.
+    """
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set("sensor.test_cpid_transaction_id", ha_tx)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
+
+
+async def test_a_running_sample_outranks_a_stale_ha_transaction(
+    hass, hass_storage, frozen_time
+):
+    """The store is right when Home Assistant's sensors are a session behind."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4241")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000

@@ -357,25 +357,20 @@ class ChargePoint(cp):
             return None
         return value if math.isfinite(value) else None
 
-    def _restore_meter_start(self, connector_id: int) -> bool:
-        """Give the connector's running session its persisted meter start.
+    def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
+        """Give a transaction the meter start persisted for it, if any.
 
-        Applies only to the transaction persisted before the restart: a
-        different id on the connector is another session, which has its own
-        start. Returns whether the persisted value was applied.
+        Applies only to the transaction persisted before the restart: any other
+        id is another session, which has its own start. It is applied once.
         """
-        persisted = self._persisted_meter_start.get(connector_id)
-        if persisted is None:
-            return False
-        tx, meter_start = persisted
-        running = int(self._active_tx.get(connector_id, 0) or 0)
-        if running and running != tx:
-            return False
+        tx, meter_start = self._persisted_meter_start.get(connector_id, (0, 0.0))
+        if not tx or int(transaction_id or 0) != tx:
+            return
         metric = self._metrics[(connector_id, csess.meter_start)]
         metric.value = meter_start
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
-        return True
+        self._persisted_meter_start.pop(connector_id, None)
 
     def _schedule_tx_store_save(self) -> None:
         """Persist best-effort: coalesced, and never awaited by a handler."""
@@ -471,6 +466,9 @@ class ChargePoint(cp):
         self, connector_id: int, transaction_id: int, stop_reason=None
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
+        # A stop can be the first to name the session after a restart, and its
+        # final energy counts from that session's own start.
+        self._restore_meter_start(connector_id, transaction_id)
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
@@ -1904,24 +1902,10 @@ class ChargePoint(cp):
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if (
             persisted_ms is not None
-            and transaction_id
-            and transaction_id != persisted_ms[0]
+            and transaction_id > persisted_ms[0]
             and not tx_end_context
         ):
-            # Another transaction is running: the persisted baseline is stale.
-            self._persisted_meter_start.pop(connector_id, None)
-            persisted_ms = None
-        if (
-            persisted_ms is not None
-            and transaction_id
-            and transaction_id == persisted_ms[0]
-            and int(self._active_tx.get(connector_id, 0) or 0) in (0, transaction_id)
-        ):
-            # A sample for the session persisted before a restart, closing
-            # values included: its own meter start beats anything restored
-            # from HA or taken from a sample, which belong to whatever the
-            # sensor showed last. Restoring it does not revive the session.
-            self._restore_meter_start(connector_id)
+            # A later transaction is running: the persisted baseline is stale.
             self._persisted_meter_start.pop(connector_id, None)
 
         if self._metrics[ms_key].value is None:
@@ -1981,6 +1965,19 @@ class ChargePoint(cp):
 
         recorded_tx = int(self._metrics[tx_key].value or 0)
         active_tx = int(self._active_tx.get(connector_id, 0) or 0)
+
+        # The meter start persisted for a session beats the fallback above,
+        # which belongs to whatever the sensor showed last. HA's transaction
+        # can be a session behind after an unclean shutdown, and a sample can
+        # be a late one from an earlier session. Ids are allocated in rising
+        # order, so the later of the two is the session running now. Closing
+        # values say nothing about that and only count if none is known.
+        self._restore_meter_start(
+            connector_id,
+            (active_tx or transaction_id)
+            if tx_end_context
+            else max(active_tx, transaction_id),
+        )
 
         # A transaction's closing values arrive after its StopTransaction, so
         # adopting their id below would revive the session that just ended. A
