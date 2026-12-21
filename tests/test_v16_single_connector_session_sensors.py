@@ -275,3 +275,85 @@ async def test_a_baseline_taken_after_an_old_store_is_persisted(
 
     assert restarted._metrics[(1, csess.meter_start)].value == baseline
     assert restarted._metrics[(1, csess.session_energy)].value == 2.0
+
+
+async def test_a_stale_persisted_baseline_is_not_given_to_the_running_session(
+    hass, hass_storage, frozen_time
+):
+    """A file left from an earlier session must not replace the running one's.
+
+    A best-effort save can fail and leave transaction A on disk while B runs.
+    B keeps the baseline restored from Home Assistant.
+    """
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4241,
+            "connectors": {
+                "1": {
+                    "tx_id": 4241,
+                    "started_at": NOW - 7200,
+                    "meter_start": 100.0,
+                }
+            },
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value="205000"))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == 200.0
+    assert cp._persisted_meter_start == {}
+
+
+async def test_a_baseline_taken_after_a_station_sample_is_persisted(
+    hass, hass_storage, frozen_time
+):
+    """The same when the station sample arrives first after the restart."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
+        },
+    }
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+
+    baseline = cp._metrics[(1, csess.meter_start)].value
+    assert baseline is not None
+    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline
+
+
+async def test_a_baseline_for_a_session_restored_from_ha_is_persisted(
+    hass, hass_storage, frozen_time
+):
+    """A session known only from HA's sensors also gets its baseline saved."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+
+    baseline = cp._metrics[(1, csess.meter_start)].value
+    assert baseline is not None
+    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline

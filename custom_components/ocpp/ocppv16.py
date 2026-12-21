@@ -292,8 +292,9 @@ class ChargePoint(cp):
             except (KeyError, TypeError, ValueError):
                 meter_start = None
             if meter_start is not None and math.isfinite(meter_start):
+                # Held until a sample names this transaction: a stale file can
+                # still describe a session that has since been replaced.
                 self._persisted_meter_start[conn] = (tx, meter_start)
-                self._restore_meter_start(conn)
             # NaN and infinities parse as floats but would make every later
             # session-time calculation raise; treat them as no start at all,
             # which leaves the session with an estimated start instead.
@@ -1890,7 +1891,17 @@ class ChargePoint(cp):
         tx_key = (connector_id, csess.transaction_id)
         session_key = (connector_id, csess.session_time)
 
+        baseline_missing = self._metrics[ms_key].value is None
         persisted_ms = self._persisted_meter_start.get(connector_id)
+        if (
+            persisted_ms is not None
+            and transaction_id
+            and transaction_id != persisted_ms[0]
+            and not tx_end_context
+        ):
+            # Another transaction is running: the persisted baseline is stale.
+            self._persisted_meter_start.pop(connector_id, None)
+            persisted_ms = None
         if (
             persisted_ms is not None
             and transaction_id
@@ -2053,23 +2064,7 @@ class ChargePoint(cp):
                 )
             meter_values.append(measurands)
 
-        had_meter_start = self._metrics[ms_key].value is not None
         self.process_measurands(meter_values, transaction_matches, connector_id)
-        if (
-            not had_meter_start
-            and self._metrics[ms_key].value is not None
-            and connector_id
-            and self._active_tx.get(connector_id)
-            and self._tx_store_load is not None
-            and self._tx_store_load.done()
-        ):
-            # Only once the load has finished: a save queued before it would
-            # be what the load returns, in place of what is on disk.
-            # A session restored without a persisted meter start (one that
-            # began before meter start was persisted) has just taken its
-            # baseline from this sample. Save it, or every later restart takes
-            # a new one and the session's energy falls back to near zero.
-            self._schedule_tx_store_save()
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
@@ -2097,6 +2092,20 @@ class ChargePoint(cp):
                 0, round((time.time() - started_at) / 60)
             )
             self._metrics[session_key].unit = UnitOfTime.MINUTES
+            if (
+                baseline_missing
+                and self._metrics[ms_key].value is not None
+                and self._tx_store_load is not None
+                and self._tx_store_load.done()
+            ):
+                # This session had no baseline when the sample arrived (one
+                # restored without a persisted meter start, from the store or
+                # from HA) and has one now, from whichever fallback gave it.
+                # Save it, or every later restart takes a new one and the
+                # session's energy falls back to near zero. Only once the load
+                # has finished: a save queued before it would be what the load
+                # returns, in place of what is on disk.
+                self._schedule_tx_store_save()
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.MeterValues()
 
