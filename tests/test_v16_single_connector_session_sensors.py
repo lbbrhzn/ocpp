@@ -239,44 +239,6 @@ async def test_an_old_store_without_meter_start_still_loads(
     assert cp._metrics[(1, csess.session_time)].value == 30
 
 
-async def test_a_baseline_taken_after_an_old_store_is_persisted(
-    hass, hass_storage, frozen_time
-):
-    """A session restored with no meter start keeps the one it gets next time.
-
-    Seen live: a session begun before meter start was persisted took a new
-    baseline at every restart, so its energy fell back to near zero each time.
-    """
-    entry = _mk_entry(hass)
-    key = _store_key(entry)
-    hass_storage[key] = {
-        "version": 1,
-        "key": key,
-        "data": {
-            "last_tx_id": 4242,
-            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
-        },
-    }
-    cp = _mk_cp(hass, connectors=1, entry=entry)
-    await _settle(hass, cp)
-
-    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
-    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
-    await hass.async_block_till_done()
-    baseline = cp._metrics[(1, csess.meter_start)].value
-    assert baseline is not None
-    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline
-
-    # A second restart restores that baseline instead of taking another one.
-    restarted = _mk_cp(hass, connectors=1, entry=entry)
-    await _settle(hass, restarted)
-    restarted.on_meter_values(**_meter_values(4242, value=str(NOW_WH + 2000)))
-    await hass.async_block_till_done()
-
-    assert restarted._metrics[(1, csess.meter_start)].value == baseline
-    assert restarted._metrics[(1, csess.session_energy)].value == 2.0
-
-
 async def test_a_stale_persisted_baseline_is_not_given_to_the_running_session(
     hass, hass_storage, frozen_time
 ):
@@ -313,10 +275,12 @@ async def test_a_stale_persisted_baseline_is_not_given_to_the_running_session(
     assert cp._persisted_meter_start == {}
 
 
-async def test_a_baseline_taken_after_a_station_sample_is_persisted(
-    hass, hass_storage, frozen_time
-):
-    """The same when the station sample arrives first after the restart."""
+async def test_a_fallback_baseline_is_not_persisted(hass, hass_storage, frozen_time):
+    """Only StartTransaction's meter start is stored as a session's baseline.
+
+    A baseline taken from HA or from a sample after a restart may belong to an
+    earlier session; storing it would make that guess outrank HA next time.
+    """
     entry = _mk_entry(hass)
     key = _store_key(entry)
     hass_storage[key] = {
@@ -327,33 +291,47 @@ async def test_a_baseline_taken_after_a_station_sample_is_persisted(
             "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 1800}},
         },
     }
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
 
-    cp.on_meter_values(**_station_meter_values(context="Sample.Clock"))
     cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
-    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
     await hass.async_block_till_done()
 
-    baseline = cp._metrics[(1, csess.meter_start)].value
-    assert baseline is not None
-    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline
+    assert cp._metrics[(1, csess.meter_start)].value == float(STALE_START)
+    assert cp._tx_store_snapshot()["connectors"]["1"] == {
+        "tx_id": 4242,
+        "started_at": NOW - 1800,
+    }
 
 
-async def test_a_baseline_for_a_session_restored_from_ha_is_persisted(
+async def test_closing_values_after_a_restart_use_the_persisted_meter_start(
     hass, hass_storage, frozen_time
 ):
-    """A session known only from HA's sensors also gets its baseline saved."""
+    """The final session energy counts from the session's own meter start."""
     entry = _mk_entry(hass)
     key = _store_key(entry)
-    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {
+                    "tx_id": 4242,
+                    "started_at": NOW - 3600,
+                    "meter_start": START_WH / 1000,
+                }
+            },
+        },
+    }
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
 
-    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
-    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    cp.on_meter_values(
+        **_meter_values(4242, context="Transaction.End", value=str(NOW_WH))
+    )
     await hass.async_block_till_done()
 
-    baseline = cp._metrics[(1, csess.meter_start)].value
-    assert baseline is not None
-    assert hass_storage[key]["data"]["connectors"]["1"]["meter_start"] == baseline
+    assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == 3.901

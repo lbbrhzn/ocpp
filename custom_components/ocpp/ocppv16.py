@@ -198,6 +198,10 @@ class ChargePoint(cp):
         self._persisted_tx: dict[int, tuple[int, float]] = {}
         # connector_id -> (tx_id, meter_start kWh) as persisted before a restart
         self._persisted_meter_start: dict[int, tuple[int, float]] = {}
+        # connector_id -> tx_id whose meter start is confirmed: StartTransaction's,
+        # or the persisted one restored for that same transaction. Only these
+        # are stored; a fallback from HA or a sample may be another session's.
+        self._confirmed_meter_start: dict[int, int] = {}
         # Payloads of StopTransactions that could not be attributed yet, each
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
@@ -330,7 +334,11 @@ class ChargePoint(cp):
             if not tx or conn not in self._tx_started_at:
                 continue
             item = {"tx_id": int(tx), "started_at": float(self._tx_started_at[conn])}
-            meter_start = self._session_meter_start(conn)
+            meter_start = (
+                self._session_meter_start(conn)
+                if self._confirmed_meter_start.get(conn) == int(tx)
+                else None
+            )
             if meter_start is not None:
                 item["meter_start"] = meter_start
             connectors[str(conn)] = item
@@ -366,6 +374,7 @@ class ChargePoint(cp):
         metric = self._metrics[(connector_id, csess.meter_start)]
         metric.value = meter_start
         metric.unit = HA_ENERGY_UNIT
+        self._confirmed_meter_start[connector_id] = tx
         return True
 
     def _schedule_tx_store_save(self) -> None:
@@ -467,6 +476,7 @@ class ChargePoint(cp):
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._persisted_meter_start.pop(connector_id, None)
+        self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
@@ -1891,7 +1901,6 @@ class ChargePoint(cp):
         tx_key = (connector_id, csess.transaction_id)
         session_key = (connector_id, csess.session_time)
 
-        baseline_missing = self._metrics[ms_key].value is None
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if (
             persisted_ms is not None
@@ -1906,12 +1915,12 @@ class ChargePoint(cp):
             persisted_ms is not None
             and transaction_id
             and transaction_id == persisted_ms[0]
-            and not tx_end_context
             and int(self._active_tx.get(connector_id, 0) or 0) in (0, transaction_id)
         ):
-            # The session persisted before a restart is still running: its own
-            # meter start beats anything restored from HA or taken from a
-            # sample, which belong to whatever the sensor showed last.
+            # A sample for the session persisted before a restart, closing
+            # values included: its own meter start beats anything restored
+            # from HA or taken from a sample, which belong to whatever the
+            # sensor showed last. Restoring it does not revive the session.
             self._restore_meter_start(connector_id)
             self._persisted_meter_start.pop(connector_id, None)
 
@@ -2092,20 +2101,6 @@ class ChargePoint(cp):
                 0, round((time.time() - started_at) / 60)
             )
             self._metrics[session_key].unit = UnitOfTime.MINUTES
-            if (
-                baseline_missing
-                and self._metrics[ms_key].value is not None
-                and self._tx_store_load is not None
-                and self._tx_store_load.done()
-            ):
-                # This session had no baseline when the sample arrived (one
-                # restored without a persisted meter start, from the store or
-                # from HA) and has one now, from whichever fallback gave it.
-                # Save it, or every later restart takes a new one and the
-                # session's energy falls back to near zero. Only once the load
-                # has finished: a save queued before it would be what the load
-                # returns, in place of what is on disk.
-                self._schedule_tx_store_save()
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.MeterValues()
 
@@ -2236,6 +2231,7 @@ class ChargePoint(cp):
                 meter_start_kwh = 0.0
             self._metrics[(connector_id, csess.meter_start)].value = meter_start_kwh
             self._metrics[(connector_id, csess.meter_start)].unit = HA_ENERGY_UNIT
+            self._confirmed_meter_start[connector_id] = int(tx_id)
             # The energy reporting mode is detected from MeterValues, so a
             # detection made in an earlier transaction must not decide how
             # this one is read. The flag is charger-wide, so it is kept while a
