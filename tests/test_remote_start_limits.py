@@ -376,10 +376,12 @@ async def test_tag_authorization(hass, station):
 
 async def test_rejected_tag_no_retry(station):
     """A rejected custom start is never retried under a different identity."""
-    _, start, frames = station()
+    cp, start, frames = station()
     with pytest.raises(HomeAssistantError, match="rejected"):
         await start("Rejected", id_tag="car2")
     assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "car2"})]
+    await start()
+    assert frames[-1][1]["idTag"] == cp._remote_id_tag
 
 
 @pytest.mark.parametrize(("port", "flat"), [(1, True), (2, False)])
@@ -389,6 +391,7 @@ async def test_remote_start_target(hass, station, port, flat):
     central = next(
         v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
     )
+    cp.num_connectors = 1 if flat else 2
     switch = ChargePointSwitch(central, "garage", SWITCHES[0], port, flat)
     await switch.async_update()
     attrs = switch.extra_state_attributes
@@ -449,6 +452,7 @@ async def test_tagged_target_collision(hass, station):
     assert frames == []
     await start()
     assert frames[0][1]["idTag"] == cp._remote_id_tag
+    del central.charge_points["CP"]
     central.charge_points["garage"] = cp
     central.cpids["garage"] = "garage"
     await start(id_tag="001")
@@ -504,3 +508,18 @@ async def test_exact_address_for_tagged_starts(station, address):
     assert not frames
     await start(devid=" garage ")
     assert len(frames) == 1
+
+
+async def test_tag_collision_across_central_systems(hass, station):
+    """Reject an alias in another system without changing plain starts."""
+    cp, start, frames = station()
+    entry = MockConfigEntry(domain=DOMAIN, data=deepcopy(MOCK_CONFIG_DATA))
+    entry.add_to_hass(hass)
+    other = CentralSystem(hass, entry)
+    hass.data[DOMAIN][entry.entry_id] = other
+    other.cpids["shed"] = "garage"
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    assert not frames
+    await start()
+    assert frames[0][1]["idTag"] == cp._remote_id_tag

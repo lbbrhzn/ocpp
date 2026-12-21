@@ -1382,6 +1382,15 @@ class ChargePoint(cp):
             )
             return False
 
+    def _check_start_tag(self, id_tag: str | None) -> None:
+        """Check custom tags without changing the configured remote identity."""
+        if (
+            id_tag is not None
+            and self._lookup_authorization_status(id_tag)
+            != AuthorizationStatus.accepted.value
+        ):
+            raise HomeAssistantError("The requested ID tag is not authorized")
+
     async def start_transaction(
         self,
         connector_id: int = 1,
@@ -1394,15 +1403,7 @@ class ChargePoint(cp):
     ) -> bool:
         """Apply an optional ID tag and TxProfile to this request only."""
 
-        def check_tag() -> None:
-            if (
-                id_tag is not None
-                and self._lookup_authorization_status(id_tag)
-                != AuthorizationStatus.accepted.value
-            ):
-                raise HomeAssistantError("The requested ID tag is not authorized")
-
-        check_tag()
+        self._check_start_tag(id_tag)
         # Resolving the optional profile may already await a charger reply.
         connection = self._connection
         reconnect = self._reconnect_token
@@ -1413,7 +1414,7 @@ class ChargePoint(cp):
         transaction = self.session_transaction_id(connector_id)
 
         def check() -> None:
-            check_tag()
+            self._check_start_tag(id_tag)
             if check_target is not None:
                 check_target()
             if (
