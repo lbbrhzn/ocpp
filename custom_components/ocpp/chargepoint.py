@@ -1276,6 +1276,9 @@ class ChargePoint(cp):
 
     def _register_boot_notification(self):
         self.charger_generation += 1
+        # A reboot may leave connector status unchanged. Push the new
+        # generation to non-polling entities even on an existing connection.
+        self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
             self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
             if not self.post_connect_success:
