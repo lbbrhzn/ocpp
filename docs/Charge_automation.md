@@ -52,6 +52,22 @@ For session-scoped control, use a profile that is active exclusively during the 
 
 ### Starting with a limit (OCPP 1.6)
 
+Before sending an RFID ID, use a [secure WebSocket connection](installation.md#secure-connection) (`wss://`) with certificate validation to protect the ID in transit, even on a local network. Configure a unique [authorization key for each charger](installation.md#charger-authentication) so another device cannot receive commands just by connecting with the same charger ID. The action does not enforce either setting. Without TLS, both the tag and any Basic authentication credentials travel in clear text.
+
+To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Use the unique Home Assistant charger ID for `devid`. Tagged starts reject raw-only or ambiguous addresses. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage
+  conn_id: 1
+  id_tag: "001234AB"
+```
+
+OCPP 1.6 permits up to 20 characters. Some chargers echo an overlong ID in `StopTransaction` when given exactly 20 characters, which can cause the stop message to be rejected. On affected models, use a shorter registered ID or omit `id_tag` to use the generated 16-character ID. Never truncate a card ID for accounting.
+
+Omit `id_tag` for the default remote ID. The supplied ID must pass the integration's authorization policy, including its default for unlisted tags. This does not register a card or prove possession. Check the ID in the subsequent StartTransaction and the charger's own report before relying on it for accounting. Some chargers may ignore the supplied ID. Treat automation traces and protocol logs as sensitive.
+
 Use `ocpp.start_transaction` to send a limit **in** the remote start request. This avoids waiting for a transaction id before requesting a limit. The Charge Control switch keeps its existing behavior.
 
 For example, request a 6,900 W limit for the entire transaction:
