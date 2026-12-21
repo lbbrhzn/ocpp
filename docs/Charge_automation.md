@@ -52,6 +52,18 @@ For session-scoped control, use a profile that is active exclusively during the 
 
 ### Starting with a limit (OCPP 1.6)
 
+To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage
+  conn_id: 1
+  id_tag: "001234AB"
+```
+
+Omit `id_tag` for the default remote ID. The supplied ID must pass the integration's authorization policy, including its default for unlisted tags. This does not register a card or prove possession. Check the ID in the subsequent StartTransaction and the charger's own report before relying on it for accounting. Some chargers may ignore the supplied ID. Treat automation traces and protocol logs as sensitive.
+
 Use `ocpp.start_transaction` to send a limit **in** the remote start request. This avoids waiting for a transaction id before requesting a limit. The Charge Control switch keeps its existing behavior.
 
 For example, request a 6,900 W limit for the entire transaction:

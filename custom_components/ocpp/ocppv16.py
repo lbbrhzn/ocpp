@@ -1389,8 +1389,15 @@ class ChargePoint(cp):
         limit_amps: float | None = None,
         limit_watts: int | None = None,
         duration: int | None = None,
+        id_tag: str | None = None,
     ) -> bool:
-        """Optionally include a low-priority TxProfile in the remote start."""
+        """Apply an optional ID tag and TxProfile to this request only."""
+        if (
+            id_tag is not None
+            and self._lookup_authorization_status(id_tag)
+            != AuthorizationStatus.accepted.value
+        ):
+            raise HomeAssistantError("The requested ID tag is not authorized")
         # Resolving the optional profile may already await a charger reply.
         connection = self._connection
         reconnect = self._reconnect_token
@@ -1443,10 +1450,9 @@ class ChargePoint(cp):
                 om.charging_schedule: schedule,
             }
 
-        _LOGGER.info("Start transaction with remote ID tag: %s", self._remote_id_tag)
         req = call.RemoteStartTransaction(
             connector_id=connector_id,
-            id_tag=self._remote_id_tag,
+            id_tag=self._remote_id_tag if id_tag is None else id_tag,
             charging_profile=profile,
         )
         task = asyncio.current_task()

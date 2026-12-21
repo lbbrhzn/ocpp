@@ -133,6 +133,18 @@ _START_INTEGER = vol.All(
 )
 
 
+def _start_tag(value: str) -> str:
+    """Preserve the exact OCPP 1.6 identifier, including leading zeroes."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 20
+        or not value.isprintable()
+        or value != value.strip()
+    ):
+        raise vol.Invalid("Expected a printable ID tag of 1 to 20 characters")
+    return value
+
+
 def _validate_start(data: dict) -> dict:
     """Require a charging limit when a schedule duration is supplied."""
     if "duration" in data and not ("limit_amps" in data or "limit_watts" in data):
@@ -145,6 +157,7 @@ START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
         {
             vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
             vol.Optional("conn_id", default=1): _START_INTEGER,
+            vol.Optional("id_tag"): _start_tag,
             vol.Exclusive("limit_amps", "limit"): vol.All(
                 cv.string,
                 vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
@@ -1143,6 +1156,7 @@ class CentralSystem:
         try:
             accepted = await cp.start_transaction(
                 connector_id=call.data["conn_id"],
+                id_tag=call.data.get("id_tag"),
                 limit_amps=call.data.get("limit_amps"),
                 limit_watts=call.data.get("limit_watts"),
                 duration=call.data.get("duration"),

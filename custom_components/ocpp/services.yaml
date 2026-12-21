@@ -244,6 +244,12 @@ start_transaction:
       description: Physical connector to start, numbered from 1.
       default: 1
       example: 1
+    id_tag:
+      name: ID tag
+      description: Existing RFID identifier for this start only. Omit to use the normal remote ID tag.
+      example: "001234AB"
+      selector:
+        text:
     limit_watts:
       name: Power limit
       description: Maximum power in whole watts. Leave empty when specifying current.

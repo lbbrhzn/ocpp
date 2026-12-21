@@ -19,6 +19,8 @@ from custom_components.ocpp.enums import HAChargerSession, Profiles
 from custom_components.ocpp.ocppv16 import ChargePoint as V16
 from custom_components.ocpp.ocppv201 import ChargePoint as V201
 
+from custom_components.ocpp.switch import SWITCHES, ChargePointSwitch
+
 from .const import MOCK_CONFIG_DATA
 from .test_v16_transaction_identity import _meter_values
 
@@ -321,3 +323,80 @@ async def test_intervening_session(station, port, limit, change):
             assert await pending
             assert [action for action, _ in frames] == ["RemoteStartTransaction"]
     assert not cp._send_checks
+
+
+@pytest.mark.parametrize("tag", ["00123", "Ab-19", "0" * 20])
+async def test_one_shot_tag(station, tag):
+    """The tag can accompany a profile and must never leak to the next start."""
+    cp, start, frames = station()
+    default = cp._remote_id_tag
+    await start(conn_id=2, id_tag=tag, limit_watts=6900, duration=60)
+    await start()
+    first = frames[0][1]
+    assert first["idTag"] == tag
+    assert first["connectorId"] == 2
+    assert first["chargingProfile"]["chargingSchedule"]["duration"] == 60
+    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 1, "idTag": default})
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, False, 123, "", " ", " a", "a ", "a\nb", "a" * 21]
+)
+async def test_invalid_tag(station, invalid):
+    """Never coerce an identifier or silently substitute the default."""
+    _, start, frames = station()
+    with pytest.raises(vol.Invalid):
+        await start(id_tag=invalid)
+    assert not frames
+
+
+async def test_tag_authorization(hass, station):
+    """Configured and default denials must prevent even the outgoing call."""
+    cp, start, frames = station()
+    hass.data[DOMAIN]["config"] = {
+        "default_authorization_status": "Invalid",
+        "authorization_list": {
+            "first": {"id_tag": "001", "authorization_status": "Accepted"},
+            "second": {"id_tag": "002", "authorization_status": "Blocked"},
+        },
+    }
+    for tag in ("002", "003"):
+        with pytest.raises(HomeAssistantError, match="not authorized"):
+            await start(id_tag=tag)
+    assert not frames
+    await start(id_tag="001")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "001"})]
+    assert cp.on_start_transaction(1, "001", 0).id_tag_info["status"] == "Accepted"
+    assert cp.on_start_transaction(2, "003", 0).id_tag_info["status"] == "Invalid"
+
+
+async def test_rejected_tag_no_retry(station):
+    """A rejected custom start is never retried under a different identity."""
+    _, start, frames = station()
+    with pytest.raises(HomeAssistantError, match="rejected"):
+        await start("Rejected", id_tag="car2")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "car2"})]
+
+
+@pytest.mark.parametrize(("port", "flat"), [(1, True), (2, False)])
+async def test_remote_start_target(hass, station, port, flat):
+    """Use the same address for the charge switch and the action."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    switch = ChargePointSwitch(central, "garage", SWITCHES[0], port, flat)
+    attrs = switch.extra_state_attributes
+    assert attrs == {
+        "devid": "garage",
+        "conn_id": port,
+        "charger_generation": cp.charger_generation,
+        "transaction_id": None,
+    }
+    assert (
+        ChargePointSwitch(central, "garage", SWITCHES[1]).extra_state_attributes is None
+    )
+    await start(devid=attrs["devid"], conn_id=attrs["conn_id"], id_tag="001")
+    assert frames == [("RemoteStartTransaction", {"connectorId": port, "idTag": "001"})]
+    tx = cp.on_start_transaction(port, "001", 0)
+    assert switch.extra_state_attributes["transaction_id"] == str(tx.transaction_id)
