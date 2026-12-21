@@ -232,7 +232,7 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
             devid = call.data["devid"]
             owner = _resolve_central_system(hass, devid)
             if devid not in owner.cpids or any(
-                devid in cs.charge_points
+                (devid in cs.charge_points or devid in cs.cpids.values())
                 and (cs is not owner or owner.cpids[devid] != devid)
                 for cs in _iter_central_systems(hass)
             ):

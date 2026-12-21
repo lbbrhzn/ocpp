@@ -331,12 +331,12 @@ async def test_one_shot_tag(station, tag):
     cp, start, frames = station()
     default = cp._remote_id_tag
     await start(conn_id=2, id_tag=tag, limit_watts=6900, duration=60)
-    await start()
+    await start(conn_id=2)
     first = frames[0][1]
     assert first["idTag"] == tag
     assert first["connectorId"] == 2
     assert first["chargingProfile"]["chargingSchedule"]["duration"] == 60
-    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 1, "idTag": default})
+    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 2, "idTag": default})
 
 
 @pytest.mark.parametrize(
@@ -433,6 +433,10 @@ async def test_tagged_target_collision(hass, station):
     )
     with pytest.raises(HomeAssistantError, match="unambiguous"):
         await start(devid="CP", id_tag="001")
+    central.cpids["shed"] = "garage"
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    del central.cpids["shed"]
     central.charge_points["garage"] = object()
     with pytest.raises(HomeAssistantError, match="unambiguous"):
         await start(id_tag="001")
@@ -443,3 +447,17 @@ async def test_tagged_target_collision(hass, station):
     central.cpids["garage"] = "garage"
     await start(id_tag="001")
     assert frames[1][1]["idTag"] == "001"
+
+
+async def test_denied_tag_before_profile_discovery(hass, station, monkeypatch):
+    """Do not query charger capabilities for a denied RFID start."""
+    from unittest.mock import AsyncMock
+
+    cp, start, frames = station()
+    resolve = AsyncMock()
+    monkeypatch.setattr(cp, "_resolve_charge_rate", resolve)
+    hass.data[DOMAIN]["config"] = {"default_authorization_status": "Blocked"}
+    with pytest.raises(HomeAssistantError, match="not authorized"):
+        await start(id_tag="001", limit_amps=10)
+    resolve.assert_not_awaited()
+    assert not frames
