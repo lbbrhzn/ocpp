@@ -124,7 +124,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     hass.data[DOMAIN][CONFIG] = ocpp_config
-    _LOGGER.info(f"config = {ocpp_config}")
     return True
 
 
@@ -352,7 +351,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up this integration from config entry."""
     if hass.data.get(DOMAIN) is None:
         hass.data.setdefault(DOMAIN, {})
-        _LOGGER.info(entry.data)
 
     central_sys = await CentralSystem.create(hass, entry)
 

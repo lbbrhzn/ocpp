@@ -4,15 +4,19 @@ import asyncio
 import base64
 import contextlib
 import logging
+from unittest.mock import patch
 
 import pytest
 import websockets
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 from websockets.exceptions import InvalidStatus
 from websockets.headers import build_authorization_basic
 from websockets.protocol import State
 
-from custom_components.ocpp.const import CONF_AUTHORIZATION_KEY
+from custom_components.ocpp import async_setup_entry
+from custom_components.ocpp.const import CONF_AUTHORIZATION_KEY, CONF_CPIDS, DOMAIN
 
+from .const import MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
 CP_ID = "CP_auth"
@@ -198,3 +202,21 @@ async def test_strictly_decoded_password_is_refused(
             pass
     assert err.value.response.status_code == 401
     assert CP_ID not in cs.charge_points
+
+
+async def test_entry_setup_without_yaml_keeps_key_out_of_logs(hass, caplog):
+    """Even a failed first setup must keep the charger's key private."""
+    data = MOCK_CONFIG_DATA.copy()
+    data[CONF_CPIDS] = [{CP_ID: {CONF_AUTHORIZATION_KEY: KEY}}]
+    entry = MockConfigEntry(domain=DOMAIN, data=data)
+    assert DOMAIN not in hass.data
+    with (
+        caplog.at_level(logging.DEBUG, logger="custom_components.ocpp"),
+        patch(
+            "custom_components.ocpp.CentralSystem.create",
+            side_effect=OSError("offline"),
+        ),
+        pytest.raises(OSError, match="offline"),
+    ):
+        await async_setup_entry(hass, entry)
+    assert KEY not in caplog.text
