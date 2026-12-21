@@ -79,8 +79,14 @@ async def test_setup_keeps_authorization_list_out_of_logs(hass, caplog):
     config = _yaml_config()
     with caplog.at_level("DEBUG", logger="custom_components.ocpp"):
         assert await async_setup(hass, {DOMAIN: config})
-    assert hass.data[DOMAIN][CONFIG] == config
-    for private in ("46aa1ad9", "TAG_NO_STATUS", "whisky_room", "Guest Room"):
+    assert hass.data[DOMAIN][CONFIG] == _yaml_config()
+    for private in (
+        "46aa1ad9",
+        "TAG_NO_STATUS",
+        "whisky_room",
+        "no_status",
+        "Guest Room",
+    ):
         assert private not in caplog.text
 
 
