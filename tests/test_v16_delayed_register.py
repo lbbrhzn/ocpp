@@ -192,6 +192,7 @@ async def test_delayed_register_is_not_activity(hass, with_voltage):
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
     cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
     cp._tx_indeterminate.add(1)
+    cp._metrics[(1, Session.session_time)].value = 7
     delayed = _reading(40, 99)
     if with_voltage:
         delayed["sampled_value"].append(
@@ -199,6 +200,7 @@ async def test_delayed_register_is_not_activity(hass, with_voltage):
         )
     cp.on_meter_values(1, [delayed], transaction_id=tx)
     assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_time)].value == 7
     if with_voltage:
         assert cp._metrics[(1, "Voltage")].value == 231
 
@@ -211,4 +213,20 @@ async def test_older_group_with_a_higher_total(hass):
     mixed = _reading(3, 99)
     mixed["sampled_value"].extend(_reading(3, 102)["sampled_value"])
     cp.on_meter_values(1, [_reading(55, 101), mixed], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_requested_boot_keeps_register_order(hass):
+    """A requested boot report is not evidence that the charger's clock reset."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    voltage = _reading(1, 230, measurand="Voltage", unit="V")
+    cp.on_meter_values(1, [voltage], transaction_id=tx)
+    assert 1 not in cp._last_register
+    cp.on_meter_values(1, [_reading(13, 101)], transaction_id=tx)
+    cp.triggered_boot_notification = True
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    await hass.async_block_till_done()
+    cp.on_meter_values(1, [_reading(2, 99), _reading(20, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
