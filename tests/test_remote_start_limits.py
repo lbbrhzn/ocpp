@@ -386,6 +386,7 @@ async def test_remote_start_target(hass, station, port, flat):
         v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
     )
     switch = ChargePointSwitch(central, "garage", SWITCHES[0], port, flat)
+    await switch.async_update()
     attrs = switch.extra_state_attributes
     assert attrs == {
         "devid": "garage",
@@ -393,12 +394,13 @@ async def test_remote_start_target(hass, station, port, flat):
         "charger_generation": cp.charger_generation,
         "transaction_id": None,
     }
-    assert (
-        ChargePointSwitch(central, "garage", SWITCHES[1]).extra_state_attributes is None
-    )
+    other = ChargePointSwitch(central, "garage", SWITCHES[1])
+    await other.async_update()
+    assert other.extra_state_attributes is None
     await start(devid=attrs["devid"], conn_id=attrs["conn_id"], id_tag="001")
     assert frames == [("RemoteStartTransaction", {"connectorId": port, "idTag": "001"})]
     tx = cp.on_start_transaction(port, "001", 0)
+    await switch.async_update()
     assert switch.extra_state_attributes["transaction_id"] == str(tx.transaction_id)
 
 

@@ -236,12 +236,11 @@ class ChargePointSwitch(RestoreEntity, SwitchEntity):
             object_id = f"{self.cpid}_{self.entity_description.key}"
         self.entity_id = f"{SWITCH_DOMAIN}.{slugify(object_id)}"
 
-    @property
-    def extra_state_attributes(self) -> dict | None:
+    async def async_update(self) -> None:
         """Expose the start action target even before session limits are available."""
         if not self.entity_description.transaction_bound or not self.connector_id:
-            return None
-        return {
+            return
+        self._attr_extra_state_attributes = {
             "devid": self.cpid,
             "conn_id": self.connector_id,
             "charger_generation": self.central_system.charger_generation(self.cpid),
