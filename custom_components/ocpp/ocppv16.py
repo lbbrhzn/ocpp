@@ -10,6 +10,7 @@ import math
 import re
 
 import time
+from typing import NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -160,6 +161,15 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     return supports_amps, supports_watts
 
 
+class _Register(NamedTuple):
+    """Keep the original reading at the time boundary through clock rollback."""
+
+    stamp: tuple[datetime, str] | None
+    original: Decimal
+    highest: Decimal
+    location: str
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -183,9 +193,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._last_register: dict[
-            int, tuple[tuple[datetime, str] | None, Decimal, str]
-        ] = {}
+        self._last_register: dict[int, _Register] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -1824,12 +1832,19 @@ class ChargePoint(cp):
         ):
             return None
         try:
-            value = Decimal(str(sample.get(om.value)))
+            raw = str(sample.get(om.value))
+            if "_" in raw:
+                return None
+            value = Decimal(raw)
         except InvalidOperation:
             return None
         if not value.is_finite() or not math.isfinite(float(value)) or value < 0:
             return None
-        return value if sample.get(om.unit) == "kWh" else value / 1000
+        if sample.get(om.unit) == "kWh":
+            return value
+        # Shift the decimal point without rounding a long Wh reading.
+        sign, digits, exponent = value.as_tuple()
+        return Decimal((sign, digits, int(exponent) - 3))
 
     @staticmethod
     def _register_time(timestamp):
@@ -1840,13 +1855,13 @@ class ChargePoint(cp):
             return None
         if stamp.tzinfo is None:
             return None
-        fraction = re.search(r"[Tt][0-9:]+[.,]([0-9]+)", timestamp)
+        fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
     def _ordered_registers(self, samples, timestamp, latest):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
-        previous = latest[0] if latest else None
+        previous = latest.stamp if latest else None
         fresh = previous is None or stamp is None or stamp >= previous
         # Invalid periodic totals must not become zero through the generic
         # parser or settle an uncertain stop. Leave other telemetry alone.
@@ -1871,26 +1886,26 @@ class ChargePoint(cp):
         ]
         if not totals:
             return samples, latest, fresh
-        location = latest[2] if latest else totals[0][0]
+        location = latest.location if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
             location = "Outlet"
         highest = max((v for place, v in totals if place == location), default=None)
         if highest is None:
             return self._without_registers(samples), latest, fresh
         selected = self._without_registers(samples, location)
-        if latest and latest[2] == location:
+        if latest and latest.location == location:
             if stamp is None:
                 # Missing time must not erase a valid boundary.
                 return selected, latest, True
-            if stamp == previous and highest == latest[1]:
-                return selected, latest, False
+            if stamp == previous and highest in (latest.original, latest.highest):
+                return self._without_registers(samples), latest, False
             if not fresh:
                 # Compare decimal energy across units without a tolerance
                 # that could turn a real increase into a duplicate.
-                if highest <= latest[1]:
+                if highest <= latest.highest:
                     return self._without_registers(samples), latest, False
-                stamp = previous
-        return selected, (stamp, highest, location), True
+                return selected, latest._replace(highest=highest), True
+        return selected, _Register(stamp, highest, highest, location), True
 
     @staticmethod
     def _without_registers(samples, keep=None):

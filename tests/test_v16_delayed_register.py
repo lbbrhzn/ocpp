@@ -360,3 +360,32 @@ async def test_register_activity_boundary(hass, kind):
     cp.on_meter_values(1, [report], transaction_id=tx)
     assert (1 in cp._tx_indeterminate) == (kind != "advance")
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(1)
+
+
+@pytest.mark.parametrize("clock", ["rollback", "missing"])
+async def test_replay_at_previous_boundary(hass, clock):
+    """A later advance must not make the previous boundary a new reading."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    original = _reading(55, 101)
+    advance = _reading(3, 102)
+    if clock == "missing":
+        advance.pop("timestamp")
+    cp.on_meter_values(1, [original, advance], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [original], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+def test_exact_wh_conversion():
+    """Reject malformed separators and preserve significant decimal digits."""
+    assert ChargePoint._periodic_total({"value": "1__01"}) is None
+    kwh = ChargePoint._periodic_total(
+        {"value": "101.00000000000000000000000001", "unit": "kWh"}
+    )
+    assert kwh > 101
+    assert kwh == ChargePoint._periodic_total(
+        {"value": "101000.00000000000000000000001"}
+    )
