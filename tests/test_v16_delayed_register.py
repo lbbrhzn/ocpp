@@ -324,3 +324,39 @@ async def test_submicrosecond_order(hass):
         report["timestamp"] = f"2026-12-19T17:04:13.{digits}Z"
         cp.on_meter_values(1, [report], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 0.5
+
+
+async def test_location_survives_unknown_time(hass):
+    """The outlet remains the preferred location even without a clock."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    first = _reading(1, 101)
+    first.pop("timestamp")
+    cp.on_meter_values(
+        1, [first, _reading(55, 250, location="Inlet")], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    cp.on_meter_values(
+        1, [_reading(20, 102), first, _reading(2, 99)], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "lowercase", "advance"])
+async def test_register_activity_boundary(hass, kind):
+    """Neither exact retries nor older timestamps prove new activity."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    first = _reading(13, 101)
+    first["timestamp"] = "2026-12-19t17:04:13.1234569Z"
+    cp.on_meter_values(1, [first], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    report = _reading(3, "101.0000000000005") if kind == "advance" else first.copy()
+    if kind == "lowercase":
+        report = _reading(13, 99)
+        report["timestamp"] = "2026-12-19T17:04:13.1234561Z"
+    cp.on_meter_values(1, [report], transaction_id=tx)
+    assert (1 in cp._tx_indeterminate) == (kind != "advance")
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(1)

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal, InvalidOperation
 import hashlib
 import logging
 import math
@@ -182,7 +183,9 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._last_register: dict[int, tuple[tuple[datetime, str], float, str]] = {}
+        self._last_register: dict[
+            int, tuple[tuple[datetime, str] | None, Decimal, str]
+        ] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -1821,10 +1824,10 @@ class ChargePoint(cp):
         ):
             return None
         try:
-            value = float(sample.get(om.value))
-        except (TypeError, ValueError, OverflowError):
+            value = Decimal(str(sample.get(om.value)))
+        except InvalidOperation:
             return None
-        if not math.isfinite(value) or value < 0:
+        if not value.is_finite() or not math.isfinite(float(value)) or value < 0:
             return None
         return value if sample.get(om.unit) == "kWh" else value / 1000
 
@@ -1837,13 +1840,14 @@ class ChargePoint(cp):
             return None
         if stamp.tzinfo is None:
             return None
-        fraction = re.search(r"T[0-9:]+[.,]([0-9]+)", timestamp)
+        fraction = re.search(r"[Tt][0-9:]+[.,]([0-9]+)", timestamp)
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
     def _ordered_registers(self, samples, timestamp, latest):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
-        fresh = latest is None or stamp is None or stamp >= latest[0]
+        previous = latest[0] if latest else None
+        fresh = previous is None or stamp is None or stamp >= previous
         # Invalid periodic totals must not become zero through the generic
         # parser or settle an uncertain stop. Leave other telemetry alone.
         samples = [
@@ -1874,14 +1878,18 @@ class ChargePoint(cp):
         if highest is None:
             return self._without_registers(samples), latest, fresh
         selected = self._without_registers(samples, location)
-        if stamp is None:
-            return selected, latest, True
-        if latest and latest[2] == location and not fresh:
-            # A clock rollback can advance the value without weakening the
-            # time boundary. Ignore conversion noise between Wh and kWh.
-            if highest <= latest[1] or math.isclose(highest, latest[1], rel_tol=1e-14):
-                return self._without_registers(samples), latest, False
-            stamp = latest[0]
+        if latest and latest[2] == location:
+            if stamp is None:
+                # Missing time must not erase a valid boundary.
+                return selected, latest, True
+            if stamp == previous and highest == latest[1]:
+                return selected, latest, False
+            if not fresh:
+                # Compare decimal energy across units without a tolerance
+                # that could turn a real increase into a duplicate.
+                if highest <= latest[1]:
+                    return self._without_registers(samples), latest, False
+                stamp = previous
         return selected, (stamp, highest, location), True
 
     @staticmethod
