@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import replace
 import hmac
@@ -1092,7 +1093,10 @@ class CentralSystem:
             "identifiers": {(DOMAIN, self.id)},
         }
 
-    def check_charger_available(func):
+    @staticmethod
+    def check_charger_available(
+        func: Callable[..., Awaitable],
+    ) -> Callable[..., Awaitable]:
         """Check charger is available before executing service with Decorator."""
 
         async def wrapper(self, call, *args, **kwargs):

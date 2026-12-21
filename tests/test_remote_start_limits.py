@@ -377,11 +377,12 @@ async def test_tag_authorization(hass, station):
 async def test_rejected_tag_no_retry(station):
     """A rejected custom start is never retried under a different identity."""
     cp, start, frames = station()
+    default = cp._remote_id_tag
     with pytest.raises(HomeAssistantError, match="rejected"):
         await start("Rejected", id_tag="car2")
     assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "car2"})]
     await start()
-    assert frames[-1][1]["idTag"] == cp._remote_id_tag
+    assert frames[-1][1]["idTag"] == default
 
 
 @pytest.mark.parametrize(("port", "flat"), [(1, True), (2, False)])
@@ -523,3 +524,6 @@ async def test_tag_collision_across_central_systems(hass, station):
     assert not frames
     await start()
     assert frames[0][1]["idTag"] == cp._remote_id_tag
+    other.cpids["shed"] = "Other"
+    await start(id_tag="001")
+    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 1, "idTag": "001"})
