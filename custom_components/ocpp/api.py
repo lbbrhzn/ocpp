@@ -1149,7 +1149,7 @@ class CentralSystem:
         await cp.data_transfer(vendor, message, data)
 
     @check_charger_available
-    async def handle_start_transaction(self, call, cp):
+    async def handle_start_transaction(self, call, cp, *, check_target=None):
         """Send one start request and surface failures to the caller."""
         if not isinstance(cp, ChargePointv16):
             raise HomeAssistantError("start_transaction requires OCPP 1.6")
@@ -1157,6 +1157,7 @@ class CentralSystem:
             accepted = await cp.start_transaction(
                 connector_id=call.data["conn_id"],
                 id_tag=call.data.get("id_tag"),
+                check_target=check_target,
                 limit_amps=call.data.get("limit_amps"),
                 limit_watts=call.data.get("limit_watts"),
                 duration=call.data.get("duration"),

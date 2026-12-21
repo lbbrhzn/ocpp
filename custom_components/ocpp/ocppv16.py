@@ -1390,6 +1390,7 @@ class ChargePoint(cp):
         limit_watts: int | None = None,
         duration: int | None = None,
         id_tag: str | None = None,
+        check_target: Callable[[], None] | None = None,
     ) -> bool:
         """Apply an optional ID tag and TxProfile to this request only."""
 
@@ -1413,6 +1414,8 @@ class ChargePoint(cp):
 
         def check() -> None:
             check_tag()
+            if check_target is not None:
+                check_target()
             if (
                 self._session_tokens.get(connector_id) is not session
                 or self.session_transaction_id(connector_id) != transaction

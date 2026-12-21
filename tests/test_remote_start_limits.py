@@ -335,7 +335,11 @@ async def test_one_shot_tag(station, tag):
     first = frames[0][1]
     assert first["idTag"] == tag
     assert first["connectorId"] == 2
-    assert first["chargingProfile"]["chargingSchedule"]["duration"] == 60
+    assert first["chargingProfile"]["chargingSchedule"] == {
+        "duration": 60,
+        "chargingRateUnit": "W",
+        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 6900}],
+    }
     assert frames[1] == ("RemoteStartTransaction", {"connectorId": 2, "idTag": default})
 
 
@@ -462,4 +466,30 @@ async def test_denied_tag_before_profile_discovery(hass, station, monkeypatch):
     with pytest.raises(HomeAssistantError, match="not authorized"):
         await start(id_tag="001", limit_amps=10)
     resolve.assert_not_awaited()
+    assert not frames
+
+
+@pytest.mark.parametrize("change", ["collision", "replaced", "moved", "unloaded"])
+async def test_tag_target_while_queued(hass, station, change):
+    """The selected HA identity may become ambiguous or change before dispatch."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(start(id_tag="001", limit_watts=6900))
+            await waiting.wait()
+            if change == "collision":
+                central.cpids["shed"] = "garage"
+            elif change == "replaced":
+                central.charge_points["CP"] = object()
+            elif change == "moved":
+                central.cpids["garage"] = "other"
+                central.charge_points["other"] = cp
+            else:
+                hass.data[DOMAIN] = {}
+        with pytest.raises(HomeAssistantError):
+            await pending
     assert not frames

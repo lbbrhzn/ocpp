@@ -226,20 +226,33 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         await _route("handle_clear_profile", call)
 
     async def _route_start_transaction(call: ServiceCall) -> None:
-        if "id_tag" in call.data:
-            # Never forward a card identifier to a raw identity that happens
-            # to match an offline or similarly named HA charger.
-            devid = call.data["devid"]
-            owner = _resolve_central_system(hass, devid)
-            if devid not in owner.cpids or any(
-                (devid in cs.charge_points or devid in cs.cpids.values())
-                and (cs is not owner or owner.cpids[devid] != devid)
-                for cs in _iter_central_systems(hass)
+        if "id_tag" not in call.data:
+            await _route("handle_start_transaction", call)
+            return
+        devid = call.data["devid"]
+        owner = _resolve_central_system(hass, devid)
+        identity = owner.cpids.get(devid)
+        target = owner.charge_points.get(identity)
+
+        def check_target() -> None:
+            """Keep the original HA binding through discovery and the send queue."""
+            if (
+                target is None
+                or _resolve_central_system(hass, devid) is not owner
+                or owner.cpids.get(devid) != identity
+                or owner.charge_points.get(identity) is not target
+                or any(
+                    (devid in cs.charge_points or devid in cs.cpids.values())
+                    and (cs is not owner or identity != devid)
+                    for cs in _iter_central_systems(hass)
+                )
             ):
                 raise HomeAssistantError(
                     "Tagged starts require an unambiguous HA charger ID"
                 )
-        await _route("handle_start_transaction", call)
+
+        check_target()
+        await owner.handle_start_transaction(call, check_target=check_target)
 
     async def _route_set_charge_rate(call: ServiceCall) -> None:
         await _route("handle_set_charge_rate", call)
