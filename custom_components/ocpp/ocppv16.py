@@ -1839,7 +1839,13 @@ class ChargePoint(cp):
         highest = max((value for value in totals if value is not None), default=None)
         if highest is None:
             return samples, latest
-        if latest and stamp < latest[0] and highest <= latest[1]:
+        if latest and stamp < latest[0]:
+            # A clock rollback can advance the value without weakening the
+            # time boundary. Ignore conversion noise between Wh and kWh.
+            if highest > latest[1] and not math.isclose(
+                highest, latest[1], rel_tol=1e-14
+            ):
+                return samples, (latest[0], highest)
             # A phase or clock sample could otherwise become the new total
             # when the parser selects a register from the remaining samples.
             return [
@@ -2022,16 +2028,21 @@ class ChargePoint(cp):
                 active_tx,
             )
 
-        track_register = transaction_matches and not tx_ended
+        track_register = bool(transaction_id and transaction_id == active_tx)
         latest = self._last_register.get(connector_id)
+        has_activity = False
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
+                original = samples
                 samples, latest = self._ordered_registers(
-                    samples, bucket.get("timestamp"), latest
+                    original, bucket.get("timestamp"), latest
                 )
+                # Telemetry beside a rejected register is just as old.
+                if samples and len(samples) == len(original):
+                    has_activity = True
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
@@ -2047,8 +2058,12 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            meter_values.append(measurands)
+            if measurands:
+                meter_values.append(measurands)
 
+        if track_register and not meter_values and not tx_ended:
+            # Discarded samples cannot confirm that a held connector is running.
+            return call_result.MeterValues()
         self.process_measurands(meter_values, transaction_matches, connector_id)
 
         # The closing values are the last thing a charger sends for a session and
@@ -2056,7 +2071,7 @@ class ChargePoint(cp):
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
             self._zero_flow_measurands(connector_id)
-        elif track_register and latest is not None:
+        if track_register and latest is not None:
             self._last_register[connector_id] = latest
 
         # A sample for the transaction a held connector still has settles it as
@@ -2066,14 +2081,14 @@ class ChargePoint(cp):
                 # The connector's own transaction is over, which is evidence
                 # of how it ended; an unattributed stop is not claimed here.
                 self._resolve_indeterminate(connector_id, running=False, claim=False)
-            elif transaction_matches:
+            elif transaction_matches and has_activity:
                 self._resolve_indeterminate(connector_id, running=True)
 
         # Session time comes from the recorded start, never from the id. The
         # closing values leave the final figure alone. A held connector only
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
-        if tx_has_id and transaction_matches and not tx_ended:
+        if tx_has_id and transaction_matches and not tx_ended and has_activity:
             started_at = self._ensure_session_start(connector_id, transaction_id)
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)

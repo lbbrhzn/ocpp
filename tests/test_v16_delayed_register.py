@@ -158,3 +158,57 @@ async def test_equal_queued_value_does_not_move_time_back(hass):
 def test_non_periodic_totals_do_not_establish_order(fields):
     """Only periodic unphased import energy is comparable."""
     assert ChargePoint._periodic_total({"value": "500", **fields}) is None
+
+
+@pytest.mark.parametrize("scenario", ["rollback", "units", "closing"])
+async def test_order_survives_mixed_reports(hass, scenario):
+    """Keep the original time boundary when the clock or unit changes."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101.0011)], transaction_id=tx)
+    if scenario == "rollback":
+        cp.on_meter_values(1, [_reading(3, 102)], transaction_id=tx)
+    if scenario == "units":
+        cp.on_meter_values(1, [_reading(3, 101001.1, unit="Wh")], transaction_id=tx)
+    reports = [_reading(40, 99)]
+    if scenario == "closing":
+        reports.append(
+            _reading(56, 230, measurand="Voltage", unit="V", context="Transaction.End")
+        )
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
+        2 if scenario == "rollback" else 1.001
+    )
+    if scenario == "closing":
+        assert cp._metrics[(1, "Voltage")].value == 230
+
+
+@pytest.mark.parametrize("with_voltage", [False, True])
+async def test_delayed_register_is_not_activity(hass, with_voltage):
+    """A discarded report cannot resolve a connector with an uncertain stop."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    delayed = _reading(40, 99)
+    if with_voltage:
+        delayed["sampled_value"].append(
+            {"measurand": "Voltage", "value": "231", "unit": "V"}
+        )
+    cp.on_meter_values(1, [delayed], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    if with_voltage:
+        assert cp._metrics[(1, "Voltage")].value == 231
+
+
+async def test_older_group_with_a_higher_total(hass):
+    """Use the highest periodic total even with other readings in the bucket."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    mixed = _reading(3, 99)
+    mixed["sampled_value"].extend(_reading(3, 102)["sampled_value"])
+    cp.on_meter_values(1, [_reading(55, 101), mixed], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
