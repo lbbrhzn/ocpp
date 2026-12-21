@@ -152,8 +152,18 @@ def _validate_start(data: dict) -> dict:
     return data
 
 
+def _exact_tagged_address(data):
+    """Do not coerce a tagged request into a different charger address."""
+    if isinstance(data, dict) and "id_tag" in data:
+        address = data.get("devid")
+        if not isinstance(address, str) or address != address.strip():
+            raise vol.Invalid("Use the exact HA charger ID for a tagged start")
+    return data
+
+
 START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
     vol.All(
+        _exact_tagged_address,
         {
             vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
             vol.Optional("conn_id", default=1): _START_INTEGER,

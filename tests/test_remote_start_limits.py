@@ -493,3 +493,14 @@ async def test_tag_target_while_queued(hass, station, change):
         with pytest.raises(HomeAssistantError):
             await pending
     assert not frames
+
+
+@pytest.mark.parametrize("address", [" garage ", "garage\n", 12])
+async def test_exact_address_for_tagged_starts(station, address):
+    """Do not strip or coerce a tagged destination into another identifier."""
+    _, start, frames = station()
+    with pytest.raises(vol.Invalid):
+        await start(devid=address, id_tag="001")
+    assert not frames
+    await start(devid=" garage ")
+    assert len(frames) == 1
