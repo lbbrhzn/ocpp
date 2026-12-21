@@ -230,3 +230,49 @@ async def test_requested_boot_keeps_register_order(hass):
     await hass.async_block_till_done()
     cp.on_meter_values(1, [_reading(2, 99), _reading(20, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize("layout", ["split", "together", "reversed"])
+async def test_independent_meter_locations(hass, layout):
+    """An inlet reading cannot hide a valid outlet total or change its clock."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(13, 101, location="Outlet")], transaction_id=tx)
+    inlet = _reading(55, 250, location="Inlet")
+    inlet["sampled_value"].append({"measurand": "Voltage", "unit": "V", "value": "230"})
+    if layout == "split":
+        cp.on_meter_values(1, [inlet], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 1
+        cp.on_meter_values(1, [_reading(20, 102)], transaction_id=tx)
+    else:
+        inlet["sampled_value"].extend(_reading(55, 102)["sampled_value"])
+        if layout == "reversed":
+            inlet["sampled_value"].reverse()
+        cp.on_meter_values(1, [inlet], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(2, 99, location="Outlet")], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    assert cp._metrics[(1, "Voltage")].value == 230
+
+
+async def test_inlet_only_register(hass):
+    """An inlet-only charger still has a comparable periodic register."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    reports = [
+        _reading(t, v, location="Inlet") for t, v in [(13, 101), (2, 99), (20, 102)]
+    ]
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_switch_from_inlet_to_default_outlet(hass):
+    """The first outlet total starts a new timeline even if the inlet was newer."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(
+        1, [_reading(55, 250, location="Inlet"), _reading(20, 102)], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 2

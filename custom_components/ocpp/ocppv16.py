@@ -181,7 +181,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._last_register: dict[int, tuple[datetime, float]] = {}
+        self._last_register: dict[int, tuple[datetime, float, str]] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -1835,30 +1835,44 @@ class ChargePoint(cp):
             return samples, latest
         if stamp.tzinfo is None:
             return samples, latest
-        totals = [self._periodic_total(sample) for sample in samples]
-        highest = max((value for value in totals if value is not None), default=None)
-        if highest is None:
+        # HA has one session energy sensor per connector. Prefer the
+        # outlet (also the OCPP default) over the station inlet. Never use
+        # an inlet time or register as the boundary for an outlet sample.
+        totals = [
+            (sample.get(om.location, "Outlet"), value)
+            for sample in samples
+            if (value := self._periodic_total(sample)) is not None
+        ]
+        if not totals:
             return samples, latest
-        if latest and stamp < latest[0]:
+        location = latest[2] if latest else totals[0][0]
+        if any(place == "Outlet" for place, _ in totals):
+            location = "Outlet"
+        highest = max((v for place, v in totals if place == location), default=None)
+        if highest is None:
+            return self._without_registers(samples), latest
+        if latest and latest[2] == location and stamp < latest[0]:
             # A clock rollback can advance the value without weakening the
             # time boundary. Ignore conversion noise between Wh and kWh.
-            if highest > latest[1] and not math.isclose(
-                highest, latest[1], rel_tol=1e-14
-            ):
-                return samples, (latest[0], highest)
-            # A phase or clock sample could otherwise become the new total
-            # when the parser selects a register from the remaining samples.
-            return [
-                sample
-                for sample in samples
-                if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-                or sample.get(om.context)
-                in (
-                    ReadingContext.transaction_begin.value,
-                    ReadingContext.transaction_end.value,
-                )
-            ], latest
-        return samples, (stamp, highest)
+            if highest <= latest[1] or math.isclose(highest, latest[1], rel_tol=1e-14):
+                return self._without_registers(samples), latest
+            stamp = latest[0]
+        return self._without_registers(samples, location), (stamp, highest, location)
+
+    @staticmethod
+    def _without_registers(samples, keep=None):
+        """Keep unrelated telemetry without promoting a secondary energy sample."""
+        return [
+            sample
+            for sample in samples
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.context)
+            in (
+                ReadingContext.transaction_begin.value,
+                ReadingContext.transaction_end.value,
+            )
+            or (keep is not None and sample.get(om.location, "Outlet") == keep)
+        ]
 
     async def async_update_device_info_v16(self, boot_info: dict):
         """Update device info asynchronuously."""
@@ -2037,11 +2051,14 @@ class ChargePoint(cp):
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
                 original = samples
+                previous = latest
                 samples, latest = self._ordered_registers(
                     original, bucket.get("timestamp"), latest
                 )
                 # Telemetry beside a rejected register is just as old.
-                if samples and len(samples) == len(original):
+                if samples and (
+                    latest is not previous or len(samples) == len(original)
+                ):
                     has_activity = True
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
