@@ -181,6 +181,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._last_register: dict[int, tuple[datetime, float]] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -422,6 +423,7 @@ class ChargePoint(cp):
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._tx_started_at.pop(connector_id, None)
+        self._last_register.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
@@ -1806,6 +1808,52 @@ class ChargePoint(cp):
 
         return SetVariableResult.accepted
 
+    @staticmethod
+    def _periodic_total(sample):
+        """Read an unphased periodic import register in kWh, including defaults."""
+        if (
+            sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.phase) is not None
+            or sample.get(om.context, ReadingContext.sample_periodic.value)
+            != ReadingContext.sample_periodic.value
+            or sample.get(om.unit, "Wh") not in ("Wh", "kWh")
+        ):
+            return None
+        try:
+            value = float(sample.get(om.value))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value if sample.get(om.unit) == "kWh" else value / 1000
+
+    def _ordered_registers(self, samples, timestamp, latest):
+        """Ignore older totals that do not advance. A clock correction need not stall energy."""
+        try:
+            stamp = datetime.fromisoformat(timestamp)
+        except (ValueError, TypeError):
+            return samples, latest
+        if stamp.tzinfo is None:
+            return samples, latest
+        totals = [self._periodic_total(sample) for sample in samples]
+        highest = max((value for value in totals if value is not None), default=None)
+        if highest is None:
+            return samples, latest
+        if latest and stamp < latest[0] and highest <= latest[1]:
+            # A phase or clock sample could otherwise become the new total
+            # when the parser selects a register from the remaining samples.
+            return [
+                sample
+                for sample in samples
+                if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or sample.get(om.context)
+                in (
+                    ReadingContext.transaction_begin.value,
+                    ReadingContext.transaction_end.value,
+                )
+            ], latest
+        return samples, (stamp, highest)
+
     async def async_update_device_info_v16(self, boot_info: dict):
         """Update device info asynchronuously."""
 
@@ -1974,10 +2022,17 @@ class ChargePoint(cp):
                 active_tx,
             )
 
+        track_register = transaction_matches and not tx_ended
+        latest = self._last_register.get(connector_id)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
-            for sampled_value in bucket.get(om.sampled_value.name, []):
+            samples = bucket.get(om.sampled_value.name, [])
+            if track_register:
+                samples, latest = self._ordered_registers(
+                    samples, bucket.get("timestamp"), latest
+                )
+            for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
                 # Where an empty string is supplied convert to 0
@@ -2001,6 +2056,8 @@ class ChargePoint(cp):
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
             self._zero_flow_measurands(connector_id)
+        elif track_register and latest is not None:
+            self._last_register[connector_id] = latest
 
         # A sample for the transaction a held connector still has settles it as
         # running; the closing values of that transaction settle it as over.
@@ -2033,6 +2090,8 @@ class ChargePoint(cp):
             interval=3600,
             status=RegistrationStatus.accepted.value,
         )
+        if not self.triggered_boot_notification:
+            self._last_register.clear()
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
 
@@ -2134,6 +2193,7 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "started a new transaction"
                 )
+            self._last_register.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)
