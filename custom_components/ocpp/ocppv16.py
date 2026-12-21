@@ -1,6 +1,7 @@
 """Representation of a OCPP 1.6 charging station."""
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timedelta, UTC
 import hashlib
 import logging
@@ -11,7 +12,7 @@ import time
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.const import UnitOfTime
+from homeassistant.const import STATE_UNAVAILABLE, UnitOfTime
 from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 import voluptuous as vol
@@ -94,6 +95,7 @@ def _to_message_trigger(name: str) -> MessageTrigger | None:
 # Charge-rate defaults plus conservative electrical conversion fallbacks.
 _DEFAULT_LIMIT_AMPS = DEFAULT_MAX_CURRENT
 _DEFAULT_LIMIT_WATTS = 22000
+_REMOTE_START_PROFILE_BASE_ID = 4000
 
 # Limit connectors to prevent OOM in case a corrupted charger reports an invalid number.
 _MAX_CONNECTORS = 10
@@ -179,6 +181,8 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
+        self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -414,6 +418,7 @@ class ChargePoint(cp):
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
         self._report_transaction_end(connector_id, transaction_id)
+        self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._tx_started_at.pop(connector_id, None)
@@ -972,6 +977,38 @@ class ChargePoint(cp):
             )
         return rate_units, max_stack_level
 
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Read a connector or station schedule without changing profiles."""
+        req = call.GetCompositeSchedule(
+            connector_id=conn_id,
+            duration=duration,
+            charging_rate_unit=ChargingRateUnitType(charging_rate_unit)
+            if charging_rate_unit
+            else None,
+        )
+        resp = await self.call(req, suppress=False)
+        if resp.connector_id is not None and resp.connector_id != conn_id:
+            raise HomeAssistantError(
+                "The charger returned a schedule for another connector"
+            )
+        schedule = resp.charging_schedule
+        # The 1.6 schema validator parses fractional limits as Decimal.
+        # HA action responses need JSON numbers, including minChargingRate.
+        if schedule is not None:
+            if "min_charging_rate" in schedule:
+                schedule["min_charging_rate"] = float(schedule["min_charging_rate"])
+            for period in schedule["charging_schedule_period"]:
+                period["limit"] = float(period["limit"])
+        return {
+            "status": resp.status,
+            "connector_id": conn_id,
+            "reported_connector_id": resp.connector_id,
+            "schedule_start": resp.schedule_start,
+            "charging_schedule": schedule,
+        }
+
     async def _resolve_charge_rate(
         self,
         limit_amps: int | float | None,
@@ -1047,6 +1084,54 @@ class ChargePoint(cp):
                 om.charging_schedule: charging_schedule,
             },
         )
+
+    def session_limit_check(self, connector_id: int) -> Callable[[], None]:
+        """Capture the connection and transaction before a limit can queue."""
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+        transaction = self.session_transaction_id(connector_id)
+        started = self._tx_started_at.get(connector_id)
+
+        def check() -> None:
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.status == STATE_UNAVAILABLE
+                or self.charger_generation != generation
+                or self._active_tx.get(connector_id)
+                not in (None, int(transaction or 0))
+                or self.session_transaction_id(connector_id) != transaction
+                # MeterValues can supply the first start time after a restart.
+                or (
+                    started is not None
+                    and self._tx_started_at.get(connector_id) != started
+                )
+                or self.transaction_is_unsafe(connector_id)
+            ):
+                raise HomeAssistantError(
+                    f"Session limit not sent: connection or transaction on "
+                    f"connector {connector_id} changed or is no longer safe"
+                )
+
+        return check
+
+    async def set_session_limit(self, connector_id: int, limit_amps: float) -> bool:
+        """Keep the original session across preparation and the OCPP call queue."""
+        # python-ocpp awaits _send in the calling task. Other calls on this
+        # charger, including replies to incoming messages, keep their own task.
+        task = asyncio.current_task()
+        self._send_checks[task] = self.session_limit_check(connector_id)
+        try:
+            return await super().set_session_limit(connector_id, limit_amps)
+        finally:
+            del self._send_checks[task]
+
+    async def _send(self, message):
+        """python-ocpp calls this under its call lock, after schema validation."""
+        if check := self._send_checks.get(asyncio.current_task()):
+            check()
+        await super()._send(message)
 
     async def prepare_session_limit(
         self,
@@ -1297,13 +1382,79 @@ class ChargePoint(cp):
             )
             return False
 
-    async def start_transaction(self, connector_id: int = 1):
-        """Remote start a transaction."""
+    async def start_transaction(
+        self,
+        connector_id: int = 1,
+        *,
+        limit_amps: float | None = None,
+        limit_watts: int | None = None,
+        duration: int | None = None,
+    ) -> bool:
+        """Optionally include a low-priority TxProfile in the remote start."""
+        # Resolving the optional profile may already await a charger reply.
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+        # MeterValues can restore a transaction without a StartTransaction.
+        # The token also catches a session that starts and ends while queued.
+        session = self._session_tokens.get(connector_id)
+        transaction = self.session_transaction_id(connector_id)
+
+        def check() -> None:
+            if (
+                self._session_tokens.get(connector_id) is not session
+                or self.session_transaction_id(connector_id) != transaction
+            ):
+                raise HomeAssistantError("Remote start not sent: session changed")
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.charger_generation != generation
+                or self.status == STATE_UNAVAILABLE
+            ):
+                raise HomeAssistantError(
+                    "Remote start not sent: charger connection changed or unavailable"
+                )
+
+        profile = None
+        if limit_amps is not None or limit_watts is not None:
+            if not (int(self.supported_features or 0) & prof.SMART):
+                raise HomeAssistantError(
+                    "Smart charging is not supported by this charger"
+                )
+            unit, value, _ = await self._resolve_charge_rate(
+                limit_amps, limit_watts, connector_id
+            )
+            if not math.isfinite(value) or value <= 0:
+                raise HomeAssistantError("Invalid charging limit after unit conversion")
+            schedule = {
+                om.charging_rate_unit: unit,
+                om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],
+            }
+            if duration is not None:
+                schedule["duration"] = duration
+            # The charger binds this profile to the transaction it starts.
+            # Keep the Session Current Limit slider's id independent.
+            profile = {
+                om.charging_profile_id: _REMOTE_START_PROFILE_BASE_ID + connector_id,
+                om.stack_level: 0,
+                om.charging_profile_kind: ChargingProfileKindType.relative.value,
+                om.charging_profile_purpose: ChargingProfilePurposeType.tx_profile.value,
+                om.charging_schedule: schedule,
+            }
+
         _LOGGER.info("Start transaction with remote ID tag: %s", self._remote_id_tag)
         req = call.RemoteStartTransaction(
-            connector_id=connector_id, id_tag=self._remote_id_tag
+            connector_id=connector_id,
+            id_tag=self._remote_id_tag,
+            charging_profile=profile,
         )
-        resp = await self.call(req)
+        task = asyncio.current_task()
+        self._send_checks[task] = check
+        try:
+            resp = await self.call(req)
+        finally:
+            del self._send_checks[task]
         _LOGGER.debug(
             "RemoteStartTransaction to %s connector=%s answered: %s",
             self.id,
@@ -1318,6 +1469,67 @@ class ChargePoint(cp):
                 f"Warning: Start transaction failed with response {resp.status}"
             )
             return False
+
+    def _stop_owner(self, tx_id: int, *, allow_legacy: bool) -> int | None:
+        """Resolve an outbound ID without the inbound stop's single-live fallback."""
+        live = self._live_connectors()
+        owners = {
+            c
+            for c in live
+            if tx_id in (self._active_tx.get(c), self._metric_transaction(c))
+        }
+        if (
+            not live
+            and allow_legacy
+            and self.num_connectors == 1
+            and self.active_transaction_id == tx_id
+        ):
+            # Older single-port stations may only have a global ID.
+            owners.add(1)
+        if len(owners) != 1 or tx_id in self._unsafe_transaction_ids():
+            return None
+        owner = owners.pop()
+        if (
+            self._ended_tx.get(owner) == tx_id
+            or owner in self._tx_indeterminate
+            or self._metric_transaction(owner) not in (0, tx_id)
+            or self._active_tx.get(owner) not in (None, 0, tx_id)
+        ):
+            return None
+        return owner
+
+    def _remote_stop_check(self, connector_id, tx_id: int) -> Callable[[], None]:
+        """Capture the selected owner, even for a global stop."""
+        owner = self._stop_owner(tx_id, allow_legacy=True)
+        if owner is None or connector_id not in (None, 0, owner):
+            raise HomeAssistantError("Remote stop not sent: transaction owner unclear")
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+        token = self._session_tokens.get(owner)
+        started = self._tx_started_at.get(owner)
+        mapped = bool(self._active_tx.get(owner))
+        # Never downgrade connector-specific evidence to a station-wide ID.
+        legacy = not mapped and not self._metric_transaction(owner)
+
+        def check() -> None:
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.status == STATE_UNAVAILABLE
+                or self.charger_generation != generation
+                or self._session_tokens.get(owner) is not token
+                or self._stop_owner(tx_id, allow_legacy=legacy) != owner
+                or (legacy and self.active_transaction_id != tx_id)
+                or (mapped and not self._active_tx.get(owner))
+                # A first meter reading can supply a missing start time.
+                or (started is not None and self._tx_started_at.get(owner) != started)
+            ):
+                raise HomeAssistantError(
+                    "Remote stop not sent: connection or transaction changed"
+                )
+
+        return check
 
     async def stop_transaction(self, connector_id: int | None = None):
         """Request remote stop of current transaction.
@@ -1379,7 +1591,14 @@ class ChargePoint(cp):
             return True
 
         req = call.RemoteStopTransaction(transaction_id=tx_id)
-        resp = await self.call(req)
+        # python-ocpp awaits _send in this task. Other requests and inbound
+        # replies must never inherit the stop's precondition.
+        task = asyncio.current_task()
+        self._send_checks[task] = self._remote_stop_check(connector_id, tx_id)
+        try:
+            resp = await self.call(req)
+        finally:
+            del self._send_checks[task]
         if resp.status == RemoteStartStopStatus.accepted:
             return True
 
@@ -1906,6 +2125,7 @@ class ChargePoint(cp):
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
             tx_id = self._allocate_transaction_id()
+            self._session_tokens[connector_id] = object()
             self._ended_tx.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it

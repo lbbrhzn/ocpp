@@ -492,3 +492,65 @@ async def test_localhost_idle_reconnect_keeps_replacement_open(hass, socket_enab
                     *([replacement] if replacement else []),
                     return_exceptions=True,
                 )
+
+
+async def test_half_open_reconnect_aborts_stale_transport_within_retirement_budget(
+    hass, socket_enabled
+):
+    """Admit replacement when the prior peer never answers the Close frame (#2277)."""
+    cp = _mk_cp(hass)
+    cp.post_connect_success = True
+
+    accepted = asyncio.Queue()
+
+    async def handler(connection):
+        """Expose each accepted loopback socket until closed or aborted."""
+        await accepted.put(connection)
+        await connection.wait_closed()
+
+    # Default close_timeout=10 matches production CentralSystem and equals the
+    # 10s retirement deadline that previously raced and rejected reconnects.
+    async with serve(
+        handler, "127.0.0.1", 0, ping_interval=None, close_timeout=10
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with connect(
+            f"ws://127.0.0.1:{port}", ping_interval=None, close_timeout=0
+        ) as first:
+            # Simulate a half-open network drop: prevent the stale client from
+            # reading the server's Close frame or sending a Close reply/FIN.
+            first.transport.pause_reading()
+            first.protocol.send_close = lambda *args, **kwargs: None
+            cp._connection = await accepted.get()
+            old = cp._connection
+            runner = asyncio.create_task(cp.start())
+            replacement = None
+            try:
+                await ticks()
+                async with connect(
+                    f"ws://127.0.0.1:{port}", ping_interval=None
+                ) as second:
+                    new = await accepted.get()
+                    start = asyncio.get_running_loop().time()
+                    replacement = asyncio.create_task(cp.reconnect(new))
+                    await asyncio.wait_for(old.wait_closed(), 3)
+                    await ticks()
+                    elapsed = asyncio.get_running_loop().time() - start
+                    assert elapsed < 3.0
+                    assert old.state is State.CLOSED
+                    assert cp._connection is new
+                    assert new.state is State.OPEN
+                    assert cp.status == "ok"
+                    assert not replacement.done()
+                    pong = await second.ping()
+                    await asyncio.wait_for(pong, 1)
+                    await cp.stop()
+                    await asyncio.wait_for(second.wait_closed(), 1)
+            finally:
+                first.transport.abort()
+                await cp.stop()
+                await asyncio.gather(
+                    runner,
+                    *([replacement] if replacement else []),
+                    return_exceptions=True,
+                )

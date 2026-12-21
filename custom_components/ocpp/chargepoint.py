@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
@@ -268,6 +268,10 @@ class MeasurandValue:
     location: str | None
 
 
+class _DeferSchedule(Exception):
+    """Release the call lock before waiting for a pending control command."""
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -283,7 +287,7 @@ class ChargePoint(cp):
     ):
         """Instantiate a ChargePoint."""
 
-        super().__init__(id, connection, 10)
+        super().__init__(id, connection, charger.response_timeout)
         if version == OcppVersion.V16:
             self._call = callv16
             self._call_result = call_resultv16
@@ -325,6 +329,10 @@ class ChargePoint(cp):
         self.tasks = None
         self._session = None
         self._start_pending = True
+        self._pending_controls = 0
+        self._controls_done = asyncio.Event()
+        self._controls_done.set()
+        self._schedule_connections = {}
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
         self._charger_reports_session_energy = False
@@ -615,6 +623,65 @@ class ChargePoint(cp):
         clears station-wide profiles regardless of connector.
         """
         pass
+
+    async def call(self, payload, *args, **kwargs):
+        """Give stops and profile changes precedence over unsent schedule reads."""
+        if isinstance(
+            payload,
+            (
+                callv16.RemoteStopTransaction,
+                callv201.RequestStopTransaction,
+                callv16.SetChargingProfile,
+                callv201.SetChargingProfile,
+            ),
+        ):
+            # Register before python-ocpp awaits schema validation.
+            self._pending_controls += 1
+            self._controls_done.clear()
+            try:
+                return await super().call(payload, *args, **kwargs)
+            finally:
+                self._pending_controls -= 1
+                if not self._pending_controls:
+                    self._controls_done.set()
+
+        if not isinstance(
+            payload, (callv16.GetCompositeSchedule, callv201.GetCompositeSchedule)
+        ):
+            return await super().call(payload, *args, **kwargs)
+
+        task = asyncio.current_task()
+        self._schedule_connections[task] = (self._connection, self._reconnect_token)
+        try:
+            # The HA action's original timeout covers every wait and attempt.
+            while True:
+                await self._controls_done.wait()
+                try:
+                    return await super().call(payload, *args, **kwargs)
+                except _DeferSchedule:
+                    continue
+        finally:
+            del self._schedule_connections[task]
+
+    async def _send(self, message):
+        """Recheck under python-ocpp's call lock before sending any read bytes."""
+        target = self._schedule_connections.get(asyncio.current_task())
+        if target is not None:
+            connection, token = target
+            if self._connection is not connection or self._reconnect_token is not token:
+                raise HomeAssistantError(
+                    "Charger connection changed during schedule read"
+                )
+            if self._pending_controls:
+                # Waiting here would deadlock the control that needs this lock.
+                raise _DeferSchedule
+        await super()._send(message)
+
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Return the effective charging schedule reported by the charger."""
+        raise NotImplementedError
 
     async def set_station_charge_rate(
         self,
@@ -958,14 +1025,64 @@ class ChargePoint(cp):
         """Bound the aggregate close/child join; retain, never abandon, survivors."""
         connection = session["connection"]
         tasks = [task for task in session["tasks"] if task is not caller]
+        retirement_timeout = getattr(self, "_retirement_timeout", 10.0)
+        if session.get("superseding"):
+            close_grace = (
+                1.0
+                if retirement_timeout is None
+                else min(1.0, max(0.0, retirement_timeout / 2))
+            )
+        else:
+            ws_close_timeout = getattr(
+                getattr(self, "cs_settings", None), "websocket_close_timeout", None
+            )
+            if retirement_timeout is None:
+                close_grace = (
+                    10.0
+                    if ws_close_timeout is None
+                    else max(0.0, float(ws_close_timeout))
+                )
+            else:
+                headroom = min(2.0, max(0.0, retirement_timeout / 2))
+                close_grace = max(0.0, retirement_timeout - headroom)
+                if ws_close_timeout is not None:
+                    close_grace = min(close_grace, max(0.0, float(ws_close_timeout)))
+
+        def abort_transport():
+            """Abort an unresponsive underlying transport so close() unblocks."""
+            if getattr(connection, "state", None) is State.CLOSED:
+                return
+            transport = getattr(connection, "transport", None)
+            abort = getattr(transport, "abort", None)
+            if callable(abort):
+                _LOGGER.debug(
+                    f"Aborting unresponsive websocket transport to '{self.id}'"
+                )
+                try:
+                    abort()
+                except Exception as ex:
+                    _LOGGER.debug(
+                        f"Failed to abort websocket transport to '{self.id}': {ex}"
+                    )
 
         async def close():
             """Close this session's socket and cancel only its captured children."""
+            loop = asyncio.get_running_loop()
+            abort_handle = None
             try:
-                if connection.state is State.OPEN:
+                state = getattr(connection, "state", None)
+                if state is State.OPEN:
                     _LOGGER.debug(f"Closing websocket to '{self.id}'")
+                    abort_handle = loop.call_later(close_grace, abort_transport)
                     await connection.close()
+                elif state is State.CLOSING:
+                    abort_transport()
+            except asyncio.CancelledError:
+                abort_transport()
+                raise
             finally:
+                if abort_handle is not None:
+                    abort_handle.cancel()
                 for task in tasks:
                     task.cancel()
 
@@ -985,7 +1102,7 @@ class ChargePoint(cp):
         # wait_for/gather, this deadline includes a hostile close implementation.
         _, pending = await asyncio.wait(
             [close_task, *tasks],
-            timeout=getattr(self, "_retirement_timeout", 10.0),
+            timeout=retirement_timeout,
         )
         if pending:
             for task in pending:
@@ -1064,6 +1181,7 @@ class ChargePoint(cp):
                 # future reconnect. Keep old waiters' teardown outcome intact.
                 self._session = None
                 session = self._get_session()
+            session["superseding"] = True
             await self._stop_session(session)
             if any(
                 not task.done() for task in session.get("retirement", session["tasks"])
@@ -1287,6 +1405,10 @@ class ChargePoint(cp):
         )
         # get the authorization list
         auth_list = config.get(CONF_AUTH_LIST, {})
+        # The YAML schema makes it a mapping of entry name -> entry; a plain
+        # list of entries is accepted too.
+        if isinstance(auth_list, Mapping):
+            auth_list = auth_list.values()
         # search for the entry, based on the id_tag
         auth_status = None
         for auth_entry in auth_list:

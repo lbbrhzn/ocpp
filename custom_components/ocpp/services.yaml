@@ -148,6 +148,42 @@ get_configuration:
       advanced: true
       example: "WebSocketPingInterval"
 
+get_composite_schedule:
+  name: Get composite charging schedule
+  description: Read the effective charging schedule from an OCPP 1.6 or 2.0.1 charger. One request per charger at a time, with a one-second timeout.
+  fields:
+    devid:
+      name: Charger identifier
+      description: Either HA charger id or Ocpp id
+      required: false
+      advanced: true
+      example: charger
+    conn_id:
+      name: Connector identifier
+      description: Use 0 for the station or a connector number for its schedule (EVSE on 2.0.1).
+      required: false
+      advanced: false
+      example: 1
+      default: 1
+    duration:
+      name: Duration
+      description: Schedule duration in seconds (at least 1).
+      required: false
+      advanced: false
+      example: 3600
+      default: 3600
+    charging_rate_unit:
+      name: Charging rate unit
+      description: Optional charging rate unit requested from the charger
+      required: false
+      advanced: false
+      example: "W"
+      selector:
+        select:
+          options:
+            - "A"
+            - "W"
+
 get_diagnostics:
   name: Request diagnostic data from charger
   description: Specify server url to upload diagnostic data to (dependent on charger support), supported transfer protocols can be requested by the configuration key SupportedFileTransferProtocols
@@ -193,3 +229,30 @@ data_transfer:
       required: false
       advanced: true
       example: "ABC"
+
+start_transaction:
+  name: Start transaction
+  description: Request a remote start on OCPP 1.6. Optionally supply one limit in amps or watts. A limited start requires Smart Charging.
+  fields:
+    devid:
+      name: Charger identifier
+      description: Home Assistant charger ID or OCPP identity.
+      required: true
+      example: charger
+    conn_id:
+      name: Connector ID
+      description: Physical connector to start, numbered from 1.
+      default: 1
+      example: 1
+    limit_watts:
+      name: Power limit
+      description: Maximum power in whole watts. Leave empty when specifying current.
+      example: 6900
+    limit_amps:
+      name: Current limit
+      description: Maximum current in amps, with up to one decimal place. Leave empty when specifying power.
+      example: 10
+    duration:
+      name: Limit duration
+      description: Positive whole seconds from transaction start. Omit for the entire transaction. Expiry does not stop charging.
+      example: 60

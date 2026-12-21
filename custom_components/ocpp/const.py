@@ -34,6 +34,8 @@ CONF_PORT = ha.CONF_PORT
 CONF_SESSION_LIMIT_DEFAULT_PROFILE = "session_limit_default_profile"
 CONF_SKIP_SCHEMA_VALIDATION = "skip_schema_validation"
 CONF_FORCE_SMART_CHARGING = "force_smart_charging"
+CONF_RESPONSE_TIMEOUT = "response_timeout"
+CONF_AUTHORIZATION_KEY = "authorization_key"
 CONF_SSL = "ssl"
 CONF_SSL_CERTFILE_PATH = "ssl_certfile_path"
 CONF_SSL_KEYFILE_PATH = "ssl_keyfile_path"
@@ -56,6 +58,8 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_MAX_CURRENT = 32
 DEFAULT_NUM_CONNECTORS = 1
 DEFAULT_PORT = 9000
+DEFAULT_RESPONSE_TIMEOUT = 10
+DEFAULT_AUTHORIZATION_KEY = ""
 DEFAULT_SKIP_SCHEMA_VALIDATION = False
 DEFAULT_FORCE_SMART_CHARGING = False
 DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE = False
@@ -219,6 +223,11 @@ class ChargerSystemSettings:
     # Convert limits between amps and watts for three phases, whatever the
     # per-phase meter values show.
     three_phase_supply: bool = DEFAULT_THREE_PHASE_SUPPLY
+    # Seconds to wait for the charger to answer a request.
+    response_timeout: int = DEFAULT_RESPONSE_TIMEOUT
+    # Password the charger must send with HTTP Basic authentication (OCPP
+    # Security Profile 1 and 2); empty means the charger is not authenticated.
+    authorization_key: str = field(default=DEFAULT_AUTHORIZATION_KEY, repr=False)
 
 
 @dataclass

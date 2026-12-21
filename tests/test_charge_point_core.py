@@ -33,6 +33,7 @@ from custom_components.ocpp.enums import (
     HAChargerSession as csess,
 )
 from ocpp.messages import CallError
+from ocpp.v16 import call as call16
 from ocpp.charge_point import ChargePoint as LibCP
 from ocpp.exceptions import NotImplementedError as OcppNotImplementedError
 
@@ -134,6 +135,46 @@ async def test_get_specific_response_raises_callerror(hass, monkeypatch):
     with pytest.raises(Exception) as ei:
         await cp._get_specific_response("uid-1", 1)
     assert "SomeError" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_call_waits_the_configured_response_timeout(hass, monkeypatch):
+    """A request waits for the reply as long as the charger's response_timeout."""
+    entry = MockConfigEntry(domain=DOMAIN, data=_mk_entry_data())
+    chg = ChargerSystemSettings(
+        cpid="test_cpid",
+        max_current=32.0,
+        idle_interval=60,
+        meter_interval=60,
+        monitored_variables="",
+        monitored_variables_autoconfig=False,
+        skip_schema_validation=False,
+        force_smart_charging=False,
+        response_timeout=60,
+    )
+    conn = SimpleNamespace(
+        state=State.OPEN, close=lambda: asyncio.sleep(0), send=AsyncMock()
+    )
+    cp = ChargePoint(
+        "CP_A",
+        conn,
+        OcppVersion.V16,
+        hass,
+        entry,
+        CentralSystemSettings(**entry.data),
+        chg,
+    )
+    waited = []
+
+    async def no_reply(self, unique_id, timeout):
+        waited.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(LibCP, "_get_specific_response", no_reply, raising=True)
+
+    with pytest.raises(TimeoutError):
+        await cp.call(call16.GetConfiguration(key=["HeartbeatInterval"]))
+    assert waited == [60]
 
 
 @pytest.mark.asyncio

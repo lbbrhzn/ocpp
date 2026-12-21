@@ -106,7 +106,12 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
     # (order-dependent failures that never reproduce in isolation).
     config_data = copy.deepcopy(MOCK_CONFIG_DATA)
     config_data[CONF_CPIDS].append(
-        {request.param["cp_id"]: copy.deepcopy(MOCK_CONFIG_CP_APPEND)}
+        {
+            request.param["cp_id"]: {
+                **copy.deepcopy(MOCK_CONFIG_CP_APPEND),
+                **request.param.get("cp_settings", {}),
+            }
+        }
     )
     config_data[CONF_PORT] = request.param["port"]
     config_entry = MockConfigEntry(
