@@ -226,6 +226,19 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         await _route("handle_clear_profile", call)
 
     async def _route_start_transaction(call: ServiceCall) -> None:
+        if "id_tag" in call.data:
+            # Never forward a card identifier to a raw identity that happens
+            # to match an offline or similarly named HA charger.
+            devid = call.data["devid"]
+            owner = _resolve_central_system(hass, devid)
+            if devid not in owner.cpids or any(
+                devid in cs.charge_points
+                and (cs is not owner or owner.cpids[devid] != devid)
+                for cs in _iter_central_systems(hass)
+            ):
+                raise HomeAssistantError(
+                    "Tagged starts require an unambiguous HA charger ID"
+                )
         await _route("handle_start_transaction", call)
 
     async def _route_set_charge_rate(call: ServiceCall) -> None:

@@ -1392,12 +1392,16 @@ class ChargePoint(cp):
         id_tag: str | None = None,
     ) -> bool:
         """Apply an optional ID tag and TxProfile to this request only."""
-        if (
-            id_tag is not None
-            and self._lookup_authorization_status(id_tag)
-            != AuthorizationStatus.accepted.value
-        ):
-            raise HomeAssistantError("The requested ID tag is not authorized")
+
+        def check_tag() -> None:
+            if (
+                id_tag is not None
+                and self._lookup_authorization_status(id_tag)
+                != AuthorizationStatus.accepted.value
+            ):
+                raise HomeAssistantError("The requested ID tag is not authorized")
+
+        check_tag()
         # Resolving the optional profile may already await a charger reply.
         connection = self._connection
         reconnect = self._reconnect_token
@@ -1408,6 +1412,7 @@ class ChargePoint(cp):
         transaction = self.session_transaction_id(connector_id)
 
         def check() -> None:
+            check_tag()
             if (
                 self._session_tokens.get(connector_id) is not session
                 or self.session_transaction_id(connector_id) != transaction

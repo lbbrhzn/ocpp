@@ -400,3 +400,46 @@ async def test_remote_start_target(hass, station, port, flat):
     assert frames == [("RemoteStartTransaction", {"connectorId": port, "idTag": "001"})]
     tx = cp.on_start_transaction(port, "001", 0)
     assert switch.extra_state_attributes["transaction_id"] == str(tx.transaction_id)
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+async def test_tag_revoked_while_queued(hass, station, limit):
+    """The authorization policy at dispatch takes precedence over an earlier check."""
+    cp, start, frames = station()
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            options = {"limit_watts": limit} if limit else {}
+            pending = asyncio.create_task(start(id_tag="001", **options))
+            await waiting.wait()
+            hass.data[DOMAIN]["config"] = {
+                "default_authorization_status": "Accepted",
+                "authorization_list": {
+                    "car": {"id_tag": "001", "authorization_status": "Blocked"}
+                },
+            }
+        with pytest.raises(HomeAssistantError, match="not authorized"):
+            await pending
+    assert not frames
+    await start(id_tag="002")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "002"})]
+
+
+async def test_tagged_target_collision(hass, station):
+    """A raw identity must not intercept or ambiguously receive a supplied tag."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(devid="CP", id_tag="001")
+    central.charge_points["garage"] = object()
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    assert frames == []
+    await start()
+    assert frames[0][1]["idTag"] == cp._remote_id_tag
+    central.charge_points["garage"] = cp
+    central.cpids["garage"] = "garage"
+    await start(id_tag="001")
+    assert frames[1][1]["idTag"] == "001"

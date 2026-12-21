@@ -246,7 +246,7 @@ start_transaction:
       example: 1
     id_tag:
       name: ID tag
-      description: Existing RFID identifier for this start only. Omit to use the normal remote ID tag.
+      description: Existing RFID identifier for this start only. Requires an unambiguous HA charger ID. Omit to use the normal remote ID tag.
       example: "001234AB"
       selector:
         text:

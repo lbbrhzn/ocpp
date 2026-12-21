@@ -52,7 +52,7 @@ For session-scoped control, use a profile that is active exclusively during the 
 
 ### Starting with a limit (OCPP 1.6)
 
-To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
+To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Use the unique Home Assistant charger ID for `devid`. Tagged starts reject raw-only or ambiguous addresses. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
 
 ```yaml
 action: ocpp.start_transaction
