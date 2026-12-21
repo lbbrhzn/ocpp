@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, UTC
 import hashlib
 import logging
 import math
+import re
 
 import time
 
@@ -181,7 +182,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._last_register: dict[int, tuple[datetime, float, str]] = {}
+        self._last_register: dict[int, tuple[tuple[datetime, str], float, str]] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -1827,14 +1828,35 @@ class ChargePoint(cp):
             return None
         return value if sample.get(om.unit) == "kWh" else value / 1000
 
-    def _ordered_registers(self, samples, timestamp, latest):
-        """Ignore older totals that do not advance. A clock correction need not stall energy."""
+    @staticmethod
+    def _register_time(timestamp):
+        """Keep fractional digits that datetime truncates after microseconds."""
         try:
             stamp = datetime.fromisoformat(timestamp)
         except (ValueError, TypeError):
-            return samples, latest
+            return None
         if stamp.tzinfo is None:
-            return samples, latest
+            return None
+        fraction = re.search(r"T[0-9:]+[.,]([0-9]+)", timestamp)
+        return stamp, fraction[1][6:].rstrip("0") if fraction else ""
+
+    def _ordered_registers(self, samples, timestamp, latest):
+        """Select comparable registers independently of whether time is known."""
+        stamp = self._register_time(timestamp)
+        fresh = latest is None or stamp is None or stamp >= latest[0]
+        # Invalid periodic totals must not become zero through the generic
+        # parser or settle an uncertain stop. Leave other telemetry alone.
+        samples = [
+            sample
+            for sample in samples
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            or sample.get(om.phase) is not None
+            or (
+                sample.get("format", "Raw") == "Raw"
+                and self._periodic_total(sample) is not None
+            )
+        ]
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
         # an inlet time or register as the boundary for an outlet sample.
@@ -1844,20 +1866,23 @@ class ChargePoint(cp):
             if (value := self._periodic_total(sample)) is not None
         ]
         if not totals:
-            return samples, latest
+            return samples, latest, fresh
         location = latest[2] if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
             location = "Outlet"
         highest = max((v for place, v in totals if place == location), default=None)
         if highest is None:
-            return self._without_registers(samples), latest
-        if latest and latest[2] == location and stamp < latest[0]:
+            return self._without_registers(samples), latest, fresh
+        selected = self._without_registers(samples, location)
+        if stamp is None:
+            return selected, latest, True
+        if latest and latest[2] == location and not fresh:
             # A clock rollback can advance the value without weakening the
             # time boundary. Ignore conversion noise between Wh and kWh.
             if highest <= latest[1] or math.isclose(highest, latest[1], rel_tol=1e-14):
-                return self._without_registers(samples), latest
+                return self._without_registers(samples), latest, False
             stamp = latest[0]
-        return self._without_registers(samples, location), (stamp, highest, location)
+        return selected, (stamp, highest, location), True
 
     @staticmethod
     def _without_registers(samples, keep=None):
@@ -2050,15 +2075,10 @@ class ChargePoint(cp):
             measurands: list[MeasurandValue] = []
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
-                original = samples
-                previous = latest
-                samples, latest = self._ordered_registers(
-                    original, bucket.get("timestamp"), latest
+                samples, latest, activity = self._ordered_registers(
+                    samples, bucket.get("timestamp"), latest
                 )
-                # Telemetry beside a rejected register is just as old.
-                if samples and (
-                    latest is not previous or len(samples) == len(original)
-                ):
+                if samples and activity:
                     has_activity = True
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)

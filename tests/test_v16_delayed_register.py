@@ -276,3 +276,51 @@ async def test_switch_from_inlet_to_default_outlet(hass):
         1, [_reading(55, 250, location="Inlet"), _reading(20, 102)], transaction_id=tx
     )
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize("scenario", ["split", "invalid", "signed", "new_voltage"])
+async def test_register_activity(hass, scenario):
+    """Only live telemetry can confirm an indeterminate session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(13, 101)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    voltage = _reading(2, 231, measurand="Voltage", unit="V")
+    reports = {
+        "split": [_reading(2, 99), voltage],
+        "invalid": [_reading(2, "not-a-number")],
+        "signed": [_reading(2, "opaque", format="SignedData")],
+        "new_voltage": [_reading(55, 250, location="Inlet")],
+    }[scenario]
+    if scenario == "new_voltage":
+        reports[0]["sampled_value"].extend(voltage["sampled_value"])
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    assert (1 in cp._tx_indeterminate) == (scenario != "new_voltage")
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    if scenario in ("split", "new_voltage"):
+        assert cp._metrics[(1, "Voltage")].value == 231
+
+
+@pytest.mark.parametrize("stamp", [None, "bad", "2026-12-19T17:04:55"])
+async def test_unordered_inlet(hass, stamp):
+    """Missing clock data cannot change a register's location."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    other = _reading(55, 250, location="Inlet")
+    other["timestamp"] = stamp
+    cp.on_meter_values(1, [_reading(13, 101), other], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_submicrosecond_order(hass):
+    """Retain the fractional seconds that Python datetime truncates."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    for digits, value in [("12345690", 101), ("1234561", 99), ("1234569", 100.5)]:
+        report = _reading(13, value)
+        report["timestamp"] = f"2026-12-19T17:04:13.{digits}Z"
+        cp.on_meter_values(1, [report], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.5
