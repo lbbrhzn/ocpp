@@ -452,3 +452,67 @@ async def test_a_late_sample_does_not_replace_a_later_transaction(
     assert cp._active_tx[1] == 4242
     assert cp._metrics[(1, csess.transaction_id)].value == 4242
     assert cp._metrics[(1, csess.meter_start)].value == 200.0
+
+
+async def test_a_late_stop_keeps_the_later_session_its_meter_start(
+    hass, hass_storage, frozen_time
+):
+    """Ending the session HA still showed must not cost the stored one its start."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4241")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    cp.on_stop_transaction(START_WH - 1000, "2026-12-21T17:00:00Z", 4241)
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == 4242
+    assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
+    assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
+
+
+@pytest.mark.parametrize("ha_tx", ["4241", "4242", "0"])
+async def test_a_zero_meter_start_from_ha_does_not_set_the_energy_mode(
+    hass, hass_storage, frozen_time, ha_tx
+):
+    """A meter start of 0 marks a charger that reports session energy itself.
+
+    One restored from HA and then replaced by the session's own says nothing
+    about the charger, and must not leave the register read as session energy.
+    """
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "0.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", ha_tx)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
+
+
+async def test_a_late_stop_does_not_bring_back_an_earlier_meter_start(
+    hass, hass_storage, frozen_time
+):
+    """The store can be the one behind, when its last save failed."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4241, 100.0)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(0, value="205000"))
+    cp.on_stop_transaction(150000, "2026-12-21T17:00:00Z", 4241)
+    cp.on_meter_values(**_meter_values(4242, value="205000"))
+    await hass.async_block_till_done()
+
+    assert cp._metrics[(1, csess.meter_start)].value == 200.0
+    assert cp._metrics[(1, csess.session_energy)].value == 5.0

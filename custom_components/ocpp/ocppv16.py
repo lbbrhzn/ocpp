@@ -357,6 +357,21 @@ class ChargePoint(cp):
             return None
         return value if math.isfinite(value) else None
 
+    def _reset_energy_mode(self, connector_id: int) -> None:
+        """Forget how the charger reports energy, to be detected again.
+
+        The mode is detected from MeterValues against a session's meter start,
+        so a detection made for an earlier transaction, or against a meter
+        start since replaced, must not decide how this one is read. The flag is
+        charger-wide, so it is kept while a transaction is still running on
+        another connector: that session may be the one it was detected on.
+        Connector 0 is the main meter and never holds a transaction of its own.
+        """
+        if not any(
+            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
+        ):
+            self._charger_reports_session_energy = False
+
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
 
@@ -371,6 +386,7 @@ class ChargePoint(cp):
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
         self._persisted_meter_start.pop(connector_id, None)
+        self._reset_energy_mode(connector_id)
 
     def _schedule_tx_store_save(self) -> None:
         """Persist best-effort: coalesced, and never awaited by a handler."""
@@ -466,14 +482,20 @@ class ChargePoint(cp):
         self, connector_id: int, transaction_id: int, stop_reason=None
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
-        # A stop can be the first to name the session after a restart, and its
-        # final energy counts from that session's own start.
-        self._restore_meter_start(connector_id, transaction_id)
+        if int(self._active_tx.get(connector_id, 0) or 0) <= int(transaction_id or 0):
+            # A stop can be the first to name the session after a restart, and
+            # its final energy counts from that session's own start. A late one
+            # for an earlier session leaves the running one's start alone.
+            self._restore_meter_start(connector_id, transaction_id)
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
-        self._persisted_meter_start.pop(connector_id, None)
+        persisted_ms = self._persisted_meter_start.get(connector_id)
+        if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
+            # One for a later transaction is kept: HA can be a session behind,
+            # and this stop then ends the earlier one.
+            self._persisted_meter_start.pop(connector_id, None)
         self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
@@ -1981,6 +2003,7 @@ class ChargePoint(cp):
             self._active_tx[connector_id] = active_tx = 0
             self._metrics[tx_key].value = recorded_tx = 0
             self._metrics[ms_key].value = None
+            self._reset_energy_mode(connector_id)
 
         # The meter start persisted for a session beats the fallback above,
         # which belongs to whatever the sensor showed last. The transaction the
@@ -2238,18 +2261,7 @@ class ChargePoint(cp):
             self._metrics[(connector_id, csess.meter_start)].value = meter_start_kwh
             self._metrics[(connector_id, csess.meter_start)].unit = HA_ENERGY_UNIT
             self._confirmed_meter_start[connector_id] = int(tx_id)
-            # The energy reporting mode is detected from MeterValues, so a
-            # detection made in an earlier transaction must not decide how
-            # this one is read. The flag is charger-wide, so it is kept while a
-            # transaction is still running on another connector: that session
-            # may be the one it was detected on. Connector 0 is the main meter
-            # and never holds a transaction of its own.
-            if not any(
-                tx
-                for conn, tx in self._active_tx.items()
-                if conn not in (0, connector_id)
-            ):
-                self._charger_reports_session_energy = False
+            self._reset_energy_mode(connector_id)
 
             self._metrics[(connector_id, csess.session_time)].value = 0
             self._metrics[(connector_id, csess.session_time)].unit = UnitOfTime.MINUTES
