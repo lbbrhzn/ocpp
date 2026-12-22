@@ -81,6 +81,20 @@ async def test_restored_until_charger_reports(
                 await hass.async_block_till_done()
                 await until(CHARGE_CONTROL, expected)
                 await until(AVAILABILITY, expected)
+                attrs = hass.states.get(CHARGE_CONTROL).attributes
+                assert attrs["devid"] == CPID
+                assert attrs["conn_id"] == 1
+                assert attrs["transaction_id"] is None
+                assert attrs["charger_generation"] == central.charger_generation(CPID)
+
+                # A second boot can arrive without a status change or reconnect.
+                generation = attrs["charger_generation"]
+                await charger.send_boot_notification()
+                await hass.async_block_till_done()
+                assert central.charger_generation(CPID) == generation + 1
+                published = hass.states.get(CHARGE_CONTROL)
+                assert published.attributes["charger_generation"] == generation + 1
+                assert published.state == expected
 
                 for status, state in (
                     (ChargePointStatus.suspended_ev, STATE_ON),

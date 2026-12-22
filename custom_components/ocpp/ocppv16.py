@@ -1396,6 +1396,15 @@ class ChargePoint(cp):
             )
             return False
 
+    def _check_start_tag(self, id_tag: str | None) -> None:
+        """Check custom tags without changing the configured remote identity."""
+        if (
+            id_tag is not None
+            and self._lookup_authorization_status(id_tag)
+            != AuthorizationStatus.accepted.value
+        ):
+            raise HomeAssistantError("The requested ID tag is not authorized")
+
     async def start_transaction(
         self,
         connector_id: int = 1,
@@ -1403,8 +1412,12 @@ class ChargePoint(cp):
         limit_amps: float | None = None,
         limit_watts: int | None = None,
         duration: int | None = None,
+        id_tag: str | None = None,
+        check_target: Callable[[], None] | None = None,
     ) -> bool:
-        """Optionally include a low-priority TxProfile in the remote start."""
+        """Apply an optional ID tag and TxProfile to this request only."""
+
+        self._check_start_tag(id_tag)
         # Resolving the optional profile may already await a charger reply.
         connection = self._connection
         reconnect = self._reconnect_token
@@ -1415,6 +1428,9 @@ class ChargePoint(cp):
         transaction = self.session_transaction_id(connector_id)
 
         def check() -> None:
+            self._check_start_tag(id_tag)
+            if check_target is not None:
+                check_target()
             if (
                 self._session_tokens.get(connector_id) is not session
                 or self.session_transaction_id(connector_id) != transaction
@@ -1457,10 +1473,9 @@ class ChargePoint(cp):
                 om.charging_schedule: schedule,
             }
 
-        _LOGGER.info("Start transaction with remote ID tag: %s", self._remote_id_tag)
         req = call.RemoteStartTransaction(
             connector_id=connector_id,
-            id_tag=self._remote_id_tag,
+            id_tag=self._remote_id_tag if id_tag is None else id_tag,
             charging_profile=profile,
         )
         task = asyncio.current_task()
