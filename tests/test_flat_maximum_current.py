@@ -609,6 +609,7 @@ async def test_session_entity_follows_the_displayed_transaction(
     assert entity.available
     assert entity.native_value is None
     assert entity.extra_state_attributes["transaction_id"] == "55"
+    assert entity.extra_state_attributes["profile_purpose"] == "TxProfile"
     assert entity.extra_state_attributes["profile_id"] == 3001
 
     sent = []
@@ -992,6 +993,7 @@ async def test_default_profile_session_entity_waits_for_the_evse_mapping_on_201(
     [
         ({"profile_purpose": "TxDefaultProfile"}, 12),
         ({"transaction_id": "55", "profile_id": 3001}, None),
+        ({"profile_purpose": "TxProfile", "transaction_id": "55"}, None),
         ({}, None),
     ],
 )
