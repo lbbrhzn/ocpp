@@ -1333,3 +1333,42 @@ async def test_boot_meter_switch_shared_mode(hass, peer_change):
     assert not await cp.trigger_boot_notification()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("periodic,expected", [(False, 1.2), (True, 0.2)])
+async def test_boot_clock_evidence(hass, deferred, periodic, expected):
+    """Only a selected clock reading can establish direct session reporting."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 1000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 0.5)], transaction_id=tx)
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        clock = _reading(4, 0.98, context="Sample.Clock")
+        if periodic:
+            clock["sampled_value"].extend(_reading(4, 1.1)["sampled_value"])
+        for reading in (
+            _reading(2, 1.1, location="Inlet"),
+            _reading(3, 1),
+            clock,
+            _reading(5, 1.2),
+        ):
+            cp.on_meter_values(1, [reading], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    if deferred:
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)

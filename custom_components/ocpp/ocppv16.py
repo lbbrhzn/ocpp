@@ -1000,7 +1000,7 @@ class ChargePoint(cp):
                     if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
                     or s.get(om.phase) is None
                 ]
-        _, meter.register, live = self._ordered_registers(
+        selected, meter.register, live = self._ordered_registers(
             samples, timestamp, prior, meter.phases, meter.multiphase
         )
         if live:
@@ -1020,6 +1020,28 @@ class ChargePoint(cp):
                 meter.minimum = meter.register.highest
             else:
                 meter.minimum = min(meter.minimum, meter.register.highest)
+            # A fresh clock sample can establish direct reporting without
+            # advancing the periodic register. Never let it outrank a periodic
+            # total in the same group, or change the ordering watermark.
+            if prior is meter.register:
+                clock = self._boot_clock_total(selected, meter.register.location)
+                if clock is not None:
+                    meter.minimum = min(meter.minimum, clock)
+
+    @classmethod
+    def _boot_clock_total(cls, samples, location):
+        """Return the largest eligible clock total for the selected meter."""
+        if any(cls._periodic_total(sample) is not None for sample in samples):
+            return None
+        values = (
+            cls._periodic_total(
+                {**sample, om.context: ReadingContext.sample_periodic.value}
+            )
+            for sample in samples
+            if sample.get(om.context) == ReadingContext.sample_clock.value
+            and sample.get(om.location, "Outlet") == location
+        )
+        return max((value for value in values if value is not None), default=None)
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""
