@@ -661,3 +661,35 @@ async def test_queued_voltage_after_clock_rollback(hass, layout):
     assert cp._metrics[(1, Session.session_energy)].value == 3
     cp.on_meter_values(1, [_reading(57, 104)], transaction_id=tx)
     assert cp._stop_owner(tx, allow_legacy=False) == 1
+
+
+@pytest.mark.parametrize("phase", ["L1", "L1-N"])
+async def test_single_phase_register_after_unphased_total(hass, phase):
+    """Allow an isolated single-phase lifetime register to advance (#2213)."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 15203).transaction_id
+    cp.on_meter_values(1, [_reading(1, 15.300)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(
+        1, [_reading(2, 15845, phase=phase, unit="Wh")], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.642)
+    assert 1 not in cp._tx_indeterminate
+
+
+async def test_telemetry_after_clock_recovery(hass):
+    """Do not let the rejected report at 58 suppress fresh telemetry at 57."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(
+        1,
+        [_reading(55, 101), _reading(3, 103), _reading(58, 102), _reading(56, 104)],
+        transaction_id=tx,
+    )
+    cp._tx_indeterminate.add(1)
+    voltage = _reading(57, 231, measurand="Voltage", unit="V")
+    cp.on_meter_values(1, [voltage], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 4

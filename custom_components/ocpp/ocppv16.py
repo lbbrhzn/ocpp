@@ -1928,8 +1928,23 @@ class ChargePoint(cp):
             ]
             if phase_samples:
                 samples = [sample for sample in samples if sample not in phase_samples]
-        # Keep a time boundary for activity independent of the selected meter.
-        # Even rejected totals may be accompanied by separate telemetry.
+        # A single-phase charger can switch from an unphased register to
+        # L1 or L1-N (#2213). A lower phase reading is not itself a total.
+        if not totals and len(phase_samples) == 1 and fresh:
+            phase = phase_samples[0]
+            candidate = {**phase, om.phase: None}
+            value = self._periodic_total(candidate)
+            if (
+                phase[om.phase] in ("L1", "L1-N")
+                and phase.get("format", "Raw") == "Raw"
+                and phase.get(om.location, "Outlet") == latest.location
+                and value is not None
+                and value > latest.highest
+            ):
+                samples.append(candidate)
+                totals.append((latest.location, value))
+        # Keep the Inlet activity boundary independent of the selected meter.
+        # Rejected Outlet timestamps must not suppress later live telemetry.
         evidence_stamp = latest.evidence_stamp if latest else None
         new_time = stamp is not None and (
             evidence_stamp is None or stamp > evidence_stamp
@@ -1937,7 +1952,7 @@ class ChargePoint(cp):
         selected, current, activity = self._select_register(
             samples, totals, stamp, latest, fresh and (stamp is None or new_time)
         )
-        if new_time and totals:
+        if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
         if (
             phase_samples
