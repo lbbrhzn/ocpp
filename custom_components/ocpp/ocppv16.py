@@ -168,6 +168,7 @@ class _Register(NamedTuple):
     original: Decimal
     highest: Decimal
     location: str
+    inlet_stamp: tuple[datetime, str] | None = None
 
 
 class ChargePoint(cp):
@@ -194,6 +195,7 @@ class ChargePoint(cp):
             charger,
         )
         self._last_register: dict[int, _Register] = {}
+        self._closing_energy_mode: dict[int, bool] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -433,6 +435,7 @@ class ChargePoint(cp):
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
+        self._closing_energy_mode[connector_id] = self._charger_reports_session_energy
         self._active_tx[connector_id] = 0
         self._tx_started_at.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
@@ -849,10 +852,18 @@ class ChargePoint(cp):
                 )
         return features
 
+    def _reset_protocol_generation_state(self) -> None:
+        """Expire boot requests on reconnect without discarding meter history."""
+        self.triggered_boot_notification = False
+
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
+        connection = self._connection
+        generation = self.charger_generation
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
         resp = await self.call(req)
+        if connection is not self._connection or generation != self.charger_generation:
+            return False
         if resp.status == TriggerMessageStatus.accepted:
             self.triggered_boot_notification = True
             return True
@@ -903,6 +914,9 @@ class ChargePoint(cp):
         if trig is None:
             _LOGGER.warning("Unsupported TriggerMessage: %s", requested_message)
             return False
+
+        if trig == MessageTrigger.boot_notification:
+            return await self.trigger_boot_notification()
 
         req = call.TriggerMessage(requested_message=trig)
         resp = await self.call(req)
@@ -1873,7 +1887,7 @@ class ChargePoint(cp):
         fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
-    def _ordered_registers(self, samples, timestamp, latest):
+    def _ordered_registers(self, samples, timestamp, latest, phases):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
         previous = latest.stamp if latest else None
@@ -1901,27 +1915,75 @@ class ChargePoint(cp):
             for sample in samples
             if (value := self._periodic_total(sample)) is not None
         ]
+        # Never pass phases alongside a periodic total to the aggregator.
+        # It could overwrite the total with a partial sum or promote a lone L1.
+        phase_samples = []
+        if totals or (stamp is not None and stamp == previous):
+            phase_samples = [
+                sample
+                for sample in samples
+                if sample.get(om.phase) is not None
+                and sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and sample.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+            ]
+            if phase_samples:
+                samples = [sample for sample in samples if sample not in phase_samples]
+        selected, current, activity = self._select_register(
+            samples, totals, stamp, latest, fresh
+        )
+        if phase_samples and stamp is not None and current.stamp == stamp:
+            for sample in phase_samples:
+                phase = sample[om.phase]
+                if (
+                    sample.get(om.location, "Outlet") == current.location
+                    and sample.get("format", "Raw") == "Raw"
+                    and phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
+                ):
+                    value = self._periodic_total({**sample, om.phase: None})
+                    if value is not None:
+                        phases[phase] = float(value)
+        return selected, current, activity
+
+    def _select_register(self, samples, totals, stamp, latest, fresh):
+        """Keep energy selection independent of evidence for a running session."""
+        previous = latest.stamp if latest else None
         if not totals:
             # An isolated L1 or clock sample can otherwise become the session
             # total when sent separately from a discarded periodic register.
             if not fresh:
                 return self._without_registers(samples), latest, False
-            return samples, latest, fresh
+            return samples, latest, bool(samples) and fresh
         location = latest.location if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
             location = "Outlet"
         highest = max((v for place, v in totals if place == location), default=None)
         if highest is None:
-            return self._without_registers(samples), latest, fresh
+            # New Inlet telemetry can prove that charging continues without
+            # becoming an Outlet total. Replays are not new evidence.
+            other = self._without_registers(samples)
+            if (
+                stamp is not None
+                and fresh
+                and any(p == "Inlet" for p, _ in totals)
+                and (latest.inlet_stamp is None or stamp > latest.inlet_stamp)
+            ):
+                return other, latest._replace(inlet_stamp=stamp), True
+            return other, latest, bool(other) and fresh
         selected = self._without_registers(samples, location)
         if latest and latest.location == location:
             if stamp is None:
+                if highest <= latest.highest:
+                    return self._without_registers(samples), latest, False
                 # Keep the last comparable timestamp and any increase in energy.
                 return (
                     selected,
-                    latest._replace(highest=max(latest.highest, highest)),
+                    latest._replace(highest=highest),
                     True,
                 )
+            # After an advance on an older or unknown clock, queued reports
+            # can cross the old time boundary before the meter catches up.
+            if latest.highest > latest.original and highest < latest.highest:
+                return self._without_registers(samples), latest, False
             if stamp == previous and highest in (latest.original, latest.highest):
                 return self._without_registers(samples), latest, False
             if previous is not None and stamp < previous:
@@ -1930,7 +1992,8 @@ class ChargePoint(cp):
                 if highest <= latest.highest:
                     return self._without_registers(samples), latest, False
                 return selected, latest._replace(highest=highest), True
-        return selected, _Register(stamp, highest, highest, location), True
+        inlet_stamp = latest.inlet_stamp if latest else None
+        return selected, _Register(stamp, highest, highest, location, inlet_stamp), True
 
     @staticmethod
     def _without_registers(samples, keep=None):
@@ -2118,6 +2181,7 @@ class ChargePoint(cp):
         track_register = bool(transaction_id and transaction_id == active_tx)
         latest = self._last_register.get(connector_id)
         has_activity = False
+        phases = {}
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
@@ -2125,7 +2189,7 @@ class ChargePoint(cp):
             if track_register:
                 previous = latest
                 samples, latest, activity = self._ordered_registers(
-                    samples, bucket.get("timestamp"), latest
+                    samples, bucket.get("timestamp"), latest, phases
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
@@ -2143,7 +2207,7 @@ class ChargePoint(cp):
                         if conn not in (0, connector_id)
                     ):
                         self._charger_reports_session_energy = False
-                if samples and activity:
+                if activity:
                     has_activity = True
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
@@ -2163,10 +2227,24 @@ class ChargePoint(cp):
             if measurands:
                 meter_values.append(measurands)
 
-        if track_register and not meter_values and not tx_ended:
+        if phases:
+            self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(phases)
+        if track_register and not (meter_values or tx_ended or has_activity or phases):
             # Discarded samples cannot confirm that a held connector is running.
             return call_result.MeterValues()
-        self.process_measurands(meter_values, transaction_matches, connector_id)
+        if tx_ended and transaction_id == self._ended_tx.get(connector_id):
+            # Another connector may have switched meter location since this
+            # stop. Interpret the final report with the mode saved at stop.
+            current_mode = self._charger_reports_session_energy
+            try:
+                self._charger_reports_session_energy = self._closing_energy_mode.get(
+                    connector_id, current_mode
+                )
+                self.process_measurands(meter_values, transaction_matches, connector_id)
+            finally:
+                self._charger_reports_session_energy = current_mode
+        elif meter_values:
+            self.process_measurands(meter_values, transaction_matches, connector_id)
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
@@ -2305,6 +2383,7 @@ class ChargePoint(cp):
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
             self._ended_tx.pop(connector_id, None)
+            self._closing_energy_mode.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
                 # can no longer be attributed to anyone.

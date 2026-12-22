@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.protocol import State
 
 from custom_components.ocpp.enums import HAChargerSession as Session
 from custom_components.ocpp.ocppv16 import ChargePoint
@@ -364,7 +365,7 @@ async def test_location_survives_unknown_time(hass):
     cp.on_meter_values(
         1, [_reading(20, 102), first, _reading(2, 99)], transaction_id=tx
     )
-    assert cp._metrics[(1, Session.session_energy)].value == 1
+    assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
 @pytest.mark.parametrize("kind", ["duplicate", "lowercase", "advance"])
@@ -461,3 +462,127 @@ async def test_duplicate_register_with_voltage(hass, layout):
     voltage["timestamp"] = "2026-12-19T17:04:56Z"
     cp.on_meter_values(1, [voltage], transaction_id=tx)
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_inlet_confirms_activity_without_replacing_outlet(hass):
+    """Release the stop hold only on newer, valid Inlet evidence."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_start_transaction(2, "B", 100000)
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:55Z", 4242)
+    for second, value in [(54, 209), (55, 209), (56, "bad")]:
+        cp.on_meter_values(
+            1, [_reading(second, value, location="Inlet")], transaction_id=tx
+        )
+        assert cp._stop_owner(tx, allow_legacy=False) is None
+    inlet = _reading(57, 210, location="Inlet")
+    cp.on_meter_values(1, [inlet], transaction_id=tx)
+    assert cp._stop_owner(tx, allow_legacy=False) == 1
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [inlet], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+
+
+async def test_closing_energy_survives_other_location_change(hass):
+    """Keep the original reporting mode for closing data after a stop."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    other = cp.on_start_transaction(2, "B", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 1)], transaction_id=tx)
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:02Z", tx)
+    cp.on_meter_values(
+        2, [_reading(3, 101, location="Inlet"), _reading(4, 102)], transaction_id=other
+    )
+    cp.on_meter_values(
+        1, [_reading(5, 105, context="Transaction.End")], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 105
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value != 105
+    cp.on_meter_values(2, [_reading(6, 103)], transaction_id=other)
+    assert cp._metrics[(2, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("reconnect", [True, False])
+async def test_custom_boot_request_is_connection_scoped(hass, reconnect):
+    """Forget a pending boot request on reconnect, but keep the meter boundary."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    assert await cp.trigger_custom_message("BootNotification")
+    if reconnect:
+
+        async def no_ws(tasks):
+            for task in tasks:
+                task.close()
+
+        cp.run = no_ws
+        await cp.reconnect(SimpleNamespace(state=State.CLOSED, close=AsyncMock()))
+        assert 1 in cp._last_register
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    await hass.async_block_till_done()
+    if reconnect:
+        cp.on_meter_values(1, [_reading(3, 100.5)], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 0.5
+    else:
+        cp.on_meter_values(1, [_reading(2, 99), _reading(56, 102)], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_superseded_boot_reply(hass):
+    """Ignore a delayed trigger reply from a different transport."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+
+    async def replace_connection(request):
+        cp._connection = SimpleNamespace(state=State.CLOSED)
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = replace_connection
+    assert not await cp.trigger_boot_notification()
+    assert not cp.triggered_boot_notification
+
+
+@pytest.mark.parametrize("stamp", [None, "2026-12-19T17:04:55", "2026-12-19T17:04:56Z"])
+async def test_queued_decrease_after_clock_rollback(hass, stamp):
+    """Reject lower totals after a clock rollback until the register catches up."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101), _reading(3, 103)], transaction_id=tx)
+    queued = _reading(56, 102)
+    queued["timestamp"] = stamp
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [queued], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    cp.on_meter_values(1, [_reading(57, 104)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("phases", [["L1"], ["L1", "L2"]])
+async def test_phase_attributes_preserve_total(hass, phases):
+    """Keep same-time phase attributes without promoting them to a total."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    group = _reading(55, 34000, phase="L1", unit="Wh")
+    if "L2" in phases:
+        group["sampled_value"].extend(_reading(55, 35, phase="L2")["sampled_value"])
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    for i, phase in enumerate(phases):
+        assert metric.extra_attr[phase] == 34 + i
+    assert metric.value == 101
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
