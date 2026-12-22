@@ -1280,9 +1280,13 @@ class ChargePoint(cp):
         # generation to non-polling entities even on an existing connection.
         self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
-            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
-            if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+            self._handle_unsolicited_boot()
+
+    def _handle_unsolicited_boot(self):
+        """Notify Home Assistant when the charger initiates a boot."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True

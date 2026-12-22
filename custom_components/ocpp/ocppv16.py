@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -170,6 +171,20 @@ class _Register(NamedTuple):
     location: str
     evidence_stamp: tuple[datetime, str] | None = None
     rejected: tuple[tuple[datetime, str], ...] = ()
+    single_phase: bool = False
+    rejected_until: tuple[datetime, str] | None = None
+
+
+@dataclass
+class _BootMeter:
+    """Bound the tentative new clock to one summary per existing connector."""
+
+    register: _Register | None = None
+    minimum: Decimal | None = None
+    multiphase: set[str] = field(default_factory=set)
+    phases: dict[str, float] = field(default_factory=dict)
+    has_activity: bool = False
+    confirmed_while_held: bool = False
 
 
 class ChargePoint(cp):
@@ -197,6 +212,10 @@ class ChargePoint(cp):
         )
         self._multiphase_locations: dict[int, set[str]] = {}
         self._last_register: dict[int, _Register] = {}
+        self._boot_registers: dict[int, _BootMeter] = {}
+        self._boot_lock = asyncio.Lock()
+        self._boot_report_deadline = 0.0
+        self._pending_boot_generation: int | None = None
         self._closing_energy_mode: dict[int, bool] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
@@ -518,6 +537,7 @@ class ChargePoint(cp):
         self._tx_started_at.pop(connector_id, None)
         self._multiphase_locations.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
+        self._boot_registers.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
@@ -934,22 +954,168 @@ class ChargePoint(cp):
     def _reset_protocol_generation_state(self) -> None:
         """Expire boot requests on reconnect without discarding meter history."""
         self.triggered_boot_notification = False
+        self._pending_boot_generation = None
+        self._boot_registers.clear()
+
+    def _handle_unsolicited_boot(self):
+        """Reset the meter clock only on a spontaneous boot."""
+        self._boot_registers.clear()
+        self._multiphase_locations.clear()
+        self._last_register.clear()
+        super()._handle_unsolicited_boot()
+
+    def _observe_boot_meter(self, meter, samples, timestamp, port):
+        """Track an alternative first reading until the boot trigger settles."""
+        # Only decoded measurements can establish activity on a new clock.
+        samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
+        prior = meter.register
+        initial_phase = None
+        if prior is None:
+            # Mirror the parser's single-phase normalization on a fresh clock.
+            energy = [
+                s
+                for s in samples
+                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            ]
+            if (
+                len(energy) == 1
+                and energy[0].get(om.phase) in ("L1", "L1-N")
+                and energy[0].get(om.location, "Outlet") not in meter.multiphase
+            ):
+                initial_phase = energy[0][om.phase]
+                samples = [
+                    {**s, om.phase: None} if s is energy[0] else s for s in samples
+                ]
+            elif not any(self._periodic_total(s) is not None for s in energy):
+                # Phase details belong with a total but cannot independently
+                # establish activity on a multiphase meter.
+                samples = [
+                    s
+                    for s in samples
+                    if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                    or s.get(om.phase) is None
+                ]
+        _, meter.register, live = self._ordered_registers(
+            samples, timestamp, prior, meter.phases, meter.multiphase
+        )
+        if live:
+            meter.has_activity = True
+            meter.confirmed_while_held = port in self._tx_indeterminate
+        if live and meter.register:
+            if initial_phase:
+                meter.register = meter.register._replace(single_phase=True)
+                meter.phases[initial_phase] = float(meter.register.highest)
+            if (
+                prior is None
+                or prior.location != meter.register.location
+                or meter.minimum is None
+            ):
+                meter.minimum = meter.register.highest
+            else:
+                meter.minimum = min(meter.minimum, meter.register.highest)
+
+    def _clear_register_phases(self, port):
+        """Remove only the phase readings belonging to the previous meter."""
+        attrs = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
+        for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
+            attrs.pop(phase, None)
+
+    def _accept_new_clock(self):
+        """Apply the latest post-boot total if the trigger was not accepted."""
+        super()._handle_unsolicited_boot()
+        for port, meter in self._boot_registers.items():
+            self._last_register.pop(port, None)
+            self._multiphase_locations[port] = meter.multiphase
+            register = meter.register
+            if meter.has_activity:
+                if meter.confirmed_while_held and port in self._tx_indeterminate:
+                    self._resolve_indeterminate(port, running=True)
+                if port not in self._tx_indeterminate:
+                    self._update_session_time(port, self._active_tx[port])
+            if register is None:
+                continue
+            self._clear_register_phases(port)
+            self._last_register[port] = register
+            # A total below meterStart establishes session reporting even
+            # when the last value has already crossed the starting register.
+            totals = [register.highest]
+            if meter.minimum is not None and meter.minimum < register.highest:
+                totals.insert(0, meter.minimum)
+            groups = [
+                [
+                    MeasurandValue(
+                        DEFAULT_MEASURAND,
+                        float(value),
+                        None,
+                        "kWh",
+                        "Sample.Periodic",
+                        register.location,
+                    )
+                ]
+                for value in totals
+            ]
+            self.process_measurands(groups, True, port)
+            self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(meter.phases)
+        self.hass.async_create_task(self.update(self.settings.cpid))
+
+    def _awaiting_boot_report(self) -> bool:
+        """Bound the wait for a single report after an accepted request."""
+        return (
+            self.triggered_boot_notification
+            and self.hass.loop.time() < self._boot_report_deadline
+        )
 
     async def trigger_boot_notification(self):
-        """Trigger a boot notification."""
+        """Allow the requested boot to arrive before the trigger reply resumes."""
         connection = self._connection
-        generation = self.charger_generation
-        req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if connection is not self._connection or generation != self.charger_generation:
-            return False
-        if resp.status == TriggerMessageStatus.accepted:
-            self.triggered_boot_notification = True
-            return True
-        else:
+        async with self._boot_lock:
+            if self._awaiting_boot_report():
+                return True
             self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+
+            def mark_sent():
+                # Only arm after schema validation and the OCPP call queue.
+                if connection is not self._connection:
+                    raise HomeAssistantError(
+                        "Charger connection changed during boot request"
+                    )
+                self._pending_boot_generation = self.charger_generation
+
+            task = asyncio.current_task()
+            self._send_checks[task] = mark_sent
+            accepted = False
+            try:
+                req = call.TriggerMessage(
+                    requested_message=MessageTrigger.boot_notification
+                )
+                resp = await self.call(req)
+                generation = self._pending_boot_generation
+                if connection is not self._connection or (
+                    generation is not None and self.charger_generation > generation + 1
+                ):
+                    return False
+                accepted = (
+                    resp is not None and resp.status == TriggerMessageStatus.accepted
+                )
+                if not accepted:
+                    _LOGGER.warning("Boot notification request was not accepted")
+                elif generation is None or self.charger_generation == generation:
+                    self.triggered_boot_notification = True
+                    self._boot_report_deadline = (
+                        self.hass.loop.time() + self._response_timeout
+                    )
+                return accepted
+            finally:
+                del self._send_checks[task]
+                pending = self._pending_boot_generation
+                self._pending_boot_generation = None
+                if (
+                    not accepted
+                    and pending is not None
+                    and self.charger_generation == pending + 1
+                ):
+                    self._accept_new_clock()
+                self._boot_registers.clear()
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -2009,10 +2175,11 @@ class ChargePoint(cp):
                 samples = [sample for sample in samples if sample not in phase_samples]
         # A single-phase charger can switch from an unphased register to
         # L1 or L1-N (#2213). A lower phase reading is not itself a total.
+        promoted = False
         if (
             not totals
             and len(phase_samples) == 1
-            and fresh
+            and (fresh or latest.single_phase)
             and isinstance(latest.location, str)
             and latest.location not in multiphase
         ):
@@ -2024,8 +2191,12 @@ class ChargePoint(cp):
                 and phase.get("format", "Raw") == "Raw"
                 and phase.get(om.location, "Outlet") == latest.location
                 and value is not None
-                and value > latest.highest
+                and (
+                    value > latest.highest
+                    or (latest.single_phase and value == latest.highest)
+                )
             ):
+                promoted = True
                 samples.append(candidate)
                 totals.append((latest.location, value))
         # Keep the Inlet activity boundary independent of the selected meter.
@@ -2041,14 +2212,33 @@ class ChargePoint(cp):
             latest,
             fresh
             and (stamp is None or new_time)
-            and not (latest and stamp in latest.rejected),
+            and not (latest and stamp in latest.rejected)
+            and not (
+                latest
+                and latest.rejected_until
+                and stamp
+                and stamp <= latest.rejected_until
+            ),
         )
+        if (
+            current
+            and latest
+            and current.location == latest.location
+            and (latest.single_phase or (promoted and activity))
+        ):
+            current = current._replace(single_phase=True)
+        if current and latest and current.location != latest.location:
+            phases.clear()
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
         if (
             phase_samples
             and stamp is not None
-            and (current.stamp == stamp or (not totals and fresh))
+            and (
+                current.stamp == stamp
+                or (not totals and fresh)
+                or (promoted and activity)
+            )
         ):
             for sample in phase_samples:
                 phase = sample[om.phase]
@@ -2095,6 +2285,13 @@ class ChargePoint(cp):
                     latest._replace(highest=highest),
                     True,
                 )
+            if highest <= latest.highest and (
+                stamp in latest.rejected
+                or (
+                    latest.rejected_until is not None and stamp <= latest.rejected_until
+                )
+            ):
+                return self._without_registers(samples), latest, False
             # After an advance on an older or unknown clock, queued reports
             # can cross the old time boundary before the meter catches up.
             if latest.highest > latest.original and highest < latest.highest:
@@ -2107,7 +2304,7 @@ class ChargePoint(cp):
                         # time. Require fresh telemetry beyond the oldest time.
                         oldest = min(rejected)
                         latest = latest._replace(
-                            evidence_stamp=max(oldest, latest.evidence_stamp or oldest)
+                            rejected_until=max(oldest, latest.rejected_until or oldest)
                         )
                         rejected = tuple(t for t in rejected if t != oldest)
                     latest = latest._replace(rejected=rejected)
@@ -2122,11 +2319,21 @@ class ChargePoint(cp):
                 return selected, latest._replace(highest=highest), True
         evidence_stamp = latest.evidence_stamp if latest else None
         rejected = ()
-        if latest and stamp is not None:
-            rejected = tuple(t for t in latest.rejected if t > stamp)
+        rejected_until = None
+        if latest and latest.location == location and stamp is not None:
+            rejected = tuple(t for t in latest.rejected if t >= stamp)
+            rejected_until = latest.rejected_until
         return (
             selected,
-            _Register(stamp, highest, highest, location, evidence_stamp, rejected),
+            _Register(
+                stamp,
+                highest,
+                highest,
+                location,
+                evidence_stamp,
+                rejected,
+                rejected_until=rejected_until,
+            ),
             True,
         )
 
@@ -2182,7 +2389,6 @@ class ChargePoint(cp):
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
         tx_key = (connector_id, csess.transaction_id)
-        session_key = (connector_id, csess.session_time)
 
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if (
@@ -2265,6 +2471,7 @@ class ChargePoint(cp):
             self._tx_started_at.pop(connector_id, None)
             self._multiphase_locations.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
+            self._boot_registers.pop(connector_id, None)
             self._active_tx[connector_id] = active_tx = 0
             self._metrics[tx_key].value = recorded_tx = 0
             self._metrics[ms_key].value = None
@@ -2355,7 +2562,7 @@ class ChargePoint(cp):
             # Look ahead for split phases, but never let Inlet or an earlier
             # transaction's sensor attributes classify the current Outlet.
             multiphase = self._multiphase_locations.setdefault(connector_id, set())
-            multiphase.update(
+            locations = {
                 sample.get(om.location, "Outlet")
                 for bucket in meter_value
                 for sample in bucket.get(om.sampled_value.name, [])
@@ -2364,12 +2571,19 @@ class ChargePoint(cp):
                 in ("Outlet", "Inlet", "EV", "Cable", "Body")
                 and sample.get("format", "Raw") == "Raw"
                 and self._periodic_total({**sample, om.phase: None}) is not None
-            )
+            }
+            multiphase.update(locations)
+            if connector_id in self._boot_registers:
+                self._boot_registers[connector_id].multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
+                if meter := self._boot_registers.get(connector_id):
+                    self._observe_boot_meter(
+                        meter, samples, bucket.get("timestamp"), connector_id
+                    )
                 previous = latest
                 samples, latest, activity = self._ordered_registers(
                     samples, bucket.get("timestamp"), latest, phases, multiphase
@@ -2382,6 +2596,7 @@ class ChargePoint(cp):
                             meter_values, transaction_matches, connector_id
                         )
                         meter_values = []
+                    self._clear_register_phases(connector_id)
                     # The mode is shared. Preserve it for any other active port,
                     # just as when starting a new transaction.
                     if not any(
@@ -2432,6 +2647,9 @@ class ChargePoint(cp):
                     connector_id, current_mode
                 )
                 self.process_measurands(meter_values, transaction_matches, connector_id)
+                self._closing_energy_mode[connector_id] = (
+                    self._charger_reports_session_energy
+                )
             finally:
                 self._charger_reports_session_energy = current_mode
         elif meter_values:
@@ -2441,6 +2659,7 @@ class ChargePoint(cp):
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
+            self._boot_registers.pop(connector_id, None)
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
@@ -2458,13 +2677,16 @@ class ChargePoint(cp):
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
         if tx_has_id and transaction_matches and not tx_ended and has_activity:
-            started_at = self._ensure_session_start(connector_id, transaction_id)
-            self._metrics[session_key].value = max(
-                0, round((time.time() - started_at) / 60)
-            )
-            self._metrics[session_key].unit = UnitOfTime.MINUTES
+            self._update_session_time(connector_id, transaction_id)
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.MeterValues()
+
+    def _update_session_time(self, connector_id: int, transaction_id: int):
+        """Refresh the timer only for confirmed activity on this connector."""
+        started_at = self._ensure_session_start(connector_id, transaction_id)
+        metric = self._metrics[(connector_id, csess.session_time)]
+        metric.value = max(0, round((time.time() - started_at) / 60))
+        metric.unit = UnitOfTime.MINUTES
 
     @on(Action.boot_notification)
     def on_boot_notification(self, **kwargs):
@@ -2474,9 +2696,14 @@ class ChargePoint(cp):
             interval=3600,
             status=RegistrationStatus.accepted.value,
         )
-        if not self.triggered_boot_notification:
-            self._multiphase_locations.clear()
-            self._last_register.clear()
+        # Only the first report during a trigger is provisionally requested.
+        self.triggered_boot_notification = (
+            self._awaiting_boot_report()
+            or self._pending_boot_generation == self.charger_generation
+        )
+        if self._pending_boot_generation == self.charger_generation:
+            # One alternate clock per existing session, no raw message queue.
+            self._boot_registers = {port: _BootMeter() for port in self._last_register}
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
 
@@ -2583,6 +2810,7 @@ class ChargePoint(cp):
                 )
             self._multiphase_locations.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
+            self._boot_registers.pop(connector_id, None)
             self._closing_energy_mode.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
@@ -2639,6 +2867,10 @@ class ChargePoint(cp):
             live = self._live_connectors()
             if live:
                 self._tx_indeterminate.update(live)
+                # A deferred report can settle only stops it followed.
+                for port in live:
+                    if meter := self._boot_registers.get(port):
+                        meter.confirmed_while_held = False
                 # Keep the stop's payload for whichever of them ended.
                 self._pending_stops.append(
                     {
