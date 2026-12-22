@@ -181,6 +181,7 @@ class _BootMeter:
 
     register: _Register | None = None
     minimum: Decimal | None = None
+    location_changed: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
     has_activity: bool = False
@@ -1005,6 +1006,8 @@ class ChargePoint(cp):
             if initial_phase:
                 meter.register = meter.register._replace(single_phase=True)
                 meter.phases[initial_phase] = float(meter.register.highest)
+            if prior and prior.location != meter.register.location:
+                meter.location_changed = True
             if (
                 prior is None
                 or prior.location != meter.register.location
@@ -1034,6 +1037,10 @@ class ChargePoint(cp):
                     self._update_session_time(port, self._active_tx[port])
             if register is None:
                 continue
+            # The retained clock may never have seen the inlet reading.
+            # Detect the outlet's mode again before replaying its minimum.
+            if meter.location_changed:
+                self._reset_energy_mode(port)
             self._clear_register_phases(port)
             self._last_register[port] = register
             # A total below meterStart establishes session reporting even
@@ -2597,14 +2604,7 @@ class ChargePoint(cp):
                         )
                         meter_values = []
                     self._clear_register_phases(connector_id)
-                    # The mode is shared. Preserve it for any other active port,
-                    # just as when starting a new transaction.
-                    if not any(
-                        tx
-                        for conn, tx in self._active_tx.items()
-                        if conn not in (0, connector_id)
-                    ):
-                        self._charger_reports_session_energy = False
+                    self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
             for sampled_value in samples:

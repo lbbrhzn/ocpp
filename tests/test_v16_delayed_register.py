@@ -1264,3 +1264,42 @@ async def test_phase_history_follows_selected_meter(hass, with_outlet_phase, boo
     assert metric.value == 100.25
     assert "L2" not in metric.extra_attr
     assert metric.extra_attr.get("L1") == (30 if with_outlet_phase else None)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("first_outlet,expected", [(102, 2), (0.25, 102)])
+async def test_boot_meter_switch(hass, deferred, first_outlet, expected):
+    """A rejected trigger must interpret the outlet like a spontaneous boot."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        for reading in (
+            _reading(2, 101, location="Inlet"),
+            _reading(3, first_outlet, location="Outlet"),
+            _reading(4, 102, location="Outlet"),
+        ):
+            cp.on_meter_values(1, [reading], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp.on_meter_values(1, [_reading(55, 0.5)], transaction_id=tx)
+    energy = cp._metrics[(1, Session.session_energy)]
+    assert energy.value == 0.5
+    if deferred:
+        cp._connection.send = send
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    assert energy.value == expected
+    cp.on_meter_values(1, [_reading(5, 103)], transaction_id=tx)
+    assert energy.value == expected + 1
