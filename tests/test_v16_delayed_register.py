@@ -716,3 +716,45 @@ async def test_separate_multiphase_samples_cannot_replace_zero_total(hass, batch
     assert cp._metrics[(1, Session.session_energy)].value == 0
     cp.on_meter_values(1, [_reading(2, 3)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("old_session", [False, True])
+async def test_single_phase_outlet_ignores_other_phase_sources(hass, old_session):
+    """Distinguish current Outlet phase evidence from Inlet and previous sessions."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    if old_session:
+        previous = cp.on_start_transaction(1, "old", 100000).transaction_id
+        total = _reading(1, 101)
+        total["sampled_value"].extend(_reading(1, 34, phase="L2")["sampled_value"])
+        cp.on_meter_values(1, [total], transaction_id=previous)
+        cp.on_stop_transaction(101000, "2026-12-19T17:04:02Z", previous)
+    tx = cp.on_start_transaction(1, "A", 15203).transaction_id
+    cp.on_meter_values(1, [_reading(3, 15.300)], transaction_id=tx)
+    reports = [_reading(5, 15.845, phase="L1")]
+    if not old_session:
+        reports.insert(0, _reading(4, 6, phase="L2", location="Inlet"))
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.642)
+
+
+@pytest.mark.parametrize("count", [32, 33])
+async def test_rejected_timestamp_bound(hass, count):
+    """Do not let a replay confirm activity when the history reaches its bound."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    reports = [_reading(13, 101), _reading(3, 103)]
+    reports.extend(_reading(i, 102) for i in range(15, 15 + count))
+    reports.append(_reading(14, 104))
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    assert len(cp._last_register[1].rejected) <= 32
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(
+        1, [_reading(15, 231, measurand="Voltage", unit="V")], transaction_id=tx
+    )
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(
+        1, [_reading(48, 231, measurand="Voltage", unit="V")], transaction_id=tx
+    )
+    assert 1 not in cp._tx_indeterminate

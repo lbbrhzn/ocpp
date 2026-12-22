@@ -170,6 +170,7 @@ class _Register(NamedTuple):
     location: str
     evidence_stamp: tuple[datetime, str] | None = None
     rejected: tuple[tuple[datetime, str], ...] = ()
+    multiphase: bool = False
 
 
 class ChargePoint(cp):
@@ -1931,7 +1932,14 @@ class ChargePoint(cp):
                 samples = [sample for sample in samples if sample not in phase_samples]
         # A single-phase charger can switch from an unphased register to
         # L1 or L1-N (#2213). A lower phase reading is not itself a total.
-        if not multiphase and not totals and len(phase_samples) == 1 and fresh:
+        if (
+            not totals
+            and len(phase_samples) == 1
+            and fresh
+            and not latest.multiphase
+            and isinstance(latest.location, str)
+            and latest.location not in multiphase
+        ):
             phase = phase_samples[0]
             candidate = {**phase, om.phase: None}
             value = self._periodic_total(candidate)
@@ -1959,6 +1967,11 @@ class ChargePoint(cp):
             and (stamp is None or new_time)
             and not (latest and stamp in latest.rejected),
         )
+        if current and (
+            (isinstance(current.location, str) and current.location in multiphase)
+            or (latest and latest.location == current.location and latest.multiphase)
+        ):
+            current = current._replace(multiphase=True)
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
         if (
@@ -2017,7 +2030,14 @@ class ChargePoint(cp):
                 # A split voltage report can arrive after the clock recovers.
                 # Reject only the matching times, not every intervening sample.
                 if fresh and stamp not in latest.rejected:
-                    latest = latest._replace(rejected=(*latest.rejected[-31:], stamp))
+                    rejected = (*latest.rejected, stamp)
+                    if len(rejected) > 32:
+                        # Bound memory without accepting a replay of an evicted
+                        # time. Require fresh telemetry beyond the oldest time.
+                        oldest = min(rejected)
+                        latest = latest._replace(evidence_stamp=oldest)
+                        rejected = tuple(t for t in rejected if t != oldest)
+                    latest = latest._replace(rejected=rejected)
                 return self._without_registers(samples), latest, False
             if stamp == previous and highest in (latest.original, latest.highest):
                 return self._without_registers(samples), latest, False
@@ -2225,16 +2245,17 @@ class ChargePoint(cp):
         has_activity = False
         phases = {}
         if track_register:
-            # Account for split phases in either order, including earlier
-            # messages that have already published attributes on this port.
-            other_lines = ("L2", "L3", "L2-N", "L3-N")
-            attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
-            multiphase = any(line in attrs for line in other_lines) or any(
-                sample.get(om.phase) in other_lines
-                and sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            # Look ahead for split phases, but never let Inlet or an earlier
+            # transaction's sensor attributes classify the current Outlet.
+            multiphase = {
+                sample.get(om.location, "Outlet")
                 for bucket in meter_value
                 for sample in bucket.get(om.sampled_value.name, [])
-            )
+                if sample.get(om.phase) in ("L2", "L3", "L2-N", "L3-N")
+                and isinstance(sample.get(om.location, "Outlet"), str)
+                and sample.get("format", "Raw") == "Raw"
+                and self._periodic_total({**sample, om.phase: None}) is not None
+            }
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
