@@ -1763,17 +1763,18 @@ class ChargePoint(cp):
                     continue
                 if kwh < 0.0 or kwh != kwh:
                     continue
-                # A charger that reports session energy in this measurand can
-                # also send it in a sample that is not attributed to the
+                # A charger can send a sample that is not attributed to the
                 # running transaction: one tagged with an id that is no longer
                 # the connector's (two StartTransactions seconds apart), or one
-                # with no id at all (#2233). Below the lifetime total it can
-                # only be session energy. Writing it would make the
-                # total_increasing sensor drop and climb back, and statistics
-                # count the whole lifetime total again on the way up. Such
-                # chargers send the lifetime total clock-aligned, so a
-                # Sample.Clock reading is always a candidate. Session energy is
-                # none, so a clock-aligned total beside it is still taken.
+                # with no id at all (#2233). On a charger that reports session
+                # energy in this measurand, it carries session energy. Below
+                # the lifetime total it cannot be the current total on any
+                # charger. Writing it would make the total_increasing sensor
+                # drop and climb back, and statistics count the whole lifetime
+                # total again on the way up. Chargers that report session
+                # energy send the lifetime total clock-aligned, so a
+                # Sample.Clock reading is always a candidate, and a
+                # clock-aligned total beside such a reading is still taken.
                 if sv.phase is None and self._unattributed_session_energy(
                     connector_id,
                     kwh,
@@ -1984,24 +1985,20 @@ class ChargePoint(cp):
         is_transaction: bool,
         in_session: bool,
     ) -> bool:
-        """Return True if an energy register reading is session energy, not a total.
+        """Return True if an energy register reading cannot be the current total.
 
-        The reading is in a session but not attributed to its transaction, is
-        not clock-aligned, and is below the lifetime total, on a charger that
-        reports session energy: detected, about to be from a meter start of 0,
-        or shown by a reading below a lifetime meter start.
+        The reading is in its connector's session but not attributed to its
+        transaction, is not clock-aligned, and is below the lifetime total. It is
+        session energy, or a stale reading, however the charger reports energy,
+        so no detected mode is needed: one detected after a restart, or on
+        another connector, could not decide it either.
         """
         if is_transaction or not in_session:
             return False
         if context == ReadingContext.sample_clock.value:
             return False
         target_cid = self._eair_target_connector(connector_id)
-        session_mode = (
-            self._charger_reports_session_energy
-            or self._metrics[(connector_id, csess.meter_start)].value == 0
-            or self._below_meter_start(target_cid, value, unit)
-        )
-        return session_mode and self._below_lifetime_register(target_cid, value, unit)
+        return self._below_lifetime_register(target_cid, value, unit)
 
     def _eair_target_connector(self, connector_id: int) -> int:
         """Return the connector an unphased energy register reading is filed under.
@@ -2017,22 +2014,6 @@ class ChargePoint(cp):
         except Exception:
             n_connectors = 1
         return 1 if n_connectors == 1 else 0
-
-    def _below_meter_start(
-        self, connector_id: int, value: float, unit: str | None
-    ) -> bool:
-        """Return True if an energy reading is below a lifetime meter start.
-
-        A lifetime register cannot read less than its transaction's meter start,
-        so such a reading is session energy. A meter start of 0 says nothing.
-        """
-        meter_start = self._metrics[(connector_id, csess.meter_start)]
-        return (
-            meter_start.value is not None
-            and meter_start.unit == unit
-            and meter_start.value > 0
-            and value < meter_start.value - SESSION_ENERGY_DETECT_TOLERANCE
-        )
 
     def _below_lifetime_register(
         self, connector_id: int, value: float, unit: str | None

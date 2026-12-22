@@ -134,11 +134,14 @@ async def test_a_lower_total_outside_any_transaction_is_still_taken(hass, abb):
     assert _register(abb) == 12.0
 
 
-async def test_a_charger_reporting_its_lifetime_total_is_unaffected(
+async def test_a_lifetime_charger_takes_a_higher_total_and_not_a_stale_one(
     hass,
     frozen_time,  # noqa: F811
 ):
-    """Without session-energy mode, a sample of an unknown id is read as before."""
+    """Without session-energy mode, a higher total of an unknown id is taken.
+
+    A stale one, below the total already taken, is not the current total.
+    """
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
     first = cp.on_start_transaction(1, "tag", 2_959_900).transaction_id
@@ -146,6 +149,8 @@ async def test_a_charger_reporting_its_lifetime_total_is_unaffected(
     cp.on_start_transaction(1, "tag", 2_959_900)
 
     cp.on_meter_values(**_meter_values(first, value="2960000"))
+    assert _register(cp) == 2960.0
+    cp.on_meter_values(**_meter_values(first, value="2959950"))
     assert _register(cp) == 2960.0
 
 
@@ -242,3 +247,34 @@ async def test_a_clock_total_beside_session_energy_is_taken_after_a_restart(
         **_with_clock_total(_untagged("1500", "Sample.Periodic"), "2964000")
     )
     assert _register(cp) == pytest.approx(2964.0)
+
+
+async def test_session_energy_above_the_meter_start_is_kept_out_after_a_restart(
+    hass,
+    hass_storage,
+    frozen_time,  # noqa: F811
+):
+    """Below the lifetime total is enough, whatever the meter start.
+
+    A meter start of 5 kWh, a lifetime total of 13 kWh, and 8 kWh of session
+    energy: above the meter start, but still not the lifetime total.
+    """
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 5.0}
+            },
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass.states.async_set("sensor.test_cpid_energy_active_import_register", "13.0")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4241, value="8000"))
+    assert _register(cp) is None
