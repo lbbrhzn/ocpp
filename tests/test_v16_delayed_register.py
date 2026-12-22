@@ -1336,14 +1336,15 @@ async def test_boot_meter_switch_shared_mode(hass, peer_change):
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("periodic,expected", [(False, 1.2), (True, 0.2)])
+@pytest.mark.parametrize(
+    "other,expected",
+    [(None, 1.2), ("periodic", 0.2), ("inlet", 0.2), ("rollback", 1.2)],
+)
 @pytest.mark.parametrize(
     "phase,clock_phase",
     [(None, None), ("L1", None), ("L1-N", None), (None, "L1"), (None, "L1-N")],
 )
-async def test_boot_clock_evidence(
-    hass, deferred, periodic, expected, phase, clock_phase
-):
+async def test_boot_clock_evidence(hass, deferred, other, expected, phase, clock_phase):
     """Only a selected clock reading can establish direct session reporting."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -1357,12 +1358,19 @@ async def test_boot_clock_evidence(
         clock = _reading(5, 0.98, context="Sample.Clock")
         if clock_phase:
             clock["sampled_value"][0]["phase"] = clock_phase
-        if periodic:
+        if other == "periodic":
             clock["sampled_value"].extend(_reading(5, 1.1)["sampled_value"])
+        elif other == "inlet":
+            clock["sampled_value"].extend(
+                _reading(5, 1.15, location="Inlet", context="Sample.Clock")[
+                    "sampled_value"
+                ]
+            )
         for reading in (
             _reading(2, 1.1, location="Inlet"),
             _reading(3, 1),
             *([_reading(4, 1.05, phase=phase)] if phase else []),
+            *([_reading(2, 1.1)] if other == "rollback" else []),
             clock,
             _reading(6, 1.2),
         ):

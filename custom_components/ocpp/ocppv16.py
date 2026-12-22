@@ -1006,7 +1006,7 @@ class ChargePoint(cp):
         if live:
             meter.has_activity = True
             meter.confirmed_while_held = port in self._tx_indeterminate
-        if live and meter.register:
+        if meter.register:
             if initial_phase:
                 meter.register = meter.register._replace(single_phase=True)
                 meter.phases[initial_phase] = float(meter.register.highest)
@@ -1020,44 +1020,47 @@ class ChargePoint(cp):
                 meter.minimum = meter.register.highest
             else:
                 meter.minimum = min(meter.minimum, meter.register.highest)
-            # A fresh clock sample can establish direct reporting without
-            # advancing the periodic register. Never let it outrank a periodic
-            # total in the same group, or change the ordering watermark.
-            clock = self._boot_clock_total(selected, meter.register.location)
-            if clock is not None:
-                meter.minimum = min(meter.minimum, clock)
+            # A clock sample may be accepted for energy even when the clock
+            # is recovering and does not yet establish session activity.
+            evidence = self._boot_energy_evidence(selected)
+            if evidence is not None:
+                meter.minimum = min(meter.minimum, evidence)
 
     @classmethod
-    def _boot_clock_total(cls, samples, location):
-        """Return the largest eligible clock total for the selected meter."""
-        if any(cls._periodic_total(sample) is not None for sample in samples):
-            return None
-        phases = [
-            s[om.phase]
-            for s in samples
-            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            and s.get(om.phase)
-        ]
-        # Mirror the parser's isolated L1 rule, including repeated samples.
-        isolated = (
-            phases
-            and phases[0] in ("L1", "L1-N")
-            and all(phase == phases[0] for phase in phases)
-        )
-        values = (
-            cls._periodic_total(
+    def _boot_energy_evidence(cls, samples):
+        """Use the live parser's ranking without advancing the periodic watermark."""
+        bucket = []
+        values = []
+        for sample in samples:
+            value = cls._periodic_total(
                 {
                     **sample,
                     om.context: ReadingContext.sample_periodic.value,
                     om.phase: None,
                 }
             )
-            for sample in samples
-            if sample.get(om.context) == ReadingContext.sample_clock.value
-            and sample.get(om.location, "Outlet") == location
-            and (sample.get(om.phase) is None or isolated)
-        )
-        return max((value for value in values if value is not None), default=None)
+            if value is not None:
+                values.append(value)
+                bucket.append(
+                    MeasurandValue(
+                        DEFAULT_MEASURAND,
+                        float(value),
+                        sample.get(om.phase),
+                        "kWh",
+                        sample.get(om.context),
+                        sample.get(om.location),
+                    )
+                )
+        index = cls._best_energy_index(bucket)
+        if index is None:
+            return None
+        phase = bucket[index].phase
+        if phase and (
+            phase not in ("L1", "L1-N")
+            or any(v.phase and v.phase != phase for v in bucket)
+        ):
+            return None
+        return values[index]
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""
