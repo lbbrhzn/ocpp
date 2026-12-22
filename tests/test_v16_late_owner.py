@@ -2517,3 +2517,32 @@ async def test_previous_failure_waits_for_trigger_outcome(hass, accepted):
     cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == (4 if accepted else 1)
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_boot_end_beats_periodic_total(hass, timeout):
+    """Select the isolated closing phase before a simultaneous periodic total."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        end = _closing(14)
+        end["sampled_value"][0]["phase"] = "L1"
+        periodic = _closing(14, "9000")
+        periodic["sampled_value"][0]["context"] = "Sample.Periodic"
+        cp.on_meter_values(1, [end, periodic], transaction_id=tx)
+        if timeout:
+            raise TimeoutError
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert not cp._active_tx.get(1)
