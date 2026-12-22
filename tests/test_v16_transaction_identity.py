@@ -187,7 +187,14 @@ async def test_running_session_is_persisted_for_a_restart(
     tx = cp.on_start_transaction(1, "tag", 0).transaction_id
     assert cp._tx_store_snapshot() == {
         "last_tx_id": tx,
-        "connectors": {"1": {"tx_id": tx, "started_at": NOW, "start_confirmed": True}},
+        "connectors": {
+            "1": {
+                "tx_id": tx,
+                "started_at": NOW,
+                "start_confirmed": True,
+                "meter_start": 0.0,
+            }
+        },
     }
     # Nothing is written synchronously from the handler.
     assert key not in hass_storage

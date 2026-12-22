@@ -1354,6 +1354,9 @@ class ChargePoint(cp):
     def _register_boot_notification(self):
         self._transaction_meter_values.clear()
         self.charger_generation += 1
+        # A reboot may leave connector status unchanged. Push the new
+        # generation to non-polling entities even on an existing connection.
+        self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
             self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
             if not self.post_connect_success:
@@ -1493,16 +1496,12 @@ class ChargePoint(cp):
             if id_tag == id_entry:
                 # get the authorization status, use the default if not configured
                 auth_status = auth_entry.get(CONF_AUTH_STATUS, default_auth_status)
-                _LOGGER.debug(
-                    f"id_tag='{id_tag}' found in auth_list, authorization_status='{auth_status}'"
-                )
+                _LOGGER.debug("Card found in authorization list")
                 break
 
         if auth_status is None:
             auth_status = default_auth_status
-            _LOGGER.debug(
-                f"id_tag='{id_tag}' not found in auth_list, default authorization_status='{auth_status}'"
-            )
+            _LOGGER.debug("Card absent from authorization list, using default")
         return auth_status
 
     def _lookup_metric(self, measurand: str, conn_id: int):

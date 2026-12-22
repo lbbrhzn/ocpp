@@ -127,7 +127,6 @@ async def async_setup(hass: HomeAssistant, config: ha_typing.ConfigType):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     hass.data[DOMAIN][CONFIG] = ocpp_config
-    _LOGGER.info(f"config = {ocpp_config}")
     return True
 
 
@@ -191,6 +190,34 @@ def _resolve_central_system(hass: HomeAssistant, devid: str):
         translation_key="not_found",
         translation_placeholders={"message": devid},
     )
+
+
+async def _start_with_tag(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Bind the RFID start to one live HA charger."""
+    devid = call.data["devid"]
+    owner = _resolve_central_system(hass, devid)
+    identity = owner.cpids.get(devid)
+    target = owner.charge_points.get(identity)
+
+    def check_target() -> None:
+        """Keep the original HA binding through discovery and the send queue."""
+        if (
+            target is None
+            or _resolve_central_system(hass, devid) is not owner
+            or owner.cpids.get(devid) != identity
+            or owner.charge_points.get(identity) is not target
+            or any(
+                (devid in cs.charge_points or devid in cs.cpids.values())
+                and (cs is not owner or identity != devid)
+                for cs in _iter_central_systems(hass)
+            )
+        ):
+            raise HomeAssistantError(
+                "Tagged starts require an unambiguous HA charger ID"
+            )
+
+    check_target()
+    await owner.handle_start_transaction(call, check_target=check_target)
 
 
 async def _route_transaction_meter(
@@ -258,7 +285,10 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         await _route("handle_clear_profile", call)
 
     async def _route_start_transaction(call: ServiceCall) -> None:
-        await _route("handle_start_transaction", call)
+        if "id_tag" not in call.data:
+            await _route("handle_start_transaction", call)
+            return
+        await _start_with_tag(hass, call)
 
     async def _route_set_charge_rate(call: ServiceCall) -> None:
         await _route("handle_set_charge_rate", call)
@@ -362,7 +392,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up this integration from config entry."""
     if hass.data.get(DOMAIN) is None:
         hass.data.setdefault(DOMAIN, {})
-        _LOGGER.info(entry.data)
 
     central_sys = await CentralSystem.create(hass, entry)
 

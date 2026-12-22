@@ -99,6 +99,12 @@ See CTEK Chargestorm Connected 2 below for getting started instructions.
 ## [CTEK Chargestorm Connected 2](https://www.ctek.com/uk/ev-charging/chargestorm%C2%AE-connected-2)
 [Jonas Karlsson](https://github.com/jonasbkarlsson) has written a [getting started guide](https://github.com/jonasbkarlsson/ocpp/wiki/CTEK-Chargestorm-Connected-2) for connecting CTEK Chargestorm Connected 2.
 
+## Easee Home
+
+A user tested `ocpp.start_transaction` with an existing RFID card ID in `id_tag` using the [#2326 test build](https://github.com/lbbrhzn/ocpp/pull/2326). [Easee assigned the session to the correct user account](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7918421111). The user [also confirmed remote starts with a second car](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7922576059).
+
+During some early attempts, Home Assistant reported `Rejected` even though charging started. Check whether the car is already charging before retrying.
+
 ## [EN+ Caro Series Home Wallbox](https://www.en-plustech.com/product/caro-series-wallbox/)
 This charger is often white-labelled by other vendors, including [cord](https://www.cord-ev.com/cord-one.html) and [EV Switch](https://www.evswitchstore.com.au/pages/ev-charger-range).
 

@@ -24,7 +24,7 @@ from .const import (
 from .charge_point_test import create_configuration, remove_configuration
 
 
-async def test_sensor(hass, socket_enabled):
+async def test_sensor(hass, socket_enabled, unused_tcp_port):
     """Test sensor."""
 
     cp_id = "CP_1_sens"
@@ -33,7 +33,7 @@ async def test_sensor(hass, socket_enabled):
     cp_data = MOCK_CONFIG_CP_APPEND.copy()
     cp_data[CONF_CPID] = cpid
     data[CONF_CPIDS].append({cp_id: cp_data})
-    data[CONF_PORT] = 9015
+    data[CONF_PORT] = unused_tcp_port
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=data,

@@ -52,6 +52,22 @@ For session-scoped control, use a profile that is active exclusively during the 
 
 ### Starting with a limit (OCPP 1.6)
 
+Before sending an RFID ID, use a [secure WebSocket connection](installation.md#secure-connection) (`wss://`) with certificate validation to protect the ID in transit, even on a local network. Configure a unique [authorization key for each charger](installation.md#charger-authentication) so another device cannot receive commands just by connecting with the same charger ID. The action does not enforce either setting. Without TLS, both the tag and any Basic authentication credentials travel in clear text.
+
+To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Use the unique Home Assistant charger ID for `devid`. Tagged starts reject raw-only or ambiguous addresses. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage
+  conn_id: 1
+  id_tag: "001234AB"
+```
+
+OCPP 1.6 permits up to 20 characters. Some chargers echo an overlong ID in `StopTransaction` when given exactly 20 characters, which can cause the stop message to be rejected. On affected models, use a shorter registered ID or omit `id_tag` to use the generated 16-character ID. Never truncate a card ID for accounting.
+
+Omit `id_tag` for the default remote ID. The supplied ID must pass the integration's authorization policy, including its default for unlisted tags. This does not register a card or prove possession. Check the ID in the subsequent StartTransaction and the charger's own report before relying on it for accounting. Some chargers may ignore the supplied ID. Treat automation traces and protocol logs as sensitive.
+
 Use `ocpp.start_transaction` to send a limit **in** the remote start request. This avoids waiting for a transaction id before requesting a limit. The Charge Control switch keeps its existing behavior.
 
 For example, request a 6,900 W limit for the entire transaction:
@@ -74,6 +90,7 @@ data:
   duration: 60
 ```
 
+* On OCPP 1.6, a remote start waiting to be sent fails if the charger reconnects, announces a new boot or becomes unavailable. Check the current charger state before requesting another start. This also applies to the Charge Control switch.
 * Identify the charger with `devid`. The connector defaults to 1. Without either limit the action sends a plain remote start.
 * Supply at most one positive limit, in whole watts or amps with up to one decimal place. The integration uses the same [unit conversion](#what-ocppset_charge_rate-does-with-limit_amps) as managed limits.
 * A limit requires Smart Charging. Its optional `duration` is a positive whole number of seconds from transaction start. **Charging can continue at a higher rate after expiry.** Keep an independent station ceiling where needed.
@@ -120,6 +137,8 @@ Upgrade notes:
 * Disable the option before installing release 0.12.0 or older. Those releases fail to start a charger whose configuration has a setting they do not know. Release 0.12.1 and later ignore it. The option is stored only while it is enabled, so a charger that never used it is unaffected.
 
 ### Session Current Limit as a default profile
+
+When the slider is available, automations can read the `profile_purpose` attribute of `Session Current Limit` to distinguish a limit for the current transaction (`TxProfile`) from a connector default that can affect future sessions (`TxDefaultProfile`). This attribute describes what the slider writes. If it is missing, treat the scope as unknown.
 
 Some chargers refuse both the station-wide `ChargePointMaxProfile` and a transaction-bound `TxProfile`, but accept a `TxDefaultProfile` on the connector and apply it to the running transaction too (#2158: Timxon A0, ABB Terra AC, Morek MEV11). Those three reject profiles at their reported maximum stack level, so try the [stack level option](#charging-profile-stack-level) first. For chargers that still need it, enable **Send Session Current Limit as a default profile** in the charge point's options. The option changes only how `Session Current Limit` works:
 
