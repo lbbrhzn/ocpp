@@ -2368,7 +2368,8 @@ async def test_context_free_total_cannot_displace_activity(hass, timeout):
 
 
 @pytest.mark.parametrize("timeout", [True, False])
-async def test_boot_budget_preserves_end_marker(hass, timeout):
+@pytest.mark.parametrize("reserved", [False, True])
+async def test_boot_budget_preserves_end_marker(hass, timeout, reserved):
     """A full telemetry buffer must not hide a matching end."""
     cp, tx = await _stopped_session(hass)
     cp.post_connect_success = True
@@ -2376,13 +2377,42 @@ async def test_boot_budget_preserves_end_marker(hass, timeout):
 
     async def reply(request):
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
-        group = _closing(14, voltage=True)
-        group["sampled_value"] = [
-            dict(group["sampled_value"][0], context="Sample.Periodic", value=str(n))
-            for n in range(64)
-        ]
+        group = _closing(14, voltage=not reserved)
+        sample = group["sampled_value"][0]
+        if reserved:
+            contexts = (
+                "Sample.Periodic",
+                "Sample.Clock",
+                "Trigger",
+                "Other",
+                "Interruption.Begin",
+                "Interruption.End",
+            )
+            phases = (
+                "L1",
+                "L2",
+                "L3",
+                "N",
+                "L1-N",
+                "L2-N",
+                "L3-N",
+                "L1-L2",
+                "L2-L3",
+                "L3-L1",
+            )
+            group["sampled_value"] = [
+                dict(sample, context=context, **phase)
+                for context in contexts
+                for phase in [{}, *({"phase": name} for name in phases)]
+            ][:64]
+        else:
+            group["sampled_value"] = [
+                dict(sample, context="Sample.Periodic", value=str(n)) for n in range(64)
+            ]
         cp.on_meter_values(1, [group], transaction_id=tx)
         cp.on_meter_values(1, [_closing(14, voltage=True)], transaction_id=tx)
+        buffered = next(iter(cp._boot_samples.values()))[2][0]["sampled_value"]
+        assert len(buffered) == 64
         if timeout:
             raise TimeoutError
         return SimpleNamespace(status="Rejected")
