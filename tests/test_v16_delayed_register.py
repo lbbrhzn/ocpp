@@ -1337,7 +1337,8 @@ async def test_boot_meter_switch_shared_mode(hass, peer_change):
 
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("periodic,expected", [(False, 1.2), (True, 0.2)])
-async def test_boot_clock_evidence(hass, deferred, periodic, expected):
+@pytest.mark.parametrize("phase", [None, "L1", "L1-N"])
+async def test_boot_clock_evidence(hass, deferred, periodic, expected, phase):
     """Only a selected clock reading can establish direct session reporting."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -1348,14 +1349,15 @@ async def test_boot_clock_evidence(hass, deferred, periodic, expected):
 
     def report():
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
-        clock = _reading(4, 0.98, context="Sample.Clock")
+        clock = _reading(5, 0.98, context="Sample.Clock")
         if periodic:
-            clock["sampled_value"].extend(_reading(4, 1.1)["sampled_value"])
+            clock["sampled_value"].extend(_reading(5, 1.1)["sampled_value"])
         for reading in (
             _reading(2, 1.1, location="Inlet"),
             _reading(3, 1),
+            *([_reading(4, 1.05, phase=phase)] if phase else []),
             clock,
-            _reading(5, 1.2),
+            _reading(6, 1.2),
         ):
             cp.on_meter_values(1, [reading], transaction_id=tx)
 

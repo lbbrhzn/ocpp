@@ -1023,10 +1023,9 @@ class ChargePoint(cp):
             # A fresh clock sample can establish direct reporting without
             # advancing the periodic register. Never let it outrank a periodic
             # total in the same group, or change the ordering watermark.
-            if prior is meter.register:
-                clock = self._boot_clock_total(selected, meter.register.location)
-                if clock is not None:
-                    meter.minimum = min(meter.minimum, clock)
+            clock = self._boot_clock_total(selected, meter.register.location)
+            if clock is not None:
+                meter.minimum = min(meter.minimum, clock)
 
     @classmethod
     def _boot_clock_total(cls, samples, location):
