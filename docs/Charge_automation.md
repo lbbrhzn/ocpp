@@ -138,6 +138,8 @@ Upgrade notes:
 
 ### Session Current Limit as a default profile
 
+When the slider is available, automations can read the `profile_purpose` attribute of `Session Current Limit` to distinguish a limit for the current transaction (`TxProfile`) from a connector default that can affect future sessions (`TxDefaultProfile`). This attribute describes what the slider writes. If it is missing, treat the scope as unknown.
+
 Some chargers refuse both the station-wide `ChargePointMaxProfile` and a transaction-bound `TxProfile`, but accept a `TxDefaultProfile` on the connector and apply it to the running transaction too (#2158: Timxon A0, ABB Terra AC, Morek MEV11). Those three reject profiles at their reported maximum stack level, so try the [stack level option](#charging-profile-stack-level) first. For chargers that still need it, enable **Send Session Current Limit as a default profile** in the charge point's options. The option changes only how `Session Current Limit` works:
 
 * Moving the slider sends one `SetChargingProfile`: a `TxDefaultProfile` of kind `Relative` with no transaction id, on the slider's connector (1.6) or on that connector's EVSE (2.0.1). It uses profile id `2000+n`, where `n` is the connector, at the same stack level as the `TxProfile` (see [Charging profile stack level](#charging-profile-stack-level)).
