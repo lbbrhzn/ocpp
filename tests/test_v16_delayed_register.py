@@ -2293,3 +2293,41 @@ async def test_boot_mixed_phase_detail_order(hass, reply, combined, clock_last):
     register = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert register.value == 105
     assert register.extra_attr["L2"] == 36
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_boot_publish_phase_for_selected_meter(hass, reply):
+    """Publish live outlet detail without mixing the inlet into boot replay."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        total = _reading(56, 35)
+        total["sampled_value"] = [
+            _reading(56, 35, phase=p, context="Sample.Clock")["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        cp.on_meter_values(1, [total], transaction_id=tx)
+        cp.update = AsyncMock()
+        cp.on_meter_values(1, [_reading(57, 36, phase="L2")], transaction_id=tx)
+        cp.update.assert_called_once_with(cp.settings.cpid)
+        assert register.extra_attr["L2"] == 36
+        cp.on_meter_values(
+            1, [_reading(58, 37, phase="L2", location="Inlet")], transaction_id=tx
+        )
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    cp.update.assert_awaited()
+    assert register.value == 105
+    assert register.extra_attr["L2"] == 36
