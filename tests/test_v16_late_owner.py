@@ -2615,3 +2615,33 @@ async def test_exact_owner_mixed_closing_register(hass, split):
     cp.on_meter_values(3, [end, periodic] if split else [end], transaction_id=4242)
     await hass.async_block_till_done()
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_exact_owner_keeps_total_and_phase(hass, reverse):
+    """Preserve the complete register and its phase breakdown in either order."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    phase = _closing(15, "1500")
+    phase["sampled_value"][0]["phase"] = "L2"
+    groups = [phase, _closing(15, "4500")]
+    cp.on_meter_values(3, groups[::-1] if reverse else groups, transaction_id=4242)
+    await hass.async_block_till_done()
+    register = cp._metrics[(3, "Energy.Active.Import.Register")]
+    assert register.value == pytest.approx(4.5)
+    assert register.extra_attr["L2"] == pytest.approx(1.5)
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize("field,value", [("unit", "A"), ("format", "SignedData")])
+async def test_exact_owner_invalid_phase_total(hass, field, value):
+    """Use meterStop when the L1 value cannot be decoded as energy."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    end = _closing(15, "4500")
+    end["sampled_value"][0].update(phase="L1", **{field: value})
+    cp.on_meter_values(3, [end], transaction_id=4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)

@@ -3454,20 +3454,31 @@ class ChargePoint(cp):
         if not any(self._closing_group(g) for g in at_stop):
             return groups
         end = self._group_final_samples(at_stop)[0]
-        totals = self._closing_registers(end)
+        totals = [
+            s
+            for s in self._closing_registers(end)
+            if s.get(om.unit, "Wh") in ("Wh", "kWh") and s.get("format", "Raw") == "Raw"
+        ]
         if not totals:
             return groups
-        # An explicit end outranks periodic readings at the same instant.
-        # Keep telemetry and phase details alongside the selected total.
-        end[om.sampled_value.name] = [
-            s
-            for s in end[om.sampled_value.name]
-            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or (
-                s.get(om.phase)
-                and s.get(om.context) == ReadingContext.transaction_end.value
-            )
-        ] + totals
+        # A phase breakdown must not replace the total via process_phases.
+        # Keep its values in kWh alongside the selected closing register.
+        telemetry = []
+        for sample in end[om.sampled_value.name]:
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
+                telemetry.append(sample)
+            elif (
+                sample.get(om.phase) in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
+                and sample.get(om.context) == ReadingContext.transaction_end.value
+                and sample.get("format", "Raw") == "Raw"
+                and sample.get(om.unit, "Wh") in ("Wh", "kWh")
+                and self._usable_register({**sample, om.phase: None})
+            ):
+                scale = 1 if sample.get(om.unit) == "kWh" else 1000
+                self._metrics[(conn, DEFAULT_MEASURAND)].extra_attr[
+                    sample[om.phase]
+                ] = float(sample[om.value]) / scale
+        end[om.sampled_value.name] = telemetry + totals
         return [
             end if g is at_stop[-1] else g
             for g in groups
