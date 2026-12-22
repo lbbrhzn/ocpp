@@ -1031,7 +1031,7 @@ class ChargePoint(cp):
         if start == 0 and selected:
             # The live parser checks zero starts even for non-energy telemetry.
             self._boot_direct = True
-        reading = self._boot_energy_evidence(selected)
+        reading, followed = self._boot_energy_evidence(selected)
         if reading is None:
             return
         if start is None:
@@ -1047,12 +1047,17 @@ class ChargePoint(cp):
                 self._boot_direct = True
             elif not self._boot_direct:
                 meter.lifetime = meter.latest
+        # The sample following a newly established zero start activates
+        # direct mode, even within the same group of sampled values.
+        if start is None and reading.value == 0 and followed:
+            self._boot_direct = True
 
     @classmethod
     def _boot_energy_evidence(cls, samples):
         """Use the live parser's ranking without advancing the periodic watermark."""
         bucket = []
-        for sample in samples:
+        positions = []
+        for position, sample in enumerate(samples):
             value = cls._periodic_total(
                 {
                     **sample,
@@ -1061,6 +1066,7 @@ class ChargePoint(cp):
                 }
             )
             if value is not None:
+                positions.append(position)
                 bucket.append(
                     MeasurandValue(
                         DEFAULT_MEASURAND,
@@ -1073,13 +1079,13 @@ class ChargePoint(cp):
                 )
         index = cls._best_energy_index(bucket)
         if index is None:
-            return None
+            return None, False
         phase = bucket[index].phase
         if phase and (
             phase not in ("L1", "L1-N")
             or any(v.phase and v.phase != phase for v in bucket)
         ):
-            return None
+            return None, False
         reading = bucket[index]
         return MeasurandValue(
             DEFAULT_MEASURAND,
@@ -1088,7 +1094,7 @@ class ChargePoint(cp):
             "kWh",
             reading.context or "Sample.Periodic",
             reading.location or "Outlet",
-        )
+        ), positions[index] < len(samples) - 1
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""

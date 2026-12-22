@@ -1626,7 +1626,9 @@ async def test_boot_ignores_discarded_low_reading(hass, deferred, peer, before_r
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.3)
 
 
-@pytest.mark.parametrize("source", ["voltage", "batched"])
+@pytest.mark.parametrize(
+    "source", ["voltage", "batched", "energy_first", "voltage_first"]
+)
 @pytest.mark.parametrize("deferred", [False, True])
 async def test_boot_zero_baseline_telemetry(hass, source, deferred):
     """Match live detection for zero starts without a separate energy message."""
@@ -1646,6 +1648,12 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
             if source == "voltage"
             else [_reading(1, 0), _reading(2, 0.5)]
         )
+        if source in ("energy_first", "voltage_first"):
+            readings = [_reading(1, 0)]
+            samples = readings[0]["sampled_value"]
+            samples.append({"measurand": "Voltage", "unit": "V", "value": "230"})
+            if source == "voltage_first":
+                samples.reverse()
         cp.on_meter_values(1, readings, transaction_id=71)
         cp.on_meter_values(2, [_reading(3, 100.2)], transaction_id=tx)
 
@@ -1661,8 +1669,15 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
     else:
         report()
     await hass.async_block_till_done()
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.2)
+    direct = source != "voltage_first"
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
+        100.2 if direct else 0.2
+    )
     cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
     await hass.async_block_till_done()
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.3)
-    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(101)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
+        100.3 if direct else 0.3
+    )
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
+        101 if direct else 100.3
+    )
