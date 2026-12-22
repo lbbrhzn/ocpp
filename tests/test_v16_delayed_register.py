@@ -1,5 +1,8 @@
 """Transaction-bound registers delivered out of order (#2143)."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
@@ -225,11 +228,23 @@ async def test_requested_boot_keeps_register_order(hass):
     cp.on_meter_values(1, [voltage], transaction_id=tx)
     assert 1 not in cp._last_register
     cp.on_meter_values(1, [_reading(13, 101)], transaction_id=tx)
-    cp.triggered_boot_notification = True
+    cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    assert await cp.trigger_boot_notification()
     cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
     await hass.async_block_till_done()
     cp.on_meter_values(1, [_reading(2, 99), _reading(20, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+    cp.notify_ha.assert_not_awaited()
+
+    # A later spontaneous boot resets the register and the charger clock.
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    await hass.async_block_till_done()
+    cp.on_meter_values(1, [_reading(2, 100.5)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.5
+    cp.notify_ha.assert_awaited_once()
 
 
 @pytest.mark.parametrize("layout", ["split", "together", "reversed"])
@@ -389,3 +404,51 @@ def test_exact_wh_conversion():
     assert kwh == ChargePoint._periodic_total(
         {"value": "101000.00000000000000000000001"}
     )
+
+
+@pytest.mark.parametrize("stamp", [None, "bad", "2026-12-19T17:04:58"])
+async def test_untimed_advance_preserves_register_boundary(hass, stamp):
+    """An older dated report must not undo an advance without a usable clock."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    advance = _reading(58, 103)
+    if stamp is None:
+        advance.pop("timestamp")
+    else:
+        advance["timestamp"] = stamp
+    cp.on_meter_values(1, [_reading(55, 101), advance], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [_reading(40, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(41, 104)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert 1 not in cp._tx_indeterminate
+
+
+@pytest.mark.parametrize("layout", ["together", "before", "after", "separate"])
+async def test_duplicate_register_with_voltage(hass, layout):
+    """Telemetry at the replay boundary cannot confirm a running session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    repeat = _reading(55, 101)
+    voltage = _reading(55, 231, measurand="Voltage", unit="V")
+    if layout == "together":
+        repeat["sampled_value"].extend(voltage["sampled_value"])
+        batches = [[repeat]]
+    elif layout == "separate":
+        batches = [[repeat], [voltage]]
+    else:
+        batches = [[voltage, repeat] if layout == "before" else [repeat, voltage]]
+    for batch in batches:
+        cp.on_meter_values(1, batch, transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 231
+    assert 1 in cp._tx_indeterminate
+    voltage["timestamp"] = "2026-12-19T17:04:56Z"
+    cp.on_meter_values(1, [voltage], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate

@@ -1862,7 +1862,9 @@ class ChargePoint(cp):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
         previous = latest.stamp if latest else None
-        fresh = previous is None or stamp is None or stamp >= previous
+        # Telemetry at the same instant as a repeated register is not new
+        # activity, even when sent in a separate group or message.
+        fresh = previous is None or stamp is None or stamp > previous
         # Invalid periodic totals must not become zero through the generic
         # parser or settle an uncertain stop. Leave other telemetry alone.
         samples = [
@@ -1895,11 +1897,15 @@ class ChargePoint(cp):
         selected = self._without_registers(samples, location)
         if latest and latest.location == location:
             if stamp is None:
-                # Missing time must not erase a valid boundary.
-                return selected, latest, True
+                # Keep the last comparable timestamp and any increase in energy.
+                return (
+                    selected,
+                    latest._replace(highest=max(latest.highest, highest)),
+                    True,
+                )
             if stamp == previous and highest in (latest.original, latest.highest):
                 return self._without_registers(samples), latest, False
-            if not fresh:
+            if previous is not None and stamp < previous:
                 # Compare decimal energy across units without a tolerance
                 # that could turn a real increase into a duplicate.
                 if highest <= latest.highest:
@@ -2173,6 +2179,8 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
         self._register_boot_notification()
+        # The trigger applies only to this report. A later boot may reset the clock.
+        self.triggered_boot_notification = False
         return resp
 
     @on(Action.status_notification)
