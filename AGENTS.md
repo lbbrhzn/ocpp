@@ -2,6 +2,16 @@
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes.
 
+## Design philosophy
+
+This integration is designed for chargers that conform to the OCPP
+specifications. Report clear violations to the manufacturer for a firmware
+fix. Avoid charger-specific workarounds for those violations.
+
+The integration should still handle unexpected messages without corrupting
+data. For example, if a reading cannot be reliably matched to a transaction,
+leave it unassigned.
+
 ## Protocol correctness
 
 Consult [OCPP.md](https://github.com/alexeimoisseev/ocpp.md) for the relevant
