@@ -543,15 +543,18 @@ class ChargePoint(cp):
             return live[0]
         return None
 
-    def _clear_transaction_state(
-        self, connector_id: int, transaction_id: int, stop_reason=None
-    ) -> None:
-        """Forget the connector's transaction: the per-connector part of a stop."""
+    def _restore_stop_meter_start(self, connector_id: int, transaction_id: int) -> None:
+        """Restore the matching baseline before computing energy or clearing state."""
         if int(self._active_tx.get(connector_id, 0) or 0) <= int(transaction_id or 0):
             # A stop can be the first to name the session after a restart, and
             # its final energy counts from that session's own start. A late one
             # for an earlier session leaves the running one's start alone.
             self._restore_meter_start(connector_id, transaction_id)
+
+    def _clear_transaction_state(
+        self, connector_id: int, transaction_id: int, stop_reason=None
+    ) -> None:
+        """Forget the connector's transaction: the per-connector part of a stop."""
         self._report_transaction_end(connector_id, transaction_id)
         self._release_stop_owner(connector_id, transaction_id)
         self._discarded_candidates.pop(connector_id, None)
@@ -893,6 +896,7 @@ class ChargePoint(cp):
             tx = self._active_tx.get(connector_id) or self._metric_transaction(
                 connector_id
             )
+            self._restore_stop_meter_start(connector_id, tx)
             self._clear_transaction_state(
                 connector_id, tx, pending.get("reason") if pending else None
             )
@@ -3556,6 +3560,7 @@ class ChargePoint(cp):
         # Finalize the readings while a failed attempt still has a known
         # owner. A retry must never resolve against a different connector.
         self._zero_flow_measurands(conn)
+        self._restore_stop_meter_start(conn, transaction_id)
         self._apply_stop_energy(conn, meter_stop)
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
         target = (conn, _stop_key(transaction_id, "", ""))
