@@ -2706,3 +2706,28 @@ async def test_exact_owner_newer_phase(hass):
     await hass.async_block_till_done()
     attrs = cp._metrics[(3, "Energy.Active.Import.Register")].extra_attr
     assert attrs["L2"] == (2 if attrs["unit"] == "kWh" else 2000)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_exact_owner_split_low_phase(hass, reverse):
+    """A low first leg of a multiphase end must not change reporting mode."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    groups = [_closing(15, "500"), _closing(15, "4500")]
+    for phase, group in zip(("L1", "L2"), groups, strict=True):
+        group["sampled_value"][0]["phase"] = phase
+    cp.on_meter_values(3, groups[::-1] if reverse else groups, transaction_id=4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)
+
+
+async def test_signed_end_does_not_move_cutoff(hass):
+    """An undecoded final reading must not exclude an earlier usable one."""
+    cp, tx = await _stopped_session(hass)
+    invalid = _closing(18, "9000")
+    invalid["sampled_value"][0]["format"] = "SignedData"
+    cp.on_meter_values(1, [invalid], transaction_id=tx)
+    cp.on_meter_values(1, [_closing(17, "7000")], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(7)

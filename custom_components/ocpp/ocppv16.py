@@ -2375,7 +2375,7 @@ class ChargePoint(cp):
         if not meter_value:
             return call_result.MeterValues()
         tx_end_context = any(self._closing_group(group) for group in meter_value)
-        closing_phases = {}
+        closing_phases = None
         if tx_end_context and tx_has_id and self._pending_stops:
             meter_value, closing_phases = self._prepare_owner_end(
                 connector_id, transaction_id, meter_value
@@ -2572,7 +2572,10 @@ class ChargePoint(cp):
                 measurand = sampled_value.get(om.measurand, None)
                 if (
                     tx_end_context
-                    and self._pending_stops
+                    and (
+                        closing_phases is not None
+                        or connector_id in self._final_register
+                    )
                     and (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
                     and not self._raw_energy(sampled_value)
                 ):
@@ -2607,7 +2610,7 @@ class ChargePoint(cp):
         self._process_session_samples(
             connector_id, meter_values, transaction_matches, tx_ended and not current_tx
         )
-        if closing_phases:
+        if closing_phases and not self._direct_meter(connector_id):
             # Publish one coherent breakdown. Older phases need not share
             # this observation's timestamp, unit or measurement location.
             attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
@@ -3096,7 +3099,7 @@ class ChargePoint(cp):
         """Only a usable import register can settle a final reading."""
         if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
             return False
-        if sample.get(om.phase) is not None:
+        if sample.get(om.phase) is not None or not ChargePoint._raw_energy(sample):
             return False
         if sample.get(om.context) == ReadingContext.transaction_begin.value:
             return False
@@ -3472,26 +3475,23 @@ class ChargePoint(cp):
             p["stopped"] for p in self._pending_stops.values() if p["waiting"] == key
         ]
         if len(stops) != 1 or self._exact_stop_owner(tx, stops[0]) != conn:
-            return groups, {}
+            return groups, None
         stamp = stops[0]
         if any(
             (_stop_time(g.get("timestamp")) or ()) > stamp and self._closing_group(g)
             for g in groups
         ):
-            return groups, {}
+            return groups, None
         at_stop = [g for g in groups if _stop_time(g.get("timestamp")) == stamp]
         if not any(self._closing_group(g) for g in at_stop):
-            return groups, {}
+            return groups, None
         # Invalid phase data must not prevent a valid isolated L1 total.
         samples = [
             sample
             for group in at_stop
             for sample in group.get(om.sampled_value.name, [])
             if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or (
-                self._raw_energy(sample)
-                and self._usable_register({**sample, om.phase: None})
-            )
+            or (self._usable_register({**sample, om.phase: None}))
         ]
         # Select a complete outlet observation before considering an inlet.
         # Phases from another meter must not change single-phase detection.
@@ -3510,7 +3510,19 @@ class ChargePoint(cp):
             if totals:
                 break
         else:
-            return groups, {}
+            # Keep split phases together even without a total. A single
+            # bucket must not establish direct reporting from one leg.
+            if not any(
+                self._closing_group({om.sampled_value.name: local})
+                for local in by_location.values()
+            ):
+                return groups, {}
+            end = {**at_stop[-1], om.sampled_value.name: samples}
+            return [
+                end if g is at_stop[-1] else g
+                for g in groups
+                if g is at_stop[-1] or _stop_time(g.get("timestamp")) != stamp
+            ], {}
         # A phase breakdown must not replace the total via process_phases.
         # Keep its values in kWh alongside the selected closing register.
         phases = {}
@@ -3592,8 +3604,7 @@ class ChargePoint(cp):
                 and last_end is not None
                 and last_end == matches[0]["stopped"]
                 and not any(
-                    self._raw_energy(sample)
-                    and self._usable_register(sample)
+                    self._usable_register(sample)
                     and sample.get(om.context)
                     in (None, ReadingContext.transaction_end.value)
                     for group in groups
