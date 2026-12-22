@@ -1885,7 +1885,10 @@ async def test_boot_direct_at_new_location(hass, clock, prior_direct):
         assert register.extra_attr["L2"] == 0.5
 
 
-async def test_boot_discarded_phase_on_rejected_clock(hass):
+@pytest.mark.parametrize(
+    "independent", [None, "scalar", "phases", "partial", "known", "mixed"]
+)
+async def test_boot_discarded_phase_on_rejected_clock(hass, independent):
     """Do not retain a phase update accepted only by the old clock."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -1893,6 +1896,8 @@ async def test_boot_discarded_phase_on_rejected_clock(hass):
     cp.post_connect_success = True
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
     cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    if independent == "known":
+        cp.on_meter_values(1, [_reading(55, 33, phase="L2")], transaction_id=tx)
     register = cp._metrics[(1, "Energy.Active.Import.Register")]
 
     async def send(message):
@@ -1901,6 +1906,38 @@ async def test_boot_discarded_phase_on_rejected_clock(hass):
         late["sampled_value"].extend(_reading(56, 0.33, phase="L1")["sampled_value"])
         for report in (_reading(3, 0.98), _reading(2, 1.1), late):
             cp.on_meter_values(1, [report], transaction_id=tx)
+        if independent == "scalar":
+            cp.on_meter_values(1, [_reading(57, 105)])
+        elif independent == "partial":
+            cp.on_meter_values(
+                1,
+                [
+                    _reading(
+                        57,
+                        32000,
+                        phase="L2",
+                        unit="Wh",
+                        measurand="Energy.Active.Import.Register",
+                    )
+                ],
+            )
+        elif independent in ("phases", "known", "mixed"):
+            total = _reading(57, 35)
+            total["sampled_value"] = [
+                {
+                    "value": "35",
+                    "unit": "kWh",
+                    "measurand": "Energy.Active.Import.Register",
+                    "phase": p,
+                }
+                for p in ("L1", "L2", "L3")
+            ]
+            if independent == "known":
+                total["sampled_value"] = total["sampled_value"][:1]
+            elif independent == "mixed":
+                for sample in total["sampled_value"][1:]:
+                    sample["location"] = "Inlet"
+            cp.on_meter_values(1, [total])
         cp._response_queue.put_nowait(
             CallResult(json.loads(message)[1], {"status": "Rejected"})
         )
@@ -1908,8 +1945,13 @@ async def test_boot_discarded_phase_on_rejected_clock(hass):
     cp._connection.send = send
     assert not await cp.trigger_boot_notification()
     await hass.async_block_till_done()
-    assert register.value == 101
-    assert "L1" not in register.extra_attr
+    assert register.value == (105 if independent in ("scalar", "phases") else 101)
+    if independent == "partial":
+        assert register.extra_attr["L2"] == 32
+    if independent in ("phases", "known", "mixed"):
+        assert register.extra_attr["L1"] == 35
+    else:
+        assert "L1" not in register.extra_attr
 
 
 async def test_boot_pending_total_on_reconnect(hass):
@@ -1976,3 +2018,242 @@ async def test_boot_refresh_after_early_bucket(hass):
     cp._connection.send = send
     assert await cp.trigger_boot_notification()
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("source", [0, 1])
+@pytest.mark.parametrize("order", ["before", "after", "no_switch"])
+async def test_boot_independent_total_order(hass, reply, source, order):
+    """Only newer lifetime evidence may replace a station or connector total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        if order == "before":
+            cp.on_meter_values(source, [_reading(1, 100.1)])
+        readings = [_reading(2, 100.2)]
+        if order != "no_switch":
+            readings.extend(
+                [_reading(3, 0.98, context="Sample.Clock"), _reading(56, 102)]
+            )
+        cp.on_meter_values(1, readings, transaction_id=tx)
+        if order != "before":
+            cp.on_meter_values(source, [_reading(57, 105)])
+            assert register.value == 105
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    expected = 105 if order != "before" else (102 if reply == "Accepted" else 100.2)
+    assert register.value == expected
+    if reply == "Rejected":
+        energy = cp._metrics[(1, Session.session_energy)]
+        assert energy.value == pytest.approx(0.2 if order == "no_switch" else 102)
+        cp.on_meter_values(1, [_reading(58, 106)], transaction_id=tx)
+        assert register.value == (106 if order == "no_switch" else expected)
+        await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_live_only_total_after_independent_write(hass, reply):
+    """The original clock alone accepts the last transaction sample."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(
+            1, [_reading(3, 100.1), _reading(2, 100.2)], transaction_id=tx
+        )
+        cp.on_meter_values(1, [_reading(4, 105)])
+        cp.on_meter_values(1, [_reading(56, 100.15)], transaction_id=tx)
+        assert register.value == 105
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    assert register.value == (100.15 if reply == "Accepted" else 105)
+
+
+async def test_boot_bound_phase_sum_is_not_independent(hass):
+    """Transaction phases must not block replay on the accepted timeline."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        late = _reading(56, 100.15)
+        late["sampled_value"].extend(
+            {
+                "value": "33",
+                "unit": "kWh",
+                "measurand": "Energy.Active.Import.Register",
+                "phase": phase,
+                "context": "Sample.Clock",
+            }
+            for phase in ("L1", "L2", "L3")
+        )
+        cp.on_meter_values(
+            1, [_reading(3, 100.1), _reading(2, 100.2), late], transaction_id=tx
+        )
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 100.2
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("direct", [True, False])
+async def test_boot_deferred_phase_units(hass, reply, direct):
+    """A pending Wh sum cannot relabel a kWh total or replace newer phase data."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(
+            1,
+            [_reading(2, 100.2)]
+            + ([_reading(3, 0.98, context="Sample.Clock")] if direct else []),
+            transaction_id=tx,
+        )
+        cp.on_meter_values(1, [_reading(4, 105)])
+        group = _reading(56, 0)
+        group["sampled_value"] = [
+            {
+                "value": "33000" if direct else "36000",
+                "unit": "Wh",
+                "measurand": "Energy.Active.Import.Register",
+                "phase": phase,
+                "context": "Sample.Clock",
+            }
+            for phase in ("L1", "L2", "L3")
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        assert register.unit == "kWh"
+        if direct:
+            assert register.value == 105
+        cp.on_meter_values(1, [_reading(57, 34, phase="L2")], transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    assert register.unit == "kWh"
+    assert register.extra_attr["L2"] == 34
+    assert register.extra_attr["unit"] == "kWh"
+    assert (
+        register.extra_attr["L1"] == register.extra_attr["L3"] == (33 if direct else 36)
+    )
+    assert register.value == ((105 if reply == "Rejected" else 99) if direct else 108)
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("bound", [True, False, "clock"])
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_boot_phase_total_then_detail(hass, reply, bound, explicit):
+    """Keep the full register and the most recent phase, including OCPP defaults."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        fields = {"measurand": "Energy.Active.Import.Register"} if explicit else {}
+        total = _reading(56, 35)
+        total["sampled_value"] = [
+            _reading(
+                56,
+                35,
+                phase=p,
+                context="Sample.Clock" if bound else "Sample.Periodic",
+                **fields,
+            )["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        if bound == "clock":
+            cp.on_meter_values(
+                1,
+                [total, _reading(57, 36, phase="L2", context="Sample.Clock", **fields)],
+                transaction_id=tx,
+            )
+        elif bound:
+            cp.on_meter_values(1, [total], transaction_id=tx)
+            cp.on_meter_values(1, [_reading(57, 36, phase="L1", **fields)])
+        else:
+            cp.on_meter_values(1, [total, _reading(57, 36, phase="L2", **fields)])
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    assert register.value == 105
+    assert register.extra_attr["L1" if bound is True else "L2"] == 36
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_boot_clock_detail_respects_selected_watermark(hass, reply):
+    """The replacement timeline already passed the late L2 sample."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        for reading in (
+            _reading(3, 102),
+            _reading(58, 101),
+            _reading(57, 36, phase="L2", context="Sample.Clock"),
+        ):
+            cp.on_meter_values(1, [reading], transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    assert register.value == (102 if reply == "Accepted" else 101)
+    assert register.extra_attr.get("L2") == (36 if reply == "Accepted" else None)

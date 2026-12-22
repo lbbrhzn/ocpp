@@ -1553,7 +1553,13 @@ class ChargePoint(cp):
             if key in self._metrics:
                 self._metrics[key].value = 0
 
-    def process_phases(self, data: list[MeasurandValue], connector_id: int = 0):
+    def process_phases(
+        self,
+        data: list[MeasurandValue],
+        connector_id: int = 0,
+        *,
+        is_transaction: bool = False,
+    ):
         """Process per-phase MeterValues and aggregate them into per-connector metrics.
 
         Rules:
@@ -1593,9 +1599,17 @@ class ChargePoint(cp):
             if measurand not in measurand_data:
                 measurand_data[measurand] = {}
 
+            if measurand == DEFAULT_MEASURAND and unit in (None, DEFAULT_ENERGY_UNIT):
+                # Replay stores phase details in kWh. Normalize before summing
+                # so live attributes and the aggregate use the same unit.
+                value = self.get_energy_kwh(item)
+                unit = HA_ENERGY_UNIT
+
             if unit is not None:
                 measurand_data[measurand][om.unit] = unit
-                self._metrics[(target_cid, measurand)].unit = unit
+                # A deferred energy total must keep its previous unit until commit.
+                if measurand != DEFAULT_MEASURAND:
+                    self._metrics[(target_cid, measurand)].unit = unit
                 self._metrics[(target_cid, measurand)].extra_attr[om.unit] = unit
 
             measurand_data[measurand][phase] = value
@@ -1701,7 +1715,12 @@ class ChargePoint(cp):
                     # An aggregate already selected by the phase parser also
                     # supersedes any deferred scalar write to this register.
                     self._write_metric(
-                        target_cid, metric, metric_value, metric_unit, {}, False
+                        target_cid,
+                        metric,
+                        metric_value,
+                        metric_unit,
+                        {key: val for key, val in phase_info.items() if key != om.unit},
+                        is_transaction,
                     )
                 else:
                     self._metrics[(target_cid, metric)].value = metric_value
@@ -1970,7 +1989,9 @@ class ChargePoint(cp):
                     unprocessed.append(sampled_value)
 
             try:
-                self.process_phases(unprocessed, connector_id)
+                self.process_phases(
+                    unprocessed, connector_id, is_transaction=is_transaction
+                )
             except TypeError:
                 self.process_phases(unprocessed)
 
