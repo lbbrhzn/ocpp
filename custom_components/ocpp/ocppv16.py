@@ -170,7 +170,6 @@ class _Register(NamedTuple):
     location: str
     evidence_stamp: tuple[datetime, str] | None = None
     rejected: tuple[tuple[datetime, str], ...] = ()
-    multiphase: bool = False
 
 
 class ChargePoint(cp):
@@ -196,6 +195,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._multiphase_locations: dict[int, set[str]] = {}
         self._last_register: dict[int, _Register] = {}
         self._closing_energy_mode: dict[int, bool] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
@@ -516,6 +516,7 @@ class ChargePoint(cp):
             self._persisted_meter_start.pop(connector_id, None)
         self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
+        self._multiphase_locations.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
@@ -2012,7 +2013,6 @@ class ChargePoint(cp):
             not totals
             and len(phase_samples) == 1
             and fresh
-            and not latest.multiphase
             and isinstance(latest.location, str)
             and latest.location not in multiphase
         ):
@@ -2043,11 +2043,6 @@ class ChargePoint(cp):
             and (stamp is None or new_time)
             and not (latest and stamp in latest.rejected),
         )
-        if current and (
-            (isinstance(current.location, str) and current.location in multiphase)
-            or (latest and latest.location == current.location and latest.multiphase)
-        ):
-            current = current._replace(multiphase=True)
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
         if (
@@ -2111,7 +2106,9 @@ class ChargePoint(cp):
                         # Bound memory without accepting a replay of an evicted
                         # time. Require fresh telemetry beyond the oldest time.
                         oldest = min(rejected)
-                        latest = latest._replace(evidence_stamp=oldest)
+                        latest = latest._replace(
+                            evidence_stamp=max(oldest, latest.evidence_stamp or oldest)
+                        )
                         rejected = tuple(t for t in rejected if t != oldest)
                     latest = latest._replace(rejected=rejected)
                 return self._without_registers(samples), latest, False
@@ -2355,15 +2352,17 @@ class ChargePoint(cp):
         if track_register:
             # Look ahead for split phases, but never let Inlet or an earlier
             # transaction's sensor attributes classify the current Outlet.
-            multiphase = {
+            multiphase = self._multiphase_locations.setdefault(connector_id, set())
+            multiphase.update(
                 sample.get(om.location, "Outlet")
                 for bucket in meter_value
                 for sample in bucket.get(om.sampled_value.name, [])
                 if sample.get(om.phase) in ("L2", "L3", "L2-N", "L3-N")
-                and isinstance(sample.get(om.location, "Outlet"), str)
+                and sample.get(om.location, "Outlet")
+                in ("Outlet", "Inlet", "EV", "Cable", "Body")
                 and sample.get("format", "Raw") == "Raw"
                 and self._periodic_total({**sample, om.phase: None}) is not None
-            }
+            )
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
@@ -2474,6 +2473,7 @@ class ChargePoint(cp):
             status=RegistrationStatus.accepted.value,
         )
         if not self.triggered_boot_notification:
+            self._multiphase_locations.clear()
             self._last_register.clear()
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
@@ -2579,6 +2579,7 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "started a new transaction"
                 )
+            self._multiphase_locations.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
             self._closing_energy_mode.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id

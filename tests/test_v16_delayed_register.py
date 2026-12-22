@@ -758,3 +758,35 @@ async def test_rejected_timestamp_bound(hass, count):
         1, [_reading(48, 231, measurand="Voltage", unit="V")], transaction_id=tx
     )
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_second_phase_before_first_total(hass):
+    """Remember a separate L2 report even before we have a register total."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    cp.on_meter_values(1, [_reading(1, 0, phase="L2")], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(2, 0)], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [_reading(3, 1, phase="L1")], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["L1"] == 1
+
+
+async def test_rejection_overflow_preserves_newer_inlet_boundary(hass):
+    """Evicting a rejected time must never make an Inlet replay fresh."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    inlet = _reading(50, 210, location="Inlet")
+    reports = [_reading(13, 101), _reading(3, 103)]
+    reports.extend(_reading(i, 102) for i in range(15, 47))
+    reports.extend([inlet, _reading(51, 102), _reading(14, 104)])
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    cp.on_meter_values(1, [inlet], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    cp.on_meter_values(1, [_reading(52, 211, location="Inlet")], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
