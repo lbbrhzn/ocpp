@@ -6,10 +6,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes.
 
 This integration is intended to work with chargers that conform to the OCPP specifications. Clear breaches of the standards should be raised with the manufacturer and fixed in the firmware rather than worked around in the codebase.
 
-But the integration must still protect data integrity when a charger behaves
-unexpectedly. For example, `MeterValues` and `StopTransaction` can use a
-shared lookup to match messages to stored sessions after a restart. If the
-match is ambiguous, leave the reading unassigned.
+General error handling to protect data integrity and keep the integration
+reliable is welcome.
 
 ## Protocol correctness
 
