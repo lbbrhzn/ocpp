@@ -301,6 +301,10 @@ async def test_switch_from_inlet_to_default_outlet(hass, inlet, batched):
     for batch in [[first, outlet]] if batched else [[first], [outlet]]:
         cp.on_meter_values(1, batch, transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
+    assert (
+        cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["location"]
+        == "Outlet"
+    )
 
 
 @pytest.mark.parametrize("scenario", ["split", "invalid", "signed", "new_voltage"])
@@ -612,4 +616,48 @@ async def test_inlet_replay_cannot_release_stop(hass, first_inlet, telemetry):
     if telemetry != "none":
         assert cp._metrics[(1, "Voltage")].value == 231
     cp.on_meter_values(1, [_reading(59, 211, location="Inlet")], transaction_id=tx)
+    assert cp._stop_owner(tx, allow_legacy=False) == 1
+
+
+@pytest.mark.parametrize("phase_first", [True, False])
+@pytest.mark.parametrize("batched", [True, False])
+async def test_split_phase_and_total(hass, phase_first, batched):
+    """Do not treat one phase of a known total as direct session energy."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 101)], transaction_id=tx)
+    reports = [_reading(2, 34, phase="L1"), _reading(2, 102)]
+    if not phase_first:
+        reports.reverse()
+    for batch in [reports] if batched else [[item] for item in reports]:
+        cp.on_meter_values(1, batch, transaction_id=tx)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 102
+    assert metric.extra_attr["L1"] == 34
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize("layout", ["same", "before", "after"])
+async def test_queued_voltage_after_clock_rollback(hass, layout):
+    """Keep the hold when telemetry from a rejected group arrives separately."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_start_transaction(2, "B", 100000)
+    cp.on_meter_values(1, [_reading(55, 101), _reading(3, 103)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:55Z", 4242)
+    queued = _reading(56, 102)
+    voltage = _reading(56, 231, measurand="Voltage", unit="V")
+    if layout == "same":
+        queued["sampled_value"].extend(voltage["sampled_value"])
+        reports = [queued]
+    else:
+        reports = [voltage, queued] if layout == "before" else [queued, voltage]
+    for report in reports:
+        cp.on_meter_values(1, [report], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, "Voltage")].value == 231
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    cp.on_meter_values(1, [_reading(57, 104)], transaction_id=tx)
     assert cp._stop_owner(tx, allow_legacy=False) == 1

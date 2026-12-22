@@ -168,7 +168,7 @@ class _Register(NamedTuple):
     original: Decimal
     highest: Decimal
     location: str
-    inlet_stamp: tuple[datetime, str] | None = None
+    evidence_stamp: tuple[datetime, str] | None = None
 
 
 class ChargePoint(cp):
@@ -1918,7 +1918,7 @@ class ChargePoint(cp):
         # Never pass phases alongside a periodic total to the aggregator.
         # It could overwrite the total with a partial sum or promote a lone L1.
         phase_samples = []
-        if totals or (stamp is not None and stamp == previous):
+        if totals or latest:
             phase_samples = [
                 sample
                 for sample in samples
@@ -1928,17 +1928,22 @@ class ChargePoint(cp):
             ]
             if phase_samples:
                 samples = [sample for sample in samples if sample not in phase_samples]
-        # Inlet evidence has its own time boundary, even when it was the
-        # primary register before an Outlet took over. This also covers
-        # voltage reported separately at the same instant.
-        inlet_stamp = latest.inlet_stamp if latest else None
-        new_time = stamp is not None and (inlet_stamp is None or stamp > inlet_stamp)
+        # Keep a time boundary for activity independent of the selected meter.
+        # Even rejected totals may be accompanied by separate telemetry.
+        evidence_stamp = latest.evidence_stamp if latest else None
+        new_time = stamp is not None and (
+            evidence_stamp is None or stamp > evidence_stamp
+        )
         selected, current, activity = self._select_register(
             samples, totals, stamp, latest, fresh and (stamp is None or new_time)
         )
-        if new_time and any(place == "Inlet" for place, _ in totals):
-            current = current._replace(inlet_stamp=stamp)
-        if phase_samples and stamp is not None and current.stamp == stamp:
+        if new_time and totals:
+            current = current._replace(evidence_stamp=stamp)
+        if (
+            phase_samples
+            and stamp is not None
+            and (current.stamp == stamp or (not totals and fresh))
+        ):
             for sample in phase_samples:
                 phase = sample[om.phase]
                 if (
@@ -1959,7 +1964,10 @@ class ChargePoint(cp):
             # total when sent separately from a discarded periodic register.
             if not fresh:
                 return self._without_registers(samples), latest, False
-            return samples, latest, bool(samples) and fresh
+            # After a clock rollback the old timeline can overtake our last
+            # timestamp. Wait for a comparable total before trusting telemetry.
+            recovering = latest and latest.highest > latest.original
+            return samples, latest, bool(samples) and not recovering
         location = latest.location if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
             location = "Outlet"
@@ -1993,8 +2001,12 @@ class ChargePoint(cp):
                 if highest <= latest.highest:
                     return self._without_registers(samples), latest, False
                 return selected, latest._replace(highest=highest), True
-        inlet_stamp = latest.inlet_stamp if latest else None
-        return selected, _Register(stamp, highest, highest, location, inlet_stamp), True
+        evidence_stamp = latest.evidence_stamp if latest else None
+        return (
+            selected,
+            _Register(stamp, highest, highest, location, evidence_stamp),
+            True,
+        )
 
     @staticmethod
     def _without_registers(samples, keep=None):
@@ -2221,6 +2233,12 @@ class ChargePoint(cp):
                 unit = sampled_value.get(om.unit, None)
                 phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
+                if (
+                    track_register
+                    and location is None
+                    and self._periodic_total(sampled_value) is not None
+                ):
+                    location = "Outlet"
                 context = sampled_value.get(om.context, None)
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
@@ -2228,6 +2246,8 @@ class ChargePoint(cp):
             if measurands:
                 meter_values.append(measurands)
 
+        if track_register and latest is not None:
+            self._last_register[connector_id] = latest
         if phases:
             self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(phases)
         if track_register and not (meter_values or tx_ended or has_activity or phases):
@@ -2252,8 +2272,6 @@ class ChargePoint(cp):
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
             self._zero_flow_measurands(connector_id)
-        if track_register and latest is not None:
-            self._last_register[connector_id] = latest
 
         # A sample for the transaction a held connector still has settles it as
         # running; the closing values of that transaction settle it as over.
