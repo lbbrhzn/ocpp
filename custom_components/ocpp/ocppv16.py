@@ -3502,7 +3502,7 @@ class ChargePoint(cp):
                 and last_end == matches[0]["stopped"]
                 and not any(
                     self._has_final_total(group)
-                    for group in groups
+                    for group in self._group_final_samples(groups)
                     if _stop_time(group.get("timestamp")) == last_end
                 )
                 and self._exact_stop_owner(tx, last_end) == conn

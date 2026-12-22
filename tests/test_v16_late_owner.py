@@ -1621,9 +1621,9 @@ async def test_final_register_precedence(hass, context, expected):
     assert cp._metrics[(1, Session.session_energy)].value == expected
 
 
-@pytest.mark.parametrize("phase", [None, "L1"])
-async def test_pending_needs_closing_total(hass, phase):
-    """Neither an earlier periodic total nor a phase settles a closing total."""
+@pytest.mark.parametrize("phase,expected", [(None, 4), ("L2", 4), ("L1", 3)])
+async def test_pending_needs_closing_total(hass, phase, expected):
+    """Only an isolated L1 register beside voltage counts as a closing total."""
     cp = await pending(hass)
     cp._metrics[(3, Session.meter_start)].value = 1
     sample(cp, 3)
@@ -1633,7 +1633,7 @@ async def test_pending_needs_closing_total(hass, phase):
     if phase:
         end["sampled_value"].append(dict(_closing(15)["sampled_value"][0], phase=phase))
     cp.on_meter_values(3, [earlier, end], transaction_id=4242)
-    assert cp._metrics[(3, Session.session_energy)].value == 4
+    assert cp._metrics[(3, Session.session_energy)].value == expected
     assert not cp._active_tx.get(3)
 
 
@@ -2576,3 +2576,25 @@ async def test_boot_end_beats_periodic_total(hass, timeout):
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == 4
     assert not cp._active_tx.get(1)
+
+
+@pytest.mark.parametrize(
+    "phases,expected",
+    [((), 3.5), (("L1",), 3.5), (("L1-N",), 3.5), (("L2",), 4), (("L1", "L2"), 4)],
+)
+async def test_exact_owner_closing_register(hass, phases, expected):
+    """Only a closing total at the stop time takes precedence over meterStop."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    assert cp._active_tx[3] == 4242
+    groups = []
+    for phase in phases or (None,):
+        group = _closing(15, "4500")
+        if phase:
+            group["sampled_value"][0]["phase"] = phase
+        groups.append(group)
+    cp.on_meter_values(3, groups, transaction_id=4242)
+    await hass.async_block_till_done()
+    assert not cp._active_tx[3]
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(expected)
