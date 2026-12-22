@@ -2577,7 +2577,7 @@ class ChargePoint(cp):
                         or connector_id in self._final_register
                     )
                     and (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                    and not self._raw_energy(sampled_value)
+                    and not self._usable_register({**sampled_value, om.phase: None})
                 ):
                     continue
                 value = sampled_value.get(om.value, None)
@@ -3512,17 +3512,23 @@ class ChargePoint(cp):
         else:
             # Keep split phases together even without a total. A single
             # bucket must not establish direct reporting from one leg.
-            if not any(
-                self._closing_group({om.sampled_value.name: local})
-                for local in by_location.values()
-            ):
+            for local in by_location.values():
+                legs = [
+                    {
+                        **s,
+                        om.unit: "kWh",
+                        om.value: float(s[om.value])
+                        / (1 if s.get(om.unit) == "kWh" else 1000),
+                    }
+                    for s in local
+                    if s.get(om.phase)
+                    and s.get(om.context) == ReadingContext.transaction_end.value
+                ]
+                if legs:
+                    end = {**at_stop[-1], om.sampled_value.name: telemetry + legs}
+                    break
+            else:
                 return groups, {}
-            end = {**at_stop[-1], om.sampled_value.name: samples}
-            return [
-                end if g is at_stop[-1] else g
-                for g in groups
-                if g is at_stop[-1] or _stop_time(g.get("timestamp")) != stamp
-            ], {}
         # A phase breakdown must not replace the total via process_phases.
         # Keep its values in kWh alongside the selected closing register.
         phases = {}
@@ -3533,7 +3539,8 @@ class ChargePoint(cp):
             ):
                 scale = 1 if sample.get(om.unit) == "kWh" else 1000
                 phases[sample[om.phase]] = float(sample[om.value]) / scale
-        end[om.sampled_value.name] = telemetry + totals
+        if totals:
+            end[om.sampled_value.name] = telemetry + totals
         return [
             end if g is at_stop[-1] else g
             for g in groups
@@ -3604,12 +3611,9 @@ class ChargePoint(cp):
                 and last_end is not None
                 and last_end == matches[0]["stopped"]
                 and not any(
-                    self._usable_register(sample)
-                    and sample.get(om.context)
-                    in (None, ReadingContext.transaction_end.value)
+                    self._has_final_total(group)
                     for group in groups
                     if _stop_time(group.get("timestamp")) == last_end
-                    for sample in group.get(om.sampled_value.name, [])
                 )
                 and self._exact_stop_owner(tx, last_end) == conn
             ):

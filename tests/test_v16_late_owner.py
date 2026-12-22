@@ -2643,7 +2643,9 @@ async def test_exact_owner_keeps_total_and_phase(hass, reverse):
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
 
 
-@pytest.mark.parametrize("field,value", [("unit", "A"), ("format", "SignedData")])
+@pytest.mark.parametrize(
+    "field,value", [("unit", "A"), ("format", "SignedData"), ("value", "")]
+)
 @pytest.mark.parametrize("phase", ["L1", None])
 async def test_exact_owner_invalid_phase_total(hass, field, value, phase):
     """Use meterStop when the register cannot be decoded as energy."""
@@ -2731,3 +2733,25 @@ async def test_signed_end_does_not_move_cutoff(hass):
     cp.on_meter_values(1, [_closing(17, "7000")], transaction_id=tx)
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(7)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_location", [False, True])
+async def test_exact_owner_phase_units_and_locations(hass, reverse, other_location):
+    """Sum only comparable legs and convert each leg before adding."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    groups = [_closing(15, "1500"), _closing(15, "2.5")]
+    groups[0]["sampled_value"][0].update(phase="L3", location="Outlet")
+    groups[1]["sampled_value"][0].update(
+        phase="L2", unit="kWh", location="Inlet" if other_location else "Outlet"
+    )
+    cp.on_meter_values(3, groups[::-1] if reverse else groups, transaction_id=4242)
+    await hass.async_block_till_done()
+    register = cp._metrics[(3, "Energy.Active.Import.Register")]
+    assert register.unit == "kWh"
+    assert register.value == pytest.approx(1.5 if other_location else 4)
+    assert register.extra_attr["L3"] == pytest.approx(1.5)
+    assert ("L2" in register.extra_attr) == (not other_location)
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)
