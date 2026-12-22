@@ -1310,8 +1310,8 @@ class ChargePoint(cp):
     @classmethod
     def _reset_clock_end(cls, groups):
         """Keep a voltage end separate from an unrelated context-free total."""
-        group = groups[0]
-        if cls._closing_registers(cls._normalize_final_group(group)):
+        group = cls._normalize_final_group(groups[0])
+        if cls._closing_registers(group):
             return [group]
         samples = [
             s
@@ -1319,7 +1319,8 @@ class ChargePoint(cp):
             if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
             or s.get(om.context) == ReadingContext.transaction_end.value
         ]
-        return [*groups[1:2], {**group, om.sampled_value.name: samples}]
+        previous = [cls._normalize_final_group(g) for g in groups[1:2]]
+        return [*previous, {**group, om.sampled_value.name: samples}]
 
     def _resume_boot_retries(self):
         """Carry a failed batch across exactly one confirmed requested report."""
