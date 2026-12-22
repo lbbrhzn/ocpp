@@ -3139,12 +3139,26 @@ class ChargePoint(cp):
                     index = len(samples)
                     samples.append(sample)
                 elif required and required not in slots:
-                    # Only incidental telemetry may yield its slot.
+                    # Evict incidental telemetry first.
                     occupied = set(slots.values())
                     index = next(
                         (i for i in reversed(range(len(samples))) if i not in occupied),
                         None,
                     )
+                    if (
+                        index is None
+                        and required[1] == ReadingContext.transaction_end.value
+                    ):
+                        # Losing the end marker could reopen a stopped session.
+                        # Keep closing, unmarked and periodic registers intact.
+                        for key in reversed(slots):
+                            if key[0] == "energy" and key[1] not in (
+                                None,
+                                ReadingContext.transaction_end.value,
+                                ReadingContext.sample_periodic.value,
+                            ):
+                                index = slots.pop(key)
+                                break
                     if index is None:
                         continue
                     samples.pop(index)
