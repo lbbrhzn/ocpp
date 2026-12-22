@@ -790,3 +790,24 @@ async def test_rejection_overflow_preserves_newer_inlet_boundary(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 4
     cp.on_meter_values(1, [_reading(52, 211, location="Inlet")], transaction_id=tx)
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_newer_persisted_transaction_discards_old_phase_history(
+    hass, monkeypatch
+):
+    """The restored HA transaction cannot classify the later stored meter."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    saved = {Session.transaction_id: 71, Session.meter_start: 100}
+    monkeypatch.setattr(
+        cp, "get_ha_metric", lambda metric, connector_id: saved.get(metric)
+    )
+    cp._persisted_tx[1] = (72, 1797699600.0)
+    cp._persisted_meter_start[1] = (72, 15.203)
+    cp.on_meter_values(
+        1, [_reading(50, 101), _reading(51, 34, phase="L2")], transaction_id=71
+    )
+    cp.on_meter_values(1, [_reading(1, 15.300)], transaction_id=72)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.097)
+    cp.on_meter_values(1, [_reading(2, 15.845, phase="L1")], transaction_id=72)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.642)

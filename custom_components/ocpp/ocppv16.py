@@ -2263,6 +2263,8 @@ class ChargePoint(cp):
             # lower id, as ids are allocated in rising order.
             self._session_tokens[connector_id] = object()
             self._tx_started_at.pop(connector_id, None)
+            self._multiphase_locations.pop(connector_id, None)
+            self._last_register.pop(connector_id, None)
             self._active_tx[connector_id] = active_tx = 0
             self._metrics[tx_key].value = recorded_tx = 0
             self._metrics[ms_key].value = None
