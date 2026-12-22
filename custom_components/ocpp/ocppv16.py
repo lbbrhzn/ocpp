@@ -1928,9 +1928,16 @@ class ChargePoint(cp):
             ]
             if phase_samples:
                 samples = [sample for sample in samples if sample not in phase_samples]
+        # Inlet evidence has its own time boundary, even when it was the
+        # primary register before an Outlet took over. This also covers
+        # voltage reported separately at the same instant.
+        inlet_stamp = latest.inlet_stamp if latest else None
+        new_time = stamp is not None and (inlet_stamp is None or stamp > inlet_stamp)
         selected, current, activity = self._select_register(
-            samples, totals, stamp, latest, fresh
+            samples, totals, stamp, latest, fresh and (stamp is None or new_time)
         )
+        if new_time and any(place == "Inlet" for place, _ in totals):
+            current = current._replace(inlet_stamp=stamp)
         if phase_samples and stamp is not None and current.stamp == stamp:
             for sample in phase_samples:
                 phase = sample[om.phase]
@@ -1961,14 +1968,8 @@ class ChargePoint(cp):
             # New Inlet telemetry can prove that charging continues without
             # becoming an Outlet total. Replays are not new evidence.
             other = self._without_registers(samples)
-            if (
-                stamp is not None
-                and fresh
-                and any(p == "Inlet" for p, _ in totals)
-                and (latest.inlet_stamp is None or stamp > latest.inlet_stamp)
-            ):
-                return other, latest._replace(inlet_stamp=stamp), True
-            return other, latest, bool(other) and fresh
+            inlet = stamp is not None and any(p == "Inlet" for p, _ in totals)
+            return other, latest, fresh and (inlet or bool(other))
         selected = self._without_registers(samples, location)
         if latest and latest.location == location:
             if stamp is None:
