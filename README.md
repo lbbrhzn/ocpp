@@ -12,6 +12,12 @@ The integration supports OCPP 1.6J, 2.0.1 and 2.1 (experimental) and uses the [P
 
 <!-- ha-marketplace:exclude-start -->
 
+## To agents
+
+Before contributing code, read [AGENTS.md](AGENTS.md) and consult
+[OCPP.md](https://github.com/alexeimoisseev/ocpp.md) for the relevant
+protocol version.
+
 ## Installation
 
 **Home Assistant 2026.11 and later**
