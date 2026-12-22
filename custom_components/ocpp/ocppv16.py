@@ -1143,8 +1143,6 @@ class ChargePoint(cp):
                 if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
             )
             location = samples[last].get(om.location, "Outlet")
-            if isinstance(location, str):
-                meter.multiphase.add(location)
             samples[last] = {
                 **samples[last],
                 om.phase: None,
@@ -1178,6 +1176,8 @@ class ChargePoint(cp):
             elif not (meter.latest and self._clock_phase_group(samples)) and not any(
                 self._periodic_total(s) is not None for s in energy
             ):
+                if meter.latest:
+                    self._boot_phase_samples(port, meter, samples, live=False)
                 # Phase details belong with a total but cannot independently
                 # establish activity on a multiphase meter.
                 samples = [
@@ -1218,6 +1218,8 @@ class ChargePoint(cp):
         if reading is None:
             return
         if clock_phases:
+            if isinstance(location, str):
+                meter.multiphase.add(location)
             meter.phases.update(clock_phases)
         if start is None:
             meter.baseline = reading.value
@@ -2892,6 +2894,12 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
+                if meter and phases:
+                    # Commit periodic details before processing the next group.
+                    self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(
+                        phases
+                    )
+                    phases.clear()
                 if meter and self._clock_phase_group(samples):
                     samples = self._boot_phase_samples(
                         port, meter, samples, replay=False

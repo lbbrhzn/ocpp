@@ -2257,3 +2257,39 @@ async def test_boot_clock_detail_respects_selected_watermark(hass, reply):
     await hass.async_block_till_done()
     assert register.value == (102 if reply == "Accepted" else 101)
     assert register.extra_attr.get("L2") == (36 if reply == "Accepted" else None)
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("combined", [True, False])
+@pytest.mark.parametrize("clock_last", [True, False])
+async def test_boot_mixed_phase_detail_order(hass, reply, combined, clock_last):
+    """Clock and periodic details must follow the same order across messages."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        total = _reading(56, 35)
+        total["sampled_value"] = [
+            _reading(56, 35, phase=p, context="Sample.Clock")["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        groups = [total, _reading(57, 32 if clock_last else 36, phase="L2")]
+        if clock_last:
+            groups.append(_reading(58, 36, phase="L2", context="Sample.Clock"))
+        for batch in [groups] if combined else [[g] for g in groups]:
+            cp.on_meter_values(1, batch, transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 105
+    assert register.extra_attr["L2"] == 36
