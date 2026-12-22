@@ -1887,6 +1887,10 @@ class ChargePoint(cp):
             if (value := self._periodic_total(sample)) is not None
         ]
         if not totals:
+            # An isolated L1 or clock sample can otherwise become the session
+            # total when sent separately from a discarded periodic register.
+            if not fresh:
+                return self._without_registers(samples), latest, False
             return samples, latest, fresh
         location = latest.location if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
@@ -2104,9 +2108,26 @@ class ChargePoint(cp):
             measurands: list[MeasurandValue] = []
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
+                previous = latest
                 samples, latest, activity = self._ordered_registers(
                     samples, bucket.get("timestamp"), latest
                 )
+                if previous and latest and previous.location != latest.location:
+                    # Finish the inlet groups before detecting how the outlet
+                    # reports energy. This also covers both locations in one call.
+                    if meter_values:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                        meter_values = []
+                    # The mode is shared. Preserve it for any other active port,
+                    # just as when starting a new transaction.
+                    if not any(
+                        tx
+                        for conn, tx in self._active_tx.items()
+                        if conn not in (0, connector_id)
+                    ):
+                        self._charger_reports_session_energy = False
                 if samples and activity:
                     has_activity = True
             for sampled_value in samples:

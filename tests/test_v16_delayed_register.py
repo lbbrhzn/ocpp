@@ -129,15 +129,21 @@ async def test_defaults_offsets_and_final_reading(hass):
 
 
 @pytest.mark.parametrize("extra", [{"phase": "L1"}, {"context": "Sample.Clock"}])
-async def test_delayed_total_cannot_promote_another_register(hass, extra):
+@pytest.mark.parametrize("layout", ["together", "split", "reversed"])
+async def test_delayed_total_cannot_promote_another_register(hass, extra, layout):
     """Removing a stale total must not make a secondary reading the total."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
     delayed = _reading(2, 99)
-    delayed["sampled_value"].extend(_reading(2, 34, **extra)["sampled_value"])
+    secondary = _reading(2, 34, **extra)
+    if layout == "together":
+        delayed["sampled_value"].extend(secondary["sampled_value"])
+        reports = [delayed]
+    else:
+        reports = [delayed, secondary] if layout == "split" else [secondary, delayed]
     cp.on_meter_values(
-        1, [_reading(13, 101), delayed, _reading(15, 102)], transaction_id=tx
+        1, [_reading(13, 101), *reports, _reading(15, 102)], transaction_id=tx
     )
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
@@ -282,14 +288,17 @@ async def test_inlet_only_register(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
-async def test_switch_from_inlet_to_default_outlet(hass):
+@pytest.mark.parametrize("inlet", [50, 250])
+@pytest.mark.parametrize("batched", [True, False])
+async def test_switch_from_inlet_to_default_outlet(hass, inlet, batched):
     """The first outlet total starts a new timeline even if the inlet was newer."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
-    cp.on_meter_values(
-        1, [_reading(55, 250, location="Inlet"), _reading(20, 102)], transaction_id=tx
-    )
+    first = _reading(55, inlet, location="Inlet")
+    outlet = _reading(20, 102)
+    for batch in [[first, outlet]] if batched else [[first], [outlet]]:
+        cp.on_meter_values(1, batch, transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
