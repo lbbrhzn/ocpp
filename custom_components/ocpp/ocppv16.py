@@ -2608,12 +2608,11 @@ class ChargePoint(cp):
             connector_id, meter_values, transaction_matches, tx_ended and not current_tx
         )
         if closing_phases:
-            # Earlier periodic buckets may have written phase attributes in Wh.
+            # Publish one coherent breakdown. Older phases need not share
+            # this observation's timestamp, unit or measurement location.
             attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
-            if attrs.get(om.unit) == "Wh":
-                for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
-                    if phase in attrs:
-                        attrs[phase] /= 1000
+            for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N", "N"):
+                attrs.pop(phase, None)
             attrs.update(closing_phases)
             attrs[om.unit] = "kWh"
         pending = self._failed_boot_samples.get(connector_id)
@@ -3478,8 +3477,21 @@ class ChargePoint(cp):
         at_stop = [g for g in groups if _stop_time(g.get("timestamp")) == stamp]
         if not any(self._closing_group(g) for g in at_stop):
             return groups, {}
-        end = self._group_final_samples(at_stop)[0]
-        totals = [s for s in self._closing_registers(end) if self._raw_energy(s)]
+        # Invalid phase data must not prevent a valid isolated L1 total.
+        samples = [
+            sample
+            for group in at_stop
+            for sample in group.get(om.sampled_value.name, [])
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                self._raw_energy(sample)
+                and self._usable_register({**sample, om.phase: None})
+            )
+        ]
+        end = self._normalize_final_group(
+            {**at_stop[-1], om.sampled_value.name: samples}
+        )
+        totals = self._closing_registers(end)
         if not totals:
             return groups, {}
         # A phase breakdown must not replace the total via process_phases.
@@ -3492,8 +3504,6 @@ class ChargePoint(cp):
             elif (
                 sample.get(om.phase) in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
                 and sample.get(om.context) == ReadingContext.transaction_end.value
-                and self._raw_energy(sample)
-                and self._usable_register({**sample, om.phase: None})
             ):
                 scale = 1 if sample.get(om.unit) == "kWh" else 1000
                 phases[sample[om.phase]] = float(sample[om.value]) / scale

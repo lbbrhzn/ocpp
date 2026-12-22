@@ -2628,12 +2628,16 @@ async def test_exact_owner_keeps_total_and_phase(hass, reverse):
     groups = [phase, _closing(15, "4500")]
     earlier = _closing(14, "1000")
     earlier["sampled_value"][0].update(phase="L2", context="Sample.Periodic")
+    earlier["sampled_value"].append(
+        {"phase": "L3", "value": "1000", "context": "Sample.Periodic"}
+    )
     cp.on_meter_values(
         3, [earlier, *(groups[::-1] if reverse else groups)], transaction_id=4242
     )
     await hass.async_block_till_done()
     register = cp._metrics[(3, "Energy.Active.Import.Register")]
     assert register.value == pytest.approx(4.5)
+    assert "L3" not in register.extra_attr
     assert register.extra_attr["L2"] == pytest.approx(1.5)
     assert register.extra_attr["unit"] == "kWh"
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
@@ -2656,3 +2660,16 @@ async def test_exact_owner_invalid_phase_total(hass, field, value, phase):
     await hass.async_block_till_done()
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)
     assert (register.value, register.unit) == before
+
+
+async def test_exact_owner_invalid_secondary_phase(hass):
+    """An invalid secondary phase must not mask a valid single-phase end."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    end = _closing(15, "4500")
+    end["sampled_value"][0]["phase"] = "L1"
+    end["sampled_value"].append(dict(end["sampled_value"][0], phase="L2", unit="A"))
+    cp.on_meter_values(3, [end], transaction_id=4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
