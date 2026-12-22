@@ -678,7 +678,8 @@ async def test_single_phase_register_after_unphased_total(hass, phase):
     assert 1 not in cp._tx_indeterminate
 
 
-async def test_telemetry_after_clock_recovery(hass):
+@pytest.mark.parametrize("second", [57, 58])
+async def test_telemetry_after_clock_recovery(hass, second):
     """Do not let the rejected report at 58 suppress fresh telemetry at 57."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
@@ -689,7 +690,29 @@ async def test_telemetry_after_clock_recovery(hass):
         transaction_id=tx,
     )
     cp._tx_indeterminate.add(1)
-    voltage = _reading(57, 231, measurand="Voltage", unit="V")
+    voltage = _reading(second, 231, measurand="Voltage", unit="V")
     cp.on_meter_values(1, [voltage], transaction_id=tx)
-    assert 1 not in cp._tx_indeterminate
+    assert (1 in cp._tx_indeterminate) == (second == 58)
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("batched", [True, False])
+async def test_separate_multiphase_samples_cannot_replace_zero_total(hass, batched):
+    """Keep separately reported phases as attributes on a multi-phase meter."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    initial = _reading(1, 0)
+    initial["sampled_value"].extend(_reading(1, 0, phase="L2")["sampled_value"])
+    cp.on_meter_values(1, [initial], transaction_id=tx)
+    cp._tx_indeterminate.add(1)
+    reports = [_reading(2, 1, phase="L1"), _reading(2, 2, phase="L2")]
+    for batch in [reports] if batched else [[item] for item in reports]:
+        cp.on_meter_values(1, batch, transaction_id=tx)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.extra_attr["L1"] == 1
+    assert metric.extra_attr["L2"] == 2
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    cp.on_meter_values(1, [_reading(2, 3)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3

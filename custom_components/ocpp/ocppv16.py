@@ -169,6 +169,7 @@ class _Register(NamedTuple):
     highest: Decimal
     location: str
     evidence_stamp: tuple[datetime, str] | None = None
+    rejected: tuple[tuple[datetime, str], ...] = ()
 
 
 class ChargePoint(cp):
@@ -1887,7 +1888,7 @@ class ChargePoint(cp):
         fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
-    def _ordered_registers(self, samples, timestamp, latest, phases):
+    def _ordered_registers(self, samples, timestamp, latest, phases, multiphase):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
         previous = latest.stamp if latest else None
@@ -1930,7 +1931,7 @@ class ChargePoint(cp):
                 samples = [sample for sample in samples if sample not in phase_samples]
         # A single-phase charger can switch from an unphased register to
         # L1 or L1-N (#2213). A lower phase reading is not itself a total.
-        if not totals and len(phase_samples) == 1 and fresh:
+        if not multiphase and not totals and len(phase_samples) == 1 and fresh:
             phase = phase_samples[0]
             candidate = {**phase, om.phase: None}
             value = self._periodic_total(candidate)
@@ -1950,7 +1951,13 @@ class ChargePoint(cp):
             evidence_stamp is None or stamp > evidence_stamp
         )
         selected, current, activity = self._select_register(
-            samples, totals, stamp, latest, fresh and (stamp is None or new_time)
+            samples,
+            totals,
+            stamp,
+            latest,
+            fresh
+            and (stamp is None or new_time)
+            and not (latest and stamp in latest.rejected),
         )
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
@@ -2007,6 +2014,10 @@ class ChargePoint(cp):
             # After an advance on an older or unknown clock, queued reports
             # can cross the old time boundary before the meter catches up.
             if latest.highest > latest.original and highest < latest.highest:
+                # A split voltage report can arrive after the clock recovers.
+                # Reject only the matching times, not every intervening sample.
+                if fresh and stamp not in latest.rejected:
+                    latest = latest._replace(rejected=(*latest.rejected[-31:], stamp))
                 return self._without_registers(samples), latest, False
             if stamp == previous and highest in (latest.original, latest.highest):
                 return self._without_registers(samples), latest, False
@@ -2017,9 +2028,12 @@ class ChargePoint(cp):
                     return self._without_registers(samples), latest, False
                 return selected, latest._replace(highest=highest), True
         evidence_stamp = latest.evidence_stamp if latest else None
+        rejected = ()
+        if latest and stamp is not None:
+            rejected = tuple(t for t in latest.rejected if t > stamp)
         return (
             selected,
-            _Register(stamp, highest, highest, location, evidence_stamp),
+            _Register(stamp, highest, highest, location, evidence_stamp, rejected),
             True,
         )
 
@@ -2210,6 +2224,17 @@ class ChargePoint(cp):
         latest = self._last_register.get(connector_id)
         has_activity = False
         phases = {}
+        if track_register:
+            # Account for split phases in either order, including earlier
+            # messages that have already published attributes on this port.
+            other_lines = ("L2", "L3", "L2-N", "L3-N")
+            attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+            multiphase = any(line in attrs for line in other_lines) or any(
+                sample.get(om.phase) in other_lines
+                and sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                for bucket in meter_value
+                for sample in bucket.get(om.sampled_value.name, [])
+            )
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
@@ -2217,7 +2242,7 @@ class ChargePoint(cp):
             if track_register:
                 previous = latest
                 samples, latest, activity = self._ordered_registers(
-                    samples, bucket.get("timestamp"), latest, phases
+                    samples, bucket.get("timestamp"), latest, phases, multiphase
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
