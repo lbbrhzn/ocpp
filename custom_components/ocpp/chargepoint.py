@@ -2022,11 +2022,15 @@ class ChargePoint(cp):
         """
         if connector_id and connector_id > 0:
             return connector_id
+        return 1 if self._single_connector() else 0
+
+    def _single_connector(self) -> bool:
+        """Return False only if the charger is known to have several connectors."""
         try:
             n_connectors = int(getattr(self, "num_connectors", 1) or 1)
         except Exception:
             n_connectors = 1
-        return 1 if n_connectors == 1 else 0
+        return n_connectors == 1
 
     def _below_lifetime_register(
         self, connector_id: int, value: float, unit: str | None
@@ -2049,8 +2053,16 @@ class ChargePoint(cp):
         )
 
     def _restored_register_kwh(self, connector_id: int) -> float | None:
-        """Return the register sensor's state in Home Assistant in kWh, or None."""
-        st = self._get_ha_state(DEFAULT_MEASURAND, connector_id)
+        """Return the register sensor's state in Home Assistant in kWh, or None.
+
+        On a charger with several connectors, only the connector's own sensor
+        is its meter: the charger-wide one may belong to another.
+        """
+        st = self._get_ha_state(
+            DEFAULT_MEASURAND,
+            connector_id,
+            fallback=self._single_connector(),
+        )
         if st is None:
             return None
         shown = st.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or HA_ENERGY_UNIT
@@ -2082,8 +2094,18 @@ class ChargePoint(cp):
         st = self._get_ha_state(measurand, connector_id)
         return st.state if st is not None else None
 
-    def _get_ha_state(self, measurand: str, connector_id: int | None = None):
-        """Return the measurand's last known state object in HA, or None."""
+    def _get_ha_state(
+        self,
+        measurand: str,
+        connector_id: int | None = None,
+        *,
+        fallback: bool = True,
+    ):
+        """Return the measurand's last known state object in HA, or None.
+
+        fallback: for a positive connector id, also try the charger-wide
+        sensor when the connector has none.
+        """
         cpid = self.settings.cpid
         meas_slug = measurand.lower().replace(".", "_")
 
@@ -2091,7 +2113,8 @@ class ChargePoint(cp):
         connectors: list[int | None] = []
         if connector_id and connector_id > 0:
             connectors.append(connector_id)
-        connectors.append(None)
+        if fallback or not connectors:
+            connectors.append(None)
 
         # Resolve through the entity registry by unique_id, which survives
         # entities renamed by the user. The slugified entity id is the

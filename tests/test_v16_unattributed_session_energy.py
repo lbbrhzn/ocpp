@@ -325,3 +325,20 @@ async def test_the_restored_total_is_read_in_its_display_unit(
     cp.on_start_transaction(1, "tag", 9_000)
     cp.on_meter_values(**_meter_values(first, value="11000"))
     assert _register(cp) == (pytest.approx(taken) if taken else None)
+
+
+async def test_another_meters_restored_total_is_no_reference(
+    hass,
+    frozen_time,  # noqa: F811
+):
+    """On a charger with several connectors, the charger-wide sensor is not connector 2's."""
+    hass.states.async_set("sensor.test_cpid_energy_active_import_register", "100")
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(2, "tag", 9_000).transaction_id
+    frozen_time["now"] += 6
+    cp.on_start_transaction(2, "tag", 9_000)
+    values = _meter_values(first, value="11000")
+    values["connector_id"] = 2
+    cp.on_meter_values(**values)
+    assert cp._metrics[(2, DEFAULT_MEASURAND)].value == pytest.approx(11.0)
