@@ -181,7 +181,7 @@ class _BootMeter:
 
     register: _Register | None = None
     minimum: Decimal | None = None
-    location_changed: bool = False
+    reset_mode: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
     has_activity: bool = False
@@ -404,10 +404,14 @@ class ChargePoint(cp):
         another connector: that session may be the one it was detected on.
         Connector 0 is the main meter and never holds a transaction of its own.
         """
-        if not any(
-            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
-        ):
+        if self._can_reset_energy_mode(connector_id):
             self._charger_reports_session_energy = False
+
+    def _can_reset_energy_mode(self, connector_id: int) -> bool:
+        """Check whether another live connector needs the shared mode."""
+        return not any(
+            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
+        )
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
@@ -1007,7 +1011,7 @@ class ChargePoint(cp):
                 meter.register = meter.register._replace(single_phase=True)
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
-                meter.location_changed = True
+                meter.reset_mode = self._can_reset_energy_mode(port)
             if (
                 prior is None
                 or prior.location != meter.register.location
@@ -1039,7 +1043,7 @@ class ChargePoint(cp):
                 continue
             # The retained clock may never have seen the inlet reading.
             # Detect the outlet's mode again before replaying its minimum.
-            if meter.location_changed:
+            if meter.reset_mode:
                 self._reset_energy_mode(port)
             self._clear_register_phases(port)
             self._last_register[port] = register
