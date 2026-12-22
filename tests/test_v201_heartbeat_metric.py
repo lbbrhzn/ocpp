@@ -135,7 +135,7 @@ async def test_the_reply_and_the_metric_agree(hass):
         await hass.async_block_till_done()
 
     recorded = cp._metrics[(0, cstat.heartbeat)].value
-    assert result.current_time == recorded.isoformat()
+    assert result.current_time == recorded.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _register_metric_sensor(hass, metric, cpid="test_cpid", suffix="renamed"):
