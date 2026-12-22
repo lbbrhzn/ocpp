@@ -1032,13 +1032,30 @@ class ChargePoint(cp):
         """Return the largest eligible clock total for the selected meter."""
         if any(cls._periodic_total(sample) is not None for sample in samples):
             return None
+        phases = [
+            s[om.phase]
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.phase)
+        ]
+        # Mirror the parser's isolated L1 rule, including repeated samples.
+        isolated = (
+            phases
+            and phases[0] in ("L1", "L1-N")
+            and all(phase == phases[0] for phase in phases)
+        )
         values = (
             cls._periodic_total(
-                {**sample, om.context: ReadingContext.sample_periodic.value}
+                {
+                    **sample,
+                    om.context: ReadingContext.sample_periodic.value,
+                    om.phase: None,
+                }
             )
             for sample in samples
             if sample.get(om.context) == ReadingContext.sample_clock.value
             and sample.get(om.location, "Outlet") == location
+            and (sample.get(om.phase) is None or isolated)
         )
         return max((value for value in values if value is not None), default=None)
 

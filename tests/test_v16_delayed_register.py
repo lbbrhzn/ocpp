@@ -1337,8 +1337,13 @@ async def test_boot_meter_switch_shared_mode(hass, peer_change):
 
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("periodic,expected", [(False, 1.2), (True, 0.2)])
-@pytest.mark.parametrize("phase", [None, "L1", "L1-N"])
-async def test_boot_clock_evidence(hass, deferred, periodic, expected, phase):
+@pytest.mark.parametrize(
+    "phase,clock_phase",
+    [(None, None), ("L1", None), ("L1-N", None), (None, "L1"), (None, "L1-N")],
+)
+async def test_boot_clock_evidence(
+    hass, deferred, periodic, expected, phase, clock_phase
+):
     """Only a selected clock reading can establish direct session reporting."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -1350,6 +1355,8 @@ async def test_boot_clock_evidence(hass, deferred, periodic, expected, phase):
     def report():
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
         clock = _reading(5, 0.98, context="Sample.Clock")
+        if clock_phase:
+            clock["sampled_value"][0]["phase"] = clock_phase
         if periodic:
             clock["sampled_value"].extend(_reading(5, 1.1)["sampled_value"])
         for reading in (
