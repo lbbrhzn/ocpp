@@ -3474,6 +3474,11 @@ class ChargePoint(cp):
         if len(stops) != 1 or self._exact_stop_owner(tx, stops[0]) != conn:
             return groups, {}
         stamp = stops[0]
+        if any(
+            (_stop_time(g.get("timestamp")) or ()) > stamp and self._closing_group(g)
+            for g in groups
+        ):
+            return groups, {}
         at_stop = [g for g in groups if _stop_time(g.get("timestamp")) == stamp]
         if not any(self._closing_group(g) for g in at_stop):
             return groups, {}
@@ -3488,20 +3493,29 @@ class ChargePoint(cp):
                 and self._usable_register({**sample, om.phase: None})
             )
         ]
-        end = self._normalize_final_group(
-            {**at_stop[-1], om.sampled_value.name: samples}
-        )
-        totals = self._closing_registers(end)
-        if not totals:
+        # Select a complete outlet observation before considering an inlet.
+        # Phases from another meter must not change single-phase detection.
+        by_location = {"Outlet": []}
+        telemetry = []
+        for sample in samples:
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
+                telemetry.append(sample)
+            elif isinstance(location := sample.get(om.location, "Outlet"), str):
+                by_location.setdefault(location, []).append(sample)
+        for local in by_location.values():
+            end = self._normalize_final_group(
+                {**at_stop[-1], om.sampled_value.name: local}
+            )
+            totals = self._closing_registers(end)
+            if totals:
+                break
+        else:
             return groups, {}
         # A phase breakdown must not replace the total via process_phases.
         # Keep its values in kWh alongside the selected closing register.
         phases = {}
-        telemetry = []
         for sample in end[om.sampled_value.name]:
-            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
-                telemetry.append(sample)
-            elif (
+            if (
                 sample.get(om.phase) in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
                 and sample.get(om.context) == ReadingContext.transaction_end.value
             ):

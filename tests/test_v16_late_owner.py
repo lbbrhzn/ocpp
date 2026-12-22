@@ -2673,3 +2673,36 @@ async def test_exact_owner_invalid_secondary_phase(hass):
     cp.on_meter_values(3, [end], transaction_id=4242)
     await hass.async_block_till_done()
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+async def test_exact_owner_meter_location(hass, reverse, split):
+    """Select the outlet independently of inlet order and group boundaries."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    groups = [_closing(15, "4500"), _closing(15, "9000")]
+    groups[0]["sampled_value"][0].update(location="Outlet", phase="L1")
+    groups[1]["sampled_value"][0]["location"] = "Inlet"
+    if reverse:
+        groups.reverse()
+    if not split:
+        groups[0]["sampled_value"].extend(groups.pop()["sampled_value"])
+    cp.on_meter_values(3, groups, transaction_id=4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)
+
+
+async def test_exact_owner_newer_phase(hass):
+    """A later closing group supersedes the phase at the stop boundary."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    first, last = _closing(15, "1500"), _closing(16, "2000")
+    for group in (first, last):
+        group["sampled_value"][0]["phase"] = "L2"
+    cp.on_meter_values(3, [first, _closing(15, "4500"), last], transaction_id=4242)
+    await hass.async_block_till_done()
+    attrs = cp._metrics[(3, "Energy.Active.Import.Register")].extra_attr
+    assert attrs["L2"] == (2 if attrs["unit"] == "kWh" else 2000)
