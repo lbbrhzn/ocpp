@@ -2574,10 +2574,7 @@ class ChargePoint(cp):
                     tx_end_context
                     and self._pending_stops
                     and (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                    and (
-                        sampled_value.get(om.unit, "Wh") not in ("Wh", "kWh")
-                        or sampled_value.get("format", "Raw") != "Raw"
-                    )
+                    and not self._raw_energy(sampled_value)
                 ):
                     continue
                 value = sampled_value.get(om.value, None)
@@ -3461,6 +3458,14 @@ class ChargePoint(cp):
 
         return result, latest
 
+    @staticmethod
+    def _raw_energy(sample):
+        """Check that the closing register is decodable as energy."""
+        return (
+            sample.get(om.unit, "Wh") in ("Wh", "kWh")
+            and sample.get("format", "Raw") == "Raw"
+        )
+
     def _prepare_owner_end(self, conn, tx, groups):
         """Use the same closing register for parsing and meterStop precedence."""
         key = _stop_key(tx, "", "")
@@ -3474,11 +3479,7 @@ class ChargePoint(cp):
         if not any(self._closing_group(g) for g in at_stop):
             return groups, {}
         end = self._group_final_samples(at_stop)[0]
-        totals = [
-            s
-            for s in self._closing_registers(end)
-            if s.get(om.unit, "Wh") in ("Wh", "kWh") and s.get("format", "Raw") == "Raw"
-        ]
+        totals = [s for s in self._closing_registers(end) if self._raw_energy(s)]
         if not totals:
             return groups, {}
         # A phase breakdown must not replace the total via process_phases.
@@ -3491,8 +3492,7 @@ class ChargePoint(cp):
             elif (
                 sample.get(om.phase) in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
                 and sample.get(om.context) == ReadingContext.transaction_end.value
-                and sample.get("format", "Raw") == "Raw"
-                and sample.get(om.unit, "Wh") in ("Wh", "kWh")
+                and self._raw_energy(sample)
                 and self._usable_register({**sample, om.phase: None})
             ):
                 scale = 1 if sample.get(om.unit) == "kWh" else 1000
@@ -3568,9 +3568,13 @@ class ChargePoint(cp):
                 and last_end is not None
                 and last_end == matches[0]["stopped"]
                 and not any(
-                    self._has_final_total(group)
+                    self._raw_energy(sample)
+                    and self._usable_register(sample)
+                    and sample.get(om.context)
+                    in (None, ReadingContext.transaction_end.value)
                     for group in groups
                     if _stop_time(group.get("timestamp")) == last_end
+                    for sample in group.get(om.sampled_value.name, [])
                 )
                 and self._exact_stop_owner(tx, last_end) == conn
             ):

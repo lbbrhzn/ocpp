@@ -2640,15 +2640,18 @@ async def test_exact_owner_keeps_total_and_phase(hass, reverse):
 
 
 @pytest.mark.parametrize("field,value", [("unit", "A"), ("format", "SignedData")])
-async def test_exact_owner_invalid_phase_total(hass, field, value):
-    """Use meterStop when the L1 value cannot be decoded as energy."""
+@pytest.mark.parametrize("phase", ["L1", None])
+async def test_exact_owner_invalid_phase_total(hass, field, value, phase):
+    """Use meterStop when the register cannot be decoded as energy."""
     cp = await pending(hass)
     cp._metrics[(3, Session.meter_start)].value = 1.0
     sample(cp, 3)
     end = _closing(15, "4500")
     register = cp._metrics[(3, "Energy.Active.Import.Register")]
     before = register.value, register.unit
-    end["sampled_value"][0].update(phase="L1", **{field: value})
+    end["sampled_value"][0][field] = value
+    if phase:
+        end["sampled_value"][0]["phase"] = phase
     cp.on_meter_values(3, [end], transaction_id=4242)
     await hass.async_block_till_done()
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)
