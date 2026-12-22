@@ -16,12 +16,18 @@ from homeassistant.components.persistent_notification import DOMAIN as PN_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.const import STATE_OK, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    STATE_OK,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.const import UnitOfTime
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import slugify
+from homeassistant.util.unit_conversion import EnergyConverter
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
@@ -1734,6 +1740,13 @@ class ChargePoint(cp):
             }
         )
         for bucket in meter_values:
+            # Pre-scan: Count how many distinct phases are reported for the main energy register
+            eair_phases = set()
+            for v in bucket:
+                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
+                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
+                    eair_phases.add(v.phase)
+
             # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
             best_eair_idx = None
             best_pr = -1
@@ -1775,7 +1788,9 @@ class ChargePoint(cp):
                 # energy send the lifetime total clock-aligned, so a
                 # Sample.Clock reading is always a candidate, and a
                 # clock-aligned total beside such a reading is still taken.
-                if sv.phase is None and self._unattributed_session_energy(
+                if self._eair_phase(
+                    sv.phase, eair_phases
+                ) is None and self._unattributed_session_energy(
                     connector_id,
                     kwh,
                     HA_ENERGY_UNIT,
@@ -1809,13 +1824,6 @@ class ChargePoint(cp):
 
             unprocessed: list[MeasurandValue] = []
 
-            # Pre-scan: Count how many distinct phases are reported for the main energy register
-            eair_phases = set()
-            for v in bucket:
-                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
-                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
-                    eair_phases.add(v.phase)
-
             for idx, sampled_value in enumerate(bucket):
                 measurand = sampled_value.measurand
                 value = sampled_value.value
@@ -1824,15 +1832,8 @@ class ChargePoint(cp):
                 location = sampled_value.location
                 context = sampled_value.context or ReadingContext.sample_periodic.value
 
-                # Strip the phase tag ONLY if a single-phase charger sends an isolated L1 or L1-N energy reading.
-                # If multiple phases exist (e.g., L1, L2), leave them intact so process_phases() can sum them.
-                normalized_measurand = measurand or DEFAULT_MEASURAND
-                if (
-                    normalized_measurand == DEFAULT_MEASURAND
-                    and phase in (Phase.l1.value, Phase.l1_n.value)
-                    and len(eair_phases) == 1
-                ):
-                    phase = None
+                if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
+                    phase = self._eair_phase(phase, eair_phases)
 
                 # Backwards compatibility
                 if sampled_value.measurand is None:
@@ -1975,6 +1976,18 @@ class ChargePoint(cp):
             except TypeError:
                 self.process_phases(unprocessed)
 
+    @staticmethod
+    def _eair_phase(phase: str | None, eair_phases: set[str]) -> str | None:
+        """Return an energy register reading's phase as it is processed.
+
+        The tag is dropped only when a single-phase charger sends an isolated
+        L1 or L1-N reading. If several phases are reported (L1, L2, ...), they
+        are kept so process_phases() can sum them.
+        """
+        if phase in (Phase.l1.value, Phase.l1_n.value) and len(eair_phases) == 1:
+            return None
+        return phase
+
     def _unattributed_session_energy(
         self,
         connector_id: int,
@@ -2021,21 +2034,30 @@ class ChargePoint(cp):
         """Return True if an energy reading is below the connector's lifetime total.
 
         The reference is the last total taken, or before the first one after a
-        restart, the register sensor's state in Home Assistant, which is in kWh.
+        restart, the register sensor's state in Home Assistant. That state is in
+        the unit the sensor is shown in, kWh unless the user chose another, so
+        it is converted to kWh, and a unit that can't be leaves no reference.
         """
         metric = self._metrics[(connector_id, DEFAULT_MEASURAND)]
         stored = metric.value if metric.unit == unit else None
         if stored is None and unit == HA_ENERGY_UNIT:
-            try:
-                restored = self.get_ha_metric(DEFAULT_MEASURAND, connector_id)
-                stored = float(restored) if restored is not None else None
-            except (TypeError, ValueError):
-                stored = None
+            stored = self._restored_register_kwh(connector_id)
         return (
             stored is not None
             and stored > 0
             and value < stored - SESSION_ENERGY_DETECT_TOLERANCE
         )
+
+    def _restored_register_kwh(self, connector_id: int) -> float | None:
+        """Return the register sensor's state in Home Assistant in kWh, or None."""
+        st = self._get_ha_state(DEFAULT_MEASURAND, connector_id)
+        if st is None:
+            return None
+        shown = st.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or HA_ENERGY_UNIT
+        try:
+            return EnergyConverter.convert(float(st.state), shown, HA_ENERGY_UNIT)
+        except (TypeError, ValueError, HomeAssistantError):
+            return None
 
     @property
     def supported_features(self) -> int:
@@ -2057,6 +2079,11 @@ class ChargePoint(cp):
 
     def get_ha_metric(self, measurand: str, connector_id: int | None = None):
         """Return last known value in HA for given measurand, or None if not available."""
+        st = self._get_ha_state(measurand, connector_id)
+        return st.state if st is not None else None
+
+    def _get_ha_state(self, measurand: str, connector_id: int | None = None):
+        """Return the measurand's last known state object in HA, or None."""
         cpid = self.settings.cpid
         meas_slug = measurand.lower().replace(".", "_")
 
@@ -2100,7 +2127,7 @@ class ChargePoint(cp):
                 st = None
 
             if st and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN, None):
-                return st.state
+                return st
 
         return None
 

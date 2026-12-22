@@ -278,3 +278,50 @@ async def test_session_energy_above_the_meter_start_is_kept_out_after_a_restart(
 
     cp.on_meter_values(**_meter_values(4241, value="8000"))
     assert _register(cp) is None
+
+
+async def test_an_isolated_l1_session_value_is_not_the_total(
+    hass,
+    abb,
+    frozen_time,  # noqa: F811
+):
+    """A single-phase charger's L1 tag is dropped, so its reading is checked too."""
+    abb.on_start_transaction(1, "tag", 0)
+    values = _untagged("1500", "Sample.Periodic")
+    values["meter_value"][0]["sampled_value"][0]["phase"] = "L1"
+    abb.on_meter_values(**_with_clock_total(values, "7959700"))
+    assert _register(abb) == pytest.approx(7959.7)
+
+
+@pytest.mark.parametrize(
+    ("shown", "unit", "taken"),
+    [
+        # A register shown in Wh is converted before it is compared: 11 kWh
+        # is above 10 kWh, so it is the total.
+        ("10000", "Wh", 11.0),
+        # Below 12 kWh shown in MWh, the reading is still kept out.
+        ("0.012", "MWh", None),
+        # A unit that can't be converted leaves no reference to keep it out.
+        ("10000", "furlongs", 11.0),
+    ],
+)
+async def test_the_restored_total_is_read_in_its_display_unit(
+    hass,
+    frozen_time,  # noqa: F811
+    shown,
+    unit,
+    taken,
+):
+    """The register sensor's state is in the unit it is shown in."""
+    hass.states.async_set(
+        "sensor.test_cpid_energy_active_import_register",
+        shown,
+        {"unit_of_measurement": unit},
+    )
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag", 9_000).transaction_id
+    frozen_time["now"] += 6
+    cp.on_start_transaction(1, "tag", 9_000)
+    cp.on_meter_values(**_meter_values(first, value="11000"))
+    assert _register(cp) == (pytest.approx(taken) if taken else None)
