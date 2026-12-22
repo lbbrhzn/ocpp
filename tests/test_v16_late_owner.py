@@ -2755,3 +2755,28 @@ async def test_exact_owner_phase_units_and_locations(hass, reverse, other_locati
     assert register.extra_attr["L3"] == pytest.approx(1.5)
     assert ("L2" in register.extra_attr) == (not other_location)
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)
+
+
+@pytest.mark.parametrize("voltage", ["231", ""])
+async def test_exact_owner_voltage_is_not_phase_energy(hass, voltage):
+    """Keep simultaneous voltage telemetry out of the energy breakdown."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    end = _closing(15, "1500")
+    end["sampled_value"][0]["phase"] = "L2"
+    end["sampled_value"].append(
+        {
+            "context": "Transaction.End",
+            "measurand": "Voltage",
+            "unit": "V",
+            "phase": "L1",
+            "value": voltage,
+        }
+    )
+    cp.on_meter_values(3, [end], transaction_id=4242)
+    await hass.async_block_till_done()
+    attrs = cp._metrics[(3, "Energy.Active.Import.Register")].extra_attr
+    assert "L1" not in attrs
+    assert attrs["L2"] == pytest.approx(1.5)
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(4)

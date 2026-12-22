@@ -3525,7 +3525,7 @@ class ChargePoint(cp):
                     and s.get(om.context) == ReadingContext.transaction_end.value
                 ]
                 if legs:
-                    end = {**at_stop[-1], om.sampled_value.name: telemetry + legs}
+                    end = {**at_stop[-1], om.sampled_value.name: legs}
                     break
             else:
                 return groups, {}
@@ -3539,8 +3539,7 @@ class ChargePoint(cp):
             ):
                 scale = 1 if sample.get(om.unit) == "kWh" else 1000
                 phases[sample[om.phase]] = float(sample[om.value]) / scale
-        if totals:
-            end[om.sampled_value.name] = telemetry + totals
+        end[om.sampled_value.name] = telemetry + (totals or end[om.sampled_value.name])
         return [
             end if g is at_stop[-1] else g
             for g in groups
