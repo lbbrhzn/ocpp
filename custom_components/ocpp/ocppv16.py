@@ -2375,8 +2375,9 @@ class ChargePoint(cp):
         if not meter_value:
             return call_result.MeterValues()
         tx_end_context = any(self._closing_group(group) for group in meter_value)
+        closing_phases = {}
         if tx_end_context and tx_has_id and self._pending_stops:
-            meter_value = self._prepare_owner_end(
+            meter_value, closing_phases = self._prepare_owner_end(
                 connector_id, transaction_id, meter_value
             )
 
@@ -2569,6 +2570,16 @@ class ChargePoint(cp):
             has_register = None
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
+                if (
+                    tx_end_context
+                    and self._pending_stops
+                    and (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    and (
+                        sampled_value.get(om.unit, "Wh") not in ("Wh", "kWh")
+                        or sampled_value.get("format", "Raw") != "Raw"
+                    )
+                ):
+                    continue
                 value = sampled_value.get(om.value, None)
                 # Where an empty string is supplied convert to 0
                 try:
@@ -2599,6 +2610,15 @@ class ChargePoint(cp):
         self._process_session_samples(
             connector_id, meter_values, transaction_matches, tx_ended and not current_tx
         )
+        if closing_phases:
+            # Earlier periodic buckets may have written phase attributes in Wh.
+            attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+            if attrs.get(om.unit) == "Wh":
+                for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
+                    if phase in attrs:
+                        attrs[phase] /= 1000
+            attrs.update(closing_phases)
+            attrs[om.unit] = "kWh"
         pending = self._failed_boot_samples.get(connector_id)
         if pending and pending[2] == transaction_id:
             # Successful newer energy supersedes an earlier failed replay.
@@ -3448,11 +3468,11 @@ class ChargePoint(cp):
             p["stopped"] for p in self._pending_stops.values() if p["waiting"] == key
         ]
         if len(stops) != 1 or self._exact_stop_owner(tx, stops[0]) != conn:
-            return groups
+            return groups, {}
         stamp = stops[0]
         at_stop = [g for g in groups if _stop_time(g.get("timestamp")) == stamp]
         if not any(self._closing_group(g) for g in at_stop):
-            return groups
+            return groups, {}
         end = self._group_final_samples(at_stop)[0]
         totals = [
             s
@@ -3460,9 +3480,10 @@ class ChargePoint(cp):
             if s.get(om.unit, "Wh") in ("Wh", "kWh") and s.get("format", "Raw") == "Raw"
         ]
         if not totals:
-            return groups
+            return groups, {}
         # A phase breakdown must not replace the total via process_phases.
         # Keep its values in kWh alongside the selected closing register.
+        phases = {}
         telemetry = []
         for sample in end[om.sampled_value.name]:
             if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND:
@@ -3475,15 +3496,13 @@ class ChargePoint(cp):
                 and self._usable_register({**sample, om.phase: None})
             ):
                 scale = 1 if sample.get(om.unit) == "kWh" else 1000
-                self._metrics[(conn, DEFAULT_MEASURAND)].extra_attr[
-                    sample[om.phase]
-                ] = float(sample[om.value]) / scale
+                phases[sample[om.phase]] = float(sample[om.value]) / scale
         end[om.sampled_value.name] = telemetry + totals
         return [
             end if g is at_stop[-1] else g
             for g in groups
             if g is at_stop[-1] or _stop_time(g.get("timestamp")) != stamp
-        ]
+        ], phases
 
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""
