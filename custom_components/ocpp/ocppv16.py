@@ -241,6 +241,12 @@ class ChargePoint(cp):
         self._tx_indeterminate: set[int] = set()
         # connector_id -> (tx_id, started_at) as persisted before a restart
         self._persisted_tx: dict[int, tuple[int, float]] = {}
+        # connector_id -> (tx_id, meter_start kWh) as persisted before a restart
+        self._persisted_meter_start: dict[int, tuple[int, float]] = {}
+        # connector_id -> tx_id whose meter start is confirmed: StartTransaction's,
+        # or the persisted one restored for that same transaction. Only these
+        # are stored; a fallback from HA or a sample may be another session's.
+        self._confirmed_meter_start: dict[int, int] = {}
         # Payloads of StopTransactions that could not be attributed yet, each
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
@@ -348,6 +354,18 @@ class ChargePoint(cp):
             except (KeyError, TypeError, ValueError):
                 continue
             self._note_transaction_id(tx)
+            # The meter reading the session started from. Without it, a restart
+            # mid-session restored meter start from Home Assistant state, which
+            # can be another session's, or took the next sample as the start,
+            # and the session's energy was wrong until the next transaction.
+            try:
+                meter_start = float(item["meter_start"])
+            except (KeyError, TypeError, ValueError):
+                meter_start = None
+            if meter_start is not None and math.isfinite(meter_start):
+                # Held until a sample names this transaction: a stale file can
+                # still describe a session that has since been replaced.
+                self._persisted_meter_start[conn] = (tx, meter_start)
             # NaN and infinities parse as floats but would make every later
             # session-time calculation raise; treat them as no start at all,
             # which leaves the session with an estimated start instead.
@@ -378,17 +396,64 @@ class ChargePoint(cp):
 
     def _tx_store_snapshot(self) -> dict:
         """Serialise what a restart needs: the last id and running sessions."""
-        return {
-            "last_tx_id": int(self._last_tx_id),
-            "connectors": {
-                str(conn): {
-                    "tx_id": int(tx),
-                    "started_at": float(self._tx_started_at[conn]),
-                }
-                for conn, tx in self._active_tx.items()
-                if tx and conn in self._tx_started_at
-            },
-        }
+        connectors = {}
+        for conn, tx in self._active_tx.items():
+            if not tx or conn not in self._tx_started_at:
+                continue
+            item = {"tx_id": int(tx), "started_at": float(self._tx_started_at[conn])}
+            meter_start = (
+                self._session_meter_start(conn)
+                if self._confirmed_meter_start.get(conn) == int(tx)
+                else None
+            )
+            if meter_start is not None:
+                item["meter_start"] = meter_start
+            connectors[str(conn)] = item
+        return {"last_tx_id": int(self._last_tx_id), "connectors": connectors}
+
+    def _session_meter_start(self, connector_id: int) -> float | None:
+        """Return the connector's meter start in kWh, or None if not known."""
+        metric = self._metrics.get((connector_id, csess.meter_start))
+        if metric is None or metric.value is None:
+            return None
+        if metric.unit not in (None, HA_ENERGY_UNIT):
+            return None
+        try:
+            value = float(metric.value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    def _reset_energy_mode(self, connector_id: int) -> None:
+        """Forget how the charger reports energy, to be detected again.
+
+        The mode is detected from MeterValues against a session's meter start,
+        so a detection made for an earlier transaction, or against a meter
+        start since replaced, must not decide how this one is read. The flag is
+        charger-wide, so it is kept while a transaction is still running on
+        another connector: that session may be the one it was detected on.
+        Connector 0 is the main meter and never holds a transaction of its own.
+        """
+        if not any(
+            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
+        ):
+            self._charger_reports_session_energy = False
+
+    def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
+        """Give a transaction the meter start persisted for it, if any.
+
+        Applies only to the transaction persisted before the restart: any other
+        id is another session, which has its own start. It is applied once.
+        """
+        tx, meter_start = self._persisted_meter_start.get(connector_id, (0, 0.0))
+        if not tx or int(transaction_id or 0) != tx:
+            return
+        metric = self._metrics[(connector_id, csess.meter_start)]
+        metric.value = meter_start
+        metric.unit = HA_ENERGY_UNIT
+        self._confirmed_meter_start[connector_id] = tx
+        self._persisted_meter_start.pop(connector_id, None)
+        self._reset_energy_mode(connector_id)
 
     def _schedule_tx_store_save(self) -> None:
         """Persist best-effort: coalesced, and never awaited by a handler."""
@@ -482,6 +547,11 @@ class ChargePoint(cp):
         self, connector_id: int, transaction_id: int, stop_reason=None
     ) -> None:
         """Forget the connector's transaction: the per-connector part of a stop."""
+        if int(self._active_tx.get(connector_id, 0) or 0) <= int(transaction_id or 0):
+            # A stop can be the first to name the session after a restart, and
+            # its final energy counts from that session's own start. A late one
+            # for an earlier session leaves the running one's start alone.
+            self._restore_meter_start(connector_id, transaction_id)
         self._report_transaction_end(connector_id, transaction_id)
         self._release_stop_owner(connector_id, transaction_id)
         self._discarded_candidates.pop(connector_id, None)
@@ -490,6 +560,12 @@ class ChargePoint(cp):
         self._reboot_ended.discard(connector_id)
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
+        persisted_ms = self._persisted_meter_start.get(connector_id)
+        if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
+            # One for a later transaction is kept: HA can be a session behind,
+            # and this stop then ends the earlier one.
+            self._persisted_meter_start.pop(connector_id, None)
+        self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
@@ -1779,6 +1855,15 @@ class ChargePoint(cp):
             )
             return False
 
+    def _check_start_tag(self, id_tag: str | None) -> None:
+        """Check custom tags without changing the configured remote identity."""
+        if (
+            id_tag is not None
+            and self._lookup_authorization_status(id_tag)
+            != AuthorizationStatus.accepted.value
+        ):
+            raise HomeAssistantError("The requested ID tag is not authorized")
+
     async def start_transaction(
         self,
         connector_id: int = 1,
@@ -1786,8 +1871,40 @@ class ChargePoint(cp):
         limit_amps: float | None = None,
         limit_watts: int | None = None,
         duration: int | None = None,
+        id_tag: str | None = None,
+        check_target: Callable[[], None] | None = None,
     ) -> bool:
-        """Optionally include a low-priority TxProfile in the remote start."""
+        """Apply an optional ID tag and TxProfile to this request only."""
+
+        self._check_start_tag(id_tag)
+        # Resolving the optional profile may already await a charger reply.
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
+        # MeterValues can restore a transaction without a StartTransaction.
+        # The token also catches a session that starts and ends while queued.
+        session = self._session_tokens.get(connector_id)
+        transaction = self.session_transaction_id(connector_id)
+
+        def check() -> None:
+            self._check_start_tag(id_tag)
+            if check_target is not None:
+                check_target()
+            if (
+                self._session_tokens.get(connector_id) is not session
+                or self.session_transaction_id(connector_id) != transaction
+            ):
+                raise HomeAssistantError("Remote start not sent: session changed")
+            if (
+                self._connection is not connection
+                or self._reconnect_token is not reconnect
+                or self.charger_generation != generation
+                or self.status == STATE_UNAVAILABLE
+            ):
+                raise HomeAssistantError(
+                    "Remote start not sent: charger connection changed or unavailable"
+                )
+
         profile = None
         if limit_amps is not None or limit_watts is not None:
             if not (int(self.supported_features or 0) & prof.SMART):
@@ -1815,13 +1932,17 @@ class ChargePoint(cp):
                 om.charging_schedule: schedule,
             }
 
-        _LOGGER.info("Start transaction with remote ID tag: %s", self._remote_id_tag)
         req = call.RemoteStartTransaction(
             connector_id=connector_id,
-            id_tag=self._remote_id_tag,
+            id_tag=self._remote_id_tag if id_tag is None else id_tag,
             charging_profile=profile,
         )
-        resp = await self.call(req)
+        task = asyncio.current_task()
+        self._send_checks[task] = check
+        try:
+            resp = await self.call(req)
+        finally:
+            del self._send_checks[task]
         _LOGGER.debug(
             "RemoteStartTransaction to %s connector=%s answered: %s",
             self.id,
@@ -2214,6 +2335,15 @@ class ChargePoint(cp):
         tx_key = (connector_id, csess.transaction_id)
         session_key = (connector_id, csess.session_time)
 
+        persisted_ms = self._persisted_meter_start.get(connector_id)
+        if (
+            persisted_ms is not None
+            and transaction_id > persisted_ms[0]
+            and not tx_end_context
+        ):
+            # A later transaction is running: the persisted baseline is stale.
+            self._persisted_meter_start.pop(connector_id, None)
+
         if self._metrics[ms_key].value is None:
             value = self.get_ha_metric(csess.meter_start, connector_id)
             if value is None:
@@ -2271,6 +2401,29 @@ class ChargePoint(cp):
 
         recorded_tx = int(self._metrics[tx_key].value or 0)
         active_tx = int(self._active_tx.get(connector_id, 0) or 0)
+
+        if (
+            transaction_id > active_tx > 0
+            and not tx_end_context
+            and transaction_id == self._persisted_tx.get(connector_id, (0, 0.0))[0]
+        ):
+            # HA's sensors can be a session behind after an unclean shutdown.
+            # The store and the charger agree on a later transaction, so forget
+            # the one HA restored, its meter start included, and let the sample
+            # be adopted below. A late sample from an earlier session has a
+            # lower id, as ids are allocated in rising order.
+            self._session_tokens[connector_id] = object()
+            self._tx_started_at.pop(connector_id, None)
+            self._active_tx[connector_id] = active_tx = 0
+            self._metrics[tx_key].value = recorded_tx = 0
+            self._metrics[ms_key].value = None
+            self._reset_energy_mode(connector_id)
+
+        # The meter start persisted for a session beats the fallback above,
+        # which belongs to whatever the sensor showed last. The transaction the
+        # connector has decides; the sample's own counts if none is known,
+        # closing values included.
+        self._restore_meter_start(connector_id, active_tx or transaction_id)
 
         # A transaction's closing values arrive after its StopTransaction, so
         # adopting their id below would revive the session that just ended. A
@@ -2617,6 +2770,7 @@ class ChargePoint(cp):
             self._session_tokens[connector_id] = object()
             self._reboot_ended.discard(connector_id)
             self._ended_tx.pop(connector_id, None)
+            self._persisted_meter_start.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
                 # can no longer be attributed to anyone.
@@ -2641,18 +2795,8 @@ class ChargePoint(cp):
                 meter_start_kwh = 0.0
             self._metrics[(connector_id, csess.meter_start)].value = meter_start_kwh
             self._metrics[(connector_id, csess.meter_start)].unit = HA_ENERGY_UNIT
-            # The energy reporting mode is detected from MeterValues, so a
-            # detection made in an earlier transaction must not decide how
-            # this one is read. The flag is charger-wide, so it is kept while a
-            # transaction is still running on another connector: that session
-            # may be the one it was detected on. Connector 0 is the main meter
-            # and never holds a transaction of its own.
-            if not any(
-                tx
-                for conn, tx in self._active_tx.items()
-                if conn not in (0, connector_id)
-            ):
-                self._charger_reports_session_energy = False
+            self._confirmed_meter_start[connector_id] = int(tx_id)
+            self._reset_energy_mode(connector_id)
 
             self._metrics[(connector_id, csess.session_time)].value = 0
             self._metrics[(connector_id, csess.session_time)].unit = UnitOfTime.MINUTES

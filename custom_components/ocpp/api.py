@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import replace
 import hmac
@@ -52,6 +53,9 @@ from .enums import (
 from .chargepoint import SetVariableResult
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+# Per-connector session metrics: read from the connectors before connector 0.
+_SESSION_METRICS: frozenset[str] = frozenset(m.value for m in csess)
 
 
 class RedactAuthorization(logging.Filter):
@@ -133,6 +137,18 @@ _START_INTEGER = vol.All(
 )
 
 
+def _start_tag(value: str) -> str:
+    """Preserve the exact OCPP 1.6 identifier, including leading zeroes."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 20
+        or not value.isprintable()
+        or value != value.strip()
+    ):
+        raise vol.Invalid("Expected a printable ID tag of 1 to 20 characters")
+    return value
+
+
 def _validate_start(data: dict) -> dict:
     """Require a charging limit when a schedule duration is supplied."""
     if "duration" in data and not ("limit_amps" in data or "limit_watts" in data):
@@ -140,11 +156,22 @@ def _validate_start(data: dict) -> dict:
     return data
 
 
+def _exact_tagged_address(data):
+    """Do not coerce a tagged request into a different charger address."""
+    if isinstance(data, dict) and "id_tag" in data:
+        address = data.get("devid")
+        if not isinstance(address, str) or address != address.strip():
+            raise vol.Invalid("Use the exact HA charger ID for a tagged start")
+    return data
+
+
 START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
     vol.All(
+        _exact_tagged_address,
         {
             vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
             vol.Optional("conn_id", default=1): _START_INTEGER,
+            vol.Optional("id_tag"): _start_tag,
             vol.Exclusive("limit_amps", "limit"): vol.All(
                 cv.string,
                 vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
@@ -647,7 +674,20 @@ class CentralSystem:
             conn = self._norm_conn(connector_id)
             return _try_val((conn, measurand))
 
-        # 2) No connector_id: try CHARGER level (conn=0)
+        # 2) A session metric (transaction id, meter start, session energy and
+        # time) belongs to a connector, never to the charge point. Connector 0
+        # holds a placeholder for it: on 1.6 its transaction id is settled to 0
+        # by the station meter's MeterValues (#2170), and its meter start is
+        # restored once and never updated. Read first, either one hid the
+        # running session from the charger-level sensor of a single-connector
+        # charger for good, so the connectors come first here.
+        if measurand in _SESSION_METRICS:
+            for c in range(1, int(n_connectors) + 1):
+                val = _try_val((c, measurand))
+                if val is not None:
+                    return val
+
+        # 3) No connector_id: try CHARGER level (conn=0)
         val = _try_val((0, measurand))
         if val is not None:
             return val
@@ -1069,7 +1109,10 @@ class CentralSystem:
             "identifiers": {(DOMAIN, self.id)},
         }
 
-    def check_charger_available(func):
+    @staticmethod
+    def check_charger_available(
+        func: Callable[..., Awaitable],
+    ) -> Callable[..., Awaitable]:
         """Check charger is available before executing service with Decorator."""
 
         async def wrapper(self, call, *args, **kwargs):
@@ -1136,13 +1179,15 @@ class CentralSystem:
         await cp.data_transfer(vendor, message, data)
 
     @check_charger_available
-    async def handle_start_transaction(self, call, cp):
+    async def handle_start_transaction(self, call, cp, *, check_target=None):
         """Send one start request and surface failures to the caller."""
         if not isinstance(cp, ChargePointv16):
             raise HomeAssistantError("start_transaction requires OCPP 1.6")
         try:
             accepted = await cp.start_transaction(
                 connector_id=call.data["conn_id"],
+                id_tag=call.data.get("id_tag"),
+                check_target=check_target,
                 limit_amps=call.data.get("limit_amps"),
                 limit_watts=call.data.get("limit_watts"),
                 duration=call.data.get("duration"),
