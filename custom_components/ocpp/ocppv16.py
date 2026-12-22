@@ -104,6 +104,7 @@ _MAX_CONNECTORS = 10
 # StopTransaction identity: transaction ID, timestamp and final reading.
 _StopKey = bytes
 _MAX_PENDING_STOPS = 128
+_MAX_BOOT_SAMPLES = 64
 
 
 _StopTime = tuple[datetime, str]
@@ -1241,6 +1242,18 @@ class ChargePoint(cp):
                                         self._final_register[port] = None
                             if saved and saved[0] is self._session_tokens.get(port):
                                 _, tx, groups = saved
+                                if accepted:
+                                    boundary = self._closed_retries.get(key)
+                                    if not boundary:
+                                        continue
+                                    register = self._late_final_register(
+                                        port,
+                                        self._group_final_samples(groups),
+                                        boundary,
+                                    )
+                                    if not register:
+                                        continue
+                                    groups = [register]
                                 group = groups[0]
                                 rank = (
                                     _stop_time(group["timestamp"]),
@@ -1248,22 +1261,14 @@ class ChargePoint(cp):
                                 )
                                 # Rank ownership by the latest activity. A newer
                                 # voltage-only end cannot replace closing energy.
-                                final = self._boot_registers.get(key)
-                                extra = groups[1:]
-                                if (
-                                    not extra
-                                    and final
-                                    and final[0] is saved[0]
-                                    and final[1] == tx
-                                ):
-                                    extra = final[2]
-                                groups = [group]
                                 if (
                                     not accepted
                                     and rank[1]
-                                    and not self._has_final_total(group)
+                                    and port in self._final_register
                                 ):
-                                    groups = [*extra, group]
+                                    groups = self._reset_clock_end(groups)
+                                else:
+                                    groups = [group]
                                 if port not in replay or rank > replay[port][0]:
                                     replay[port] = (rank, tx, groups)
                                 elif rank == replay[port][0]:
@@ -1271,11 +1276,17 @@ class ChargePoint(cp):
                                     replay[port] = (rank, None, [])
                         if not accepted:
                             self._notify_reboot()
+                early = self._early_boot
                 self._boot_pending = False
                 self._early_boot = False
                 self._pre_boot_retries.clear()
                 self._boot_samples.clear()
                 self._boot_registers.clear()
+                if early:
+                    if accepted:
+                        self._resume_boot_retries()
+                    else:
+                        self._failed_boot_samples.clear()
                 for port, (rank, tx, groups) in replay.items():
                     if (
                         tx
@@ -1296,10 +1307,40 @@ class ChargePoint(cp):
                             # Give other connectors priority over a transient failure.
                             self.hass.loop.call_soon(self._replay_boot_sample, port, tx)
 
+    @classmethod
+    def _reset_clock_end(cls, groups):
+        """Keep a voltage end separate from an unrelated context-free total."""
+        group = groups[0]
+        if cls._closing_registers(cls._normalize_final_group(group)):
+            return [group]
+        samples = [
+            s
+            for s in group[om.sampled_value.name]
+            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or s.get(om.context) == ReadingContext.transaction_end.value
+        ]
+        return [*groups[1:2], {**group, om.sampled_value.name: samples}]
+
+    def _resume_boot_retries(self):
+        """Carry a failed batch across exactly one confirmed requested report."""
+        for port, (token, generation, tx, groups) in list(
+            self._failed_boot_samples.items()
+        ):
+            if generation + 1 != self.charger_generation:
+                self._failed_boot_samples.pop(port)
+                continue
+            self._failed_boot_samples[port] = (
+                token,
+                self.charger_generation,
+                tx,
+                groups,
+            )
+            self._replay_boot_sample(port, tx)
+
     def _replay_boot_sample(self, port, tx):
         """Retry only the selected session, with at most one saved batch per port."""
         pending = self._failed_boot_samples.get(port)
-        if pending is None or pending[2] != tx:
+        if self._early_boot or pending is None or pending[2] != tx:
             return True
         token, generation, _, groups = self._failed_boot_samples.pop(port)
         if (
@@ -2519,7 +2560,9 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
-            for sampled_value in bucket.get(om.sampled_value.name, []):
+            samples = bucket.get(om.sampled_value.name, [])
+            has_register = None
+            for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
                 # Where an empty string is supplied convert to 0
@@ -2528,11 +2571,14 @@ class ChargePoint(cp):
                 except (ValueError, TypeError, OverflowError):
                     # Preserve the zero fallback for an isolated malformed value.
                     # Never let that fallback outrank a usable phase reading.
-                    if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND and any(
-                        self._usable_register({**other, om.phase: None})
-                        for other in bucket.get(om.sampled_value.name, [])
-                    ):
-                        continue
+                    if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
+                        if has_register is None:
+                            has_register = any(
+                                self._usable_register({**other, om.phase: None})
+                                for other in samples
+                            )
+                        if has_register:
+                            continue
                     value = 0.0
                 if not math.isfinite(value):
                     continue
@@ -2674,11 +2720,9 @@ class ChargePoint(cp):
                 self._closed_retries.clear()
                 self._reboot_ended = set(self._ended_tx)
                 self._final_register = dict.fromkeys(self._final_register)
-        if self.triggered_boot_notification and self._failed_boot_samples:
-            # Retry on the existing generation before the requested report advances it.
-            for port, (_, _, tx, _) in list(self._failed_boot_samples.items()):
-                self._replay_boot_sample(port, tx)
         self._register_boot_notification()
+        if self.triggered_boot_notification and not self._early_boot:
+            self._resume_boot_retries()
         self.triggered_boot_notification = False
         return resp
 
@@ -2947,11 +2991,11 @@ class ChargePoint(cp):
         direct = closed and ended and conn in self._final_register
         if direct:
             groups = self._group_final_samples(groups)
-            original = groups
             groups = self._filter_final_registers(conn, groups, boundary)
         result, latest = self._ordered_retry_groups(groups, closed, boundary, ended)
         if direct and boundary and latest is None:
-            self._recover_final_register(key, tx, groups, boundary, result)
+            recovery = original if key in self._pre_boot_retries else groups
+            self._recover_final_register(key, tx, recovery, boundary, result)
 
         # A provisional report may be a real restart with a reset clock.
         # Keep the latest dated activity per target across messages.
@@ -2970,6 +3014,7 @@ class ChargePoint(cp):
                 and _stop_time(group.get("timestamp"))
                 and (
                     self._closing_group(group)
+                    or (direct and self._has_final_total(group))
                     or any(
                         s.get(om.context) == ReadingContext.sample_periodic.value
                         for s in group.get(om.sampled_value.name, [])
@@ -2978,34 +3023,41 @@ class ChargePoint(cp):
             )
             if candidates:
                 # Coalesce complementary closing samples even across messages.
-                if direct:
-                    candidates = self._group_final_samples(candidates)
-                # Keep the latest closing energy independently of the old clock.
-                final = max(
-                    (
-                        g
-                        for g in candidates
-                        if direct
-                        and self._closing_group(g)
-                        and self._has_final_total(g)
-                    ),
-                    key=lambda g: _stop_time(g["timestamp"]) or (),
-                    default=None,
-                )
-                latest_group = max(
-                    candidates,
-                    key=lambda group: (
-                        _stop_time(group["timestamp"]) or (),
-                        self._closing_group(group),
-                    ),
-                )
-                self._boot_samples[key] = (
-                    self._session_tokens.get(conn),
-                    tx,
-                    [latest_group, final]
-                    if final and latest_group is not final
-                    else [latest_group],
-                )
+                pending = self._boot_registers.get(key)
+                if (
+                    direct
+                    and pending
+                    and pending[0] is self._session_tokens.get(conn)
+                    and pending[1] == tx
+                ):
+                    stamps = {_stop_time(g["timestamp"]) for g in candidates}
+                    candidates.extend(
+                        g for g in pending[2] if _stop_time(g["timestamp"]) in stamps
+                    )
+                candidates = self._buffer_boot_groups(candidates)
+                # Context-free totals may complement a closing observation,
+                # but cannot establish activity on a reset clock by themselves.
+                activity = [
+                    g
+                    for g in candidates
+                    if self._closing_group(g)
+                    or any(
+                        s.get(om.context) == ReadingContext.sample_periodic.value
+                        for s in g[om.sampled_value.name]
+                    )
+                ]
+                if activity:
+                    latest_group = max(
+                        activity, key=lambda g: _stop_time(g["timestamp"])
+                    )
+                    retained = [latest_group]
+                    if direct:
+                        self._retain_boot_totals(retained, candidates)
+                    self._boot_samples[key] = (
+                        self._session_tokens.get(conn),
+                        tx,
+                        retained,
+                    )
 
         # Only an explicitly periodic reading newer than the known end
         # can distinguish resumed activity from context-free final values.
@@ -3034,6 +3086,79 @@ class ChargePoint(cp):
         return math.isfinite(value) and value >= 0
 
     @staticmethod
+    def _buffer_boot_groups(groups):
+        """Keep raw phases until all fragments at a timestamp have arrived."""
+
+        def role(sample):
+            context = sample.get(om.context)
+            if ChargePoint._usable_register({**sample, om.phase: None}):
+                return ("energy", context, sample.get(om.phase))
+            if context in (
+                ReadingContext.transaction_end.value,
+                ReadingContext.sample_periodic.value,
+            ):
+                return ("activity", context)
+            return None
+
+        def kwh(sample):
+            return ChargePoint.get_energy_kwh(
+                MeasurandValue(
+                    DEFAULT_MEASURAND,
+                    float(sample[om.value]),
+                    sample.get(om.phase),
+                    sample.get(om.unit),
+                    sample.get(om.context),
+                    sample.get(om.location),
+                )
+            )
+
+        merged = {}
+        reserved = {}
+        for group in groups:
+            stamp = _stop_time(group.get("timestamp"))
+            if stamp is None:
+                continue
+            if stamp not in merged:
+                merged[stamp] = {**group, om.sampled_value.name: []}
+                reserved[stamp] = {}
+            samples = merged[stamp][om.sampled_value.name]
+            slots = reserved[stamp]
+            for sample in group.get(om.sampled_value.name, []):
+                required = role(sample)
+                if required in slots and required[0] == "energy":
+                    # Equal phase and context have equal parser priority.
+                    # Keep the largest reading in kWh, regardless of arrival order.
+                    index = slots[required]
+                    if kwh(sample) > kwh(samples[index]):
+                        samples[index] = sample
+                    continue
+                if sample in samples:
+                    continue
+                if len(samples) < _MAX_BOOT_SAMPLES:
+                    index = len(samples)
+                    samples.append(sample)
+                elif required and required not in slots:
+                    # Only incidental telemetry may yield its slot.
+                    occupied = set(slots.values())
+                    index = next(
+                        (i for i in reversed(range(len(samples))) if i not in occupied),
+                        None,
+                    )
+                    if index is None:
+                        continue
+                    samples.pop(index)
+                    for key, slot in slots.items():
+                        if slot > index:
+                            slots[key] = slot - 1
+                    index = len(samples)
+                    samples.append(sample)
+                else:
+                    continue
+                if required:
+                    slots.setdefault(required, index)
+        return list(merged.values())
+
+    @staticmethod
     def _group_final_samples(groups):
         """Keep all phases of a dated observation together before selection."""
         merged = {}
@@ -3050,13 +3175,14 @@ class ChargePoint(cp):
     def _normalize_final_group(group):
         """Match the parser's isolated L1 rule before filtering late registers."""
         samples = group.get(om.sampled_value.name, [])
+        closing = ChargePoint._closing_group(group)
         registers = [
             s
             for s in samples
             if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
             and ChargePoint._usable_register({**s, om.phase: None})
             and not (
-                ChargePoint._closing_group(group)
+                closing
                 and s.get(om.context)
                 not in (None, ReadingContext.transaction_end.value)
             )
@@ -3140,20 +3266,91 @@ class ChargePoint(cp):
                 return False
         return not cutoff or stamp is not None
 
+    @classmethod
+    def _retain_boot_totals(cls, retained, candidates):
+        """Keep a confirmed total behind an L1 that may still gain a peer."""
+        for group in sorted(
+            candidates, key=lambda g: _stop_time(g["timestamp"]), reverse=True
+        ):
+            if not cls._closing_group(group):
+                continue
+            if cls._closing_registers(group):
+                if group is not retained[0]:
+                    retained.append(group)
+                break
+            if (
+                len(retained) == 1
+                and group is not retained[0]
+                and cls._closing_registers(cls._normalize_final_group(group))
+            ):
+                retained.append(group)
+
     def _recover_final_register(self, key, tx, groups, boundary, result):
         """Keep provisional closing energy separate from reboot activity."""
         conn = key[0]
         token = self._session_tokens.get(conn)
-        pending = self._boot_registers.get(key)
-        if pending and pending[0] is token:
-            groups = [*pending[2], *groups]
-        final = self._late_final_register(conn, groups, boundary)
-        if not final:
-            return
         if key in self._pre_boot_retries:
-            self._boot_registers[key] = (token, tx, [final])
-        else:
+            pending = self._boot_registers.get(key)
+            if pending and pending[0] is token and pending[1] == tx:
+                groups = [*pending[2], *groups]
+            raw = self._buffer_boot_groups(groups)
+            # Retain the newest incomplete observation as well as the last
+            # usable end. Neither may lose its original phase information.
+            candidates = [
+                g
+                for g in raw
+                if _stop_time(g["timestamp"]) < boundary
+                and any(
+                    s.get(om.context) in (None, ReadingContext.transaction_end.value)
+                    and self._usable_register({**s, om.phase: None})
+                    for s in g[om.sampled_value.name]
+                )
+            ]
+            if candidates:
+                candidates.sort(key=lambda g: _stop_time(g["timestamp"]), reverse=True)
+                retained = candidates[:1]
+                self._retain_boot_totals(retained, candidates)
+                # A newer context-free total cannot complete an older phase.
+                # Reserve the latest incomplete phase observation separately.
+                for group in candidates:
+                    if any(
+                        s.get(om.phase)
+                        and s.get(om.context) == ReadingContext.transaction_end.value
+                        and self._usable_register({**s, om.phase: None})
+                        for s in group[om.sampled_value.name]
+                    ):
+                        if group not in retained:
+                            retained.append(group)
+                        break
+                self._boot_registers[key] = (token, tx, retained)
+            return
+        final = self._late_final_register(conn, groups, boundary)
+        if final:
             result.insert(0, final)
+
+    @classmethod
+    def _closing_registers(cls, group):
+        """Require a closing energy context before accepting a late total."""
+        samples = group.get(om.sampled_value.name, [])
+        # A context-free total beside closing phase registers belongs to
+        # that same end. Preserve the end context when replaying it alone.
+        end = ReadingContext.transaction_end.value
+        phase_end = any(
+            s.get(om.context) == end
+            and s.get(om.phase)
+            and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            for s in samples
+        )
+        values = [
+            s for s in samples if s.get(om.context) == end and cls._usable_register(s)
+        ]
+        if not values and phase_end:
+            values = [
+                {**s, om.context: end}
+                for s in samples
+                if om.context not in s and cls._usable_register(s)
+            ]
+        return values
 
     def _late_final_register(self, conn, groups, boundary):
         """Recover only session energy, without adopting an old transaction."""
@@ -3163,27 +3360,7 @@ class ChargePoint(cp):
             stamp = _stop_time(group.get("timestamp"))
             if stamp is None or stamp >= boundary or (latest and stamp <= latest):
                 continue
-            samples = group.get(om.sampled_value.name, [])
-            # A context-free total beside closing phase registers belongs to
-            # that same end. Preserve the end context when replaying it alone.
-            end = ReadingContext.transaction_end.value
-            phase_end = any(
-                s.get(om.context) == end
-                and s.get(om.phase)
-                and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                for s in samples
-            )
-            values = [
-                s
-                for s in samples
-                if s.get(om.context) == end and self._usable_register(s)
-            ]
-            if not values and phase_end:
-                values = [
-                    {**s, om.context: end}
-                    for s in samples
-                    if om.context not in s and self._usable_register(s)
-                ]
+            values = self._closing_registers(group)
             if values:
                 latest = stamp
                 result = {**group, om.sampled_value.name: values}

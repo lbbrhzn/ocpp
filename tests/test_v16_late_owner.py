@@ -1990,7 +1990,7 @@ async def test_boot_energy_recovery(hass, mode, detected):
 
 
 @pytest.mark.parametrize(
-    "change", ["same", "successor", "generation", "triggered", "early"]
+    "change", ["same", "successor", "generation", "triggered", "early", "persistent"]
 )
 async def test_boot_retry_ownership(hass, monkeypatch, change):
     """Retry a persistent failure only on the same connection and session."""
@@ -2013,6 +2013,12 @@ async def test_boot_retry_ownership(hass, monkeypatch, change):
     await hass.async_block_till_done()
     assert 1 in cp._failed_boot_samples
     monkeypatch.setattr(cp, "process_measurands", process)
+    if change == "persistent":
+        monkeypatch.setattr(cp, "process_measurands", fail)
+        cp.triggered_boot_notification = True
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        assert 1 in cp._failed_boot_samples
+        monkeypatch.setattr(cp, "process_measurands", process)
     if change == "successor":
         next_id = cp.on_start_transaction(1, "B", 0).transaction_id
         assert 1 not in cp._failed_boot_samples
@@ -2034,7 +2040,7 @@ async def test_boot_retry_ownership(hass, monkeypatch, change):
     cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
     assert 1 not in cp._failed_boot_samples
     assert cp._metrics[(1, Session.session_energy)].value == (
-        4 if change in ("same", "triggered", "early") else 1
+        4 if change in ("same", "triggered", "early", "persistent") else 1
     )
 
 
@@ -2238,3 +2244,276 @@ async def test_supersede_failed_energy_only(hass, with_voltage):
     assert cp._metrics[(1, Session.session_energy)].value == 9
     if with_voltage:
         assert cp._metrics[(1, "Voltage")].value == 231
+
+
+@pytest.mark.parametrize("response", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("order", ["together", "split", "reverse", "phases"])
+async def test_boot_phase_fragments(hass, response, order):
+    """Preserve phase identity until the trigger resolves."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        if order == "phases":
+            cp.on_meter_values(1, [_closing(13)], transaction_id=tx)
+        groups = []
+        for phase, value in [("L1", "2000"), ("L2", "2500"), (None, "5000")]:
+            group = _closing(14, value)
+            if phase:
+                group["sampled_value"][0]["phase"] = phase
+            elif order == "phases":
+                continue
+            else:
+                del group["sampled_value"][0]["context"]
+            groups.append(group)
+        if order == "reverse":
+            groups.reverse()
+        for batch in [groups] if order == "together" else [[g] for g in groups]:
+            cp.on_meter_values(1, batch, transaction_id=tx)
+        return SimpleNamespace(status=response)
+
+    cp.call = reply
+    await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(1)
+    if order != "phases":
+        assert cp._metrics[(1, Session.session_energy)].value == 5
+    else:
+        assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("energy_first", [False, True])
+async def test_boot_group_budget(hass, energy_first):
+    """Retries are idempotent and distinct samples cannot grow without bound."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        repeated = _closing(14, voltage=not energy_first)
+        for _ in range(8):
+            cp.on_meter_values(1, [repeated], transaction_id=tx)
+        assert len(next(iter(cp._boot_samples.values()))[2][0]["sampled_value"]) == 1
+        group = _closing(14, voltage=True)
+        group["sampled_value"] = [
+            dict(group["sampled_value"][0], value=str(n)) for n in range(100)
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        if not energy_first:
+            cp.on_meter_values(1, [_closing(14)], transaction_id=tx)
+        for buffer in (cp._boot_samples, cp._boot_registers):
+            assert len(next(iter(buffer.values()))[2][0]["sampled_value"]) <= 64
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = reply
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_invalid_register_scan(hass, monkeypatch):
+    """Malformed values share one availability check per bucket."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    usable = cp._usable_register
+    calls = 0
+
+    def counted(sample):
+        nonlocal calls
+        calls += 1
+        return usable(sample)
+
+    monkeypatch.setattr(cp, "_usable_register", counted)
+    group = _meter_values(tx, value="")["meter_value"][0]
+    group["sampled_value"] *= 6
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert 0 < calls <= 6
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    cp.on_meter_values(
+        1, [_meter_values(tx, value="4500")["meter_value"][0]], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 4.5
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_context_free_total_cannot_displace_activity(hass, timeout):
+    """Only dated activity may reopen a session after a clock reset."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        periodic = _closing(13)
+        periodic["sampled_value"][0]["context"] = "Sample.Periodic"
+        cp.on_meter_values(1, [periodic], transaction_id=tx)
+        aggregate = _closing(14)
+        del aggregate["sampled_value"][0]["context"]
+        cp.on_meter_values(1, [aggregate], transaction_id=tx)
+        if timeout:
+            raise TimeoutError
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == tx
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_boot_budget_preserves_end_marker(hass, timeout):
+    """A full telemetry buffer must not hide a matching end."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        group = _closing(14, voltage=True)
+        group["sampled_value"] = [
+            dict(group["sampled_value"][0], context="Sample.Periodic", value=str(n))
+            for n in range(64)
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        cp.on_meter_values(1, [_closing(14, voltage=True)], transaction_id=tx)
+        if timeout:
+            raise TimeoutError
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert not cp._active_tx.get(1)
+    assert cp._metrics[(1, "Voltage")].value == 231
+
+
+@pytest.mark.parametrize("case", ["voltage", "interleaved", "unmarked"])
+async def test_boot_requires_closing_energy(hass, case):
+    """Neither unrelated telemetry nor a delayed phase replaces a valid end."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(12)], transaction_id=tx)
+        if case == "voltage":
+            group = _closing(14, "5000")
+            del group["sampled_value"][0]["context"]
+            group["sampled_value"].extend(_closing(14, voltage=True)["sampled_value"])
+            cp.on_meter_values(1, [group], transaction_id=tx)
+        else:
+            for phase in ("L2", None, "L1"):
+                group = _closing(13 if phase else 14, "2000")
+                if phase:
+                    group["sampled_value"][0]["phase"] = phase
+                elif case == "unmarked":
+                    del group["sampled_value"][0]["context"]
+                else:
+                    group["sampled_value"][0]["context"] = "Sample.Periodic"
+                cp.on_meter_values(1, [group], transaction_id=tx)
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = reply
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert not cp._active_tx.get(1)
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "expected"), [("5000", "Wh", 5), ("6", "kWh", 6), ("3", "kWh", 4)]
+)
+async def test_full_boot_buffer_energy_priority(hass, value, unit, expected):
+    """The parser's best register must survive a full timestamp group."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        group = _closing(14)
+        voltage = _closing(14, voltage=True)["sampled_value"][0]
+        group["sampled_value"].extend(dict(voltage, value=str(n)) for n in range(63))
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        later = _closing(14, value)
+        later["sampled_value"][0]["unit"] = unit
+        cp.on_meter_values(1, [later], transaction_id=tx)
+        return SimpleNamespace(status="Accepted")
+
+    cp.call = reply
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == expected
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_reset_voltage_does_not_confirm_unmarked_total(hass, timeout):
+    """Separate voltage and unmarked energy cannot replace a known end."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+
+    async def reply(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13)], transaction_id=tx)
+        total = _closing(14, "5000")
+        del total["sampled_value"][0]["context"]
+        cp.on_meter_values(1, [total], transaction_id=tx)
+        cp.on_meter_values(1, [_closing(14, voltage=True)], transaction_id=tx)
+        if timeout:
+            raise TimeoutError
+        return SimpleNamespace(status="Rejected")
+
+    cp.call = reply
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+    else:
+        assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert cp._metrics[(1, "Voltage")].value == 231
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_previous_failure_waits_for_trigger_outcome(hass, accepted):
+    """Only a confirmed requested boot may carry failures to another generation."""
+    cp, tx = await _stopped_session(hass)
+    cp.post_connect_success = True
+    cp.notify_ha = AsyncMock()
+    process = cp.process_measurands
+
+    def fail(*args):
+        raise RuntimeError("unavailable")
+
+    async def first(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_closing(13)], transaction_id=tx)
+        cp.process_measurands = fail
+        return SimpleNamespace(status="Rejected")
+
+    async def second(request):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        assert 1 in cp._failed_boot_samples
+        return SimpleNamespace(status="Accepted" if accepted else "Rejected")
+
+    cp.call = first
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    cp.call = second
+    assert await cp.trigger_boot_notification() == accepted
+    assert (1 in cp._failed_boot_samples) == accepted
+    cp.process_measurands = process
+    cp.on_meter_values(1, [_closing(16, voltage=True)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == (4 if accepted else 1)
