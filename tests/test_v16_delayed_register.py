@@ -1427,3 +1427,5 @@ async def test_boot_selected_clock_position(hass, deferred, order, expected):
         report()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == pytest.approx(100.2 if order == "last" else 101)

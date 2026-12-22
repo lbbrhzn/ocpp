@@ -50,6 +50,7 @@ from ocpp.v16.enums import (
 )
 
 from .chargepoint import (
+    SESSION_ENERGY_DETECT_TOLERANCE,
     OcppVersion,
     MeasurandValue,
     SetVariableResult,
@@ -182,6 +183,8 @@ class _BootMeter:
     register: _Register | None = None
     minimum: Decimal | None = None
     latest_energy: Decimal | None = None
+    latest_location: str = "Outlet"
+    lifetime: tuple[Decimal, str] | None = None
     reset_mode: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
@@ -1015,14 +1018,25 @@ class ChargePoint(cp):
                 meter.reset_mode = self._can_reset_energy_mode(port)
                 meter.minimum = None
                 meter.latest_energy = None
+                meter.lifetime = None
 
         # The last accepted energy need not be the periodic watermark.
         # Clock samples can precede the first periodic total or follow the last.
         evidence = self._boot_energy_evidence(selected)
         if evidence is not None:
+            evidence, meter.latest_location = evidence
             meter.latest_energy = evidence
             if meter.minimum is None or evidence < meter.minimum:
                 meter.minimum = evidence
+            # Preserve the last lifetime reading before the first low sample
+            # establishes direct reporting. Keep memory bounded per connector.
+            start = self._metrics[(port, csess.meter_start)].value
+            if (
+                start is not None
+                and float(meter.minimum)
+                >= float(start) - SESSION_ENERGY_DETECT_TOLERANCE
+            ):
+                meter.lifetime = (evidence, meter.latest_location)
 
     @classmethod
     def _boot_energy_evidence(cls, samples):
@@ -1058,7 +1072,7 @@ class ChargePoint(cp):
             or any(v.phase and v.phase != phase for v in bucket)
         ):
             return None
-        return values[index]
+        return values[index], bucket[index].location or "Outlet"
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""
@@ -1087,9 +1101,11 @@ class ChargePoint(cp):
             self._clear_register_phases(port)
             # Replay the minimum first to detect direct reporting even when
             # the last reading has already crossed the meter start.
-            totals = [meter.latest_energy]
+            totals = [(meter.latest_energy, meter.latest_location)]
             if meter.minimum is not None and meter.minimum < meter.latest_energy:
-                totals.insert(0, meter.minimum)
+                totals.insert(0, (meter.minimum, meter.latest_location))
+            if meter.lifetime and meter.lifetime != totals[0]:
+                totals.insert(0, meter.lifetime)
             groups = [
                 [
                     MeasurandValue(
@@ -1098,10 +1114,10 @@ class ChargePoint(cp):
                         None,
                         "kWh",
                         "Sample.Periodic",
-                        register.location if register else "Outlet",
+                        location,
                     )
                 ]
-                for value in totals
+                for value, location in totals
             ]
             self.process_measurands(groups, True, port)
             self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(meter.phases)
