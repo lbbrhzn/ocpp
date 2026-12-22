@@ -629,6 +629,9 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     await entity.async_set_native_value(10)
     assert entity.native_value == 10
+    assert (
+        hass.states.get(entity.entity_id).attributes["profile_purpose"] == "TxProfile"
+    )
     profile = sent[-1].cs_charging_profiles
     assert sent[-1].connector_id == 1
     assert profile["chargingProfileId"] == 3001
@@ -992,6 +995,7 @@ async def test_default_profile_session_entity_waits_for_the_evse_mapping_on_201(
     [
         ({"profile_purpose": "TxDefaultProfile"}, 12),
         ({"transaction_id": "55", "profile_id": 3001}, None),
+        ({"profile_purpose": "TxProfile", "transaction_id": "55"}, None),
         ({}, None),
     ],
 )
