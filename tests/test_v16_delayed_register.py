@@ -1389,3 +1389,41 @@ async def test_boot_clock_evidence(hass, deferred, other, expected, phase, clock
         report()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    "order,expected", [("first", 100.2), ("last", 0.98), ("only", 0.98)]
+)
+async def test_boot_selected_clock_position(hass, deferred, order, expected):
+    """Keep clock evidence separate from the periodic ordering watermark."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        if order == "last":
+            cp.on_meter_values(1, [_reading(2, 100.2)], transaction_id=tx)
+        cp.on_meter_values(
+            1, [_reading(3, 0.98, context="Sample.Clock")], transaction_id=tx
+        )
+        if order == "first":
+            cp.on_meter_values(1, [_reading(4, 100.2)], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    if deferred:
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)

@@ -181,6 +181,7 @@ class _BootMeter:
 
     register: _Register | None = None
     minimum: Decimal | None = None
+    latest_energy: Decimal | None = None
     reset_mode: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
@@ -1012,19 +1013,16 @@ class ChargePoint(cp):
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
                 meter.reset_mode = self._can_reset_energy_mode(port)
-            if (
-                prior is None
-                or prior.location != meter.register.location
-                or meter.minimum is None
-            ):
-                meter.minimum = meter.register.highest
-            else:
-                meter.minimum = min(meter.minimum, meter.register.highest)
-            # A clock sample may be accepted for energy even when the clock
-            # is recovering and does not yet establish session activity.
-            evidence = self._boot_energy_evidence(selected)
-            if evidence is not None:
-                meter.minimum = min(meter.minimum, evidence)
+                meter.minimum = None
+                meter.latest_energy = None
+
+        # The last accepted energy need not be the periodic watermark.
+        # Clock samples can precede the first periodic total or follow the last.
+        evidence = self._boot_energy_evidence(selected)
+        if evidence is not None:
+            meter.latest_energy = evidence
+            if meter.minimum is None or evidence < meter.minimum:
+                meter.minimum = evidence
 
     @classmethod
     def _boot_energy_evidence(cls, samples):
@@ -1080,18 +1078,17 @@ class ChargePoint(cp):
                     self._resolve_indeterminate(port, running=True)
                 if port not in self._tx_indeterminate:
                     self._update_session_time(port, self._active_tx[port])
-            if register is None:
+            if register is not None:
+                self._last_register[port] = register
+            if meter.latest_energy is None:
                 continue
-            # The retained clock may never have seen the inlet reading.
-            # Detect the outlet's mode again before replaying its minimum.
             if meter.reset_mode:
                 self._reset_energy_mode(port)
             self._clear_register_phases(port)
-            self._last_register[port] = register
-            # A total below meterStart establishes session reporting even
-            # when the last value has already crossed the starting register.
-            totals = [register.highest]
-            if meter.minimum is not None and meter.minimum < register.highest:
+            # Replay the minimum first to detect direct reporting even when
+            # the last reading has already crossed the meter start.
+            totals = [meter.latest_energy]
+            if meter.minimum is not None and meter.minimum < meter.latest_energy:
                 totals.insert(0, meter.minimum)
             groups = [
                 [
@@ -1101,7 +1098,7 @@ class ChargePoint(cp):
                         None,
                         "kWh",
                         "Sample.Periodic",
-                        register.location,
+                        register.location if register else "Outlet",
                     )
                 ]
                 for value in totals
