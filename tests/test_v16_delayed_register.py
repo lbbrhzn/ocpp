@@ -1432,7 +1432,8 @@ async def test_boot_selected_clock_position(hass, deferred, order, expected):
 
 
 @pytest.mark.parametrize("ports", [(1, 2), (2, 1)])
-async def test_boot_replay_follows_arrival(hass, ports):
+@pytest.mark.parametrize("later", [False, True])
+async def test_boot_replay_follows_arrival(hass, ports, later):
     """Do not apply another port's later mode switch to an earlier total."""
     cp = _mk_cp(hass, connectors=2)
     await _settle(hass, cp)
@@ -1449,6 +1450,8 @@ async def test_boot_replay_follows_arrival(hass, ports):
         cp.on_meter_values(
             1, [_reading(3, 0.5, context="Sample.Clock")], transaction_id=tx[1]
         )
+        if later:
+            cp.on_meter_values(2, [_reading(4, 100.3)], transaction_id=tx[2])
         cp._response_queue.put_nowait(
             CallResult(json.loads(message)[1], {"status": "Rejected"})
         )
@@ -1457,4 +1460,8 @@ async def test_boot_replay_follows_arrival(hass, ports):
     assert not await cp.trigger_boot_notification()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.5)
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
+    register = cp._metrics[(2, "Energy.Active.Import.Register")]
+    assert register.value == pytest.approx(100.2)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
+        100.3 if later else 0.2
+    )

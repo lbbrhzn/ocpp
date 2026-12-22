@@ -1016,7 +1016,8 @@ class ChargePoint(cp):
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
                 meter.reset_mode = self._can_reset_energy_mode(port)
-                meter.first_direct = meter.latest = meter.lifetime = None
+                if meter.reset_mode:
+                    meter.first_direct = meter.latest = meter.lifetime = None
 
         # A clock sample may establish direct reporting before or after a
         # periodic total. Preserve its order relative to other connectors.
@@ -1032,7 +1033,9 @@ class ChargePoint(cp):
                 and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
                 meter.first_direct = meter.latest
-            else:
+            elif not any(m.first_direct for m in self._boot_registers.values()):
+                # A peer's low reading switches this charger's shared mode.
+                # Preserve the last total before that switch on every port.
                 meter.lifetime = meter.latest
 
     @classmethod
