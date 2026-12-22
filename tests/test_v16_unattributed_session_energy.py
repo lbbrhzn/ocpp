@@ -39,6 +39,19 @@ def _untagged(value: str, context: str = "Sample.Clock") -> dict:
     return values
 
 
+def _with_clock_total(values: dict, total_wh: str) -> dict:
+    """Add a clock-aligned total to the sample's group, after its own value."""
+    values["meter_value"][0]["sampled_value"].append(
+        {
+            "measurand": "Energy.Active.Import.Register",
+            "context": "Sample.Clock",
+            "unit": "Wh",
+            "value": total_wh,
+        }
+    )
+    return values
+
+
 def _register(cp):
     return cp._metrics[(1, DEFAULT_MEASURAND)].value
 
@@ -187,3 +200,45 @@ async def test_session_energy_below_the_meter_start_is_kept_out_after_a_restart(
     cp.on_meter_values(**_meter_values(4241, value="1500"))
     assert not cp._charger_reports_session_energy
     assert _register(cp) is None
+
+
+async def test_a_clock_total_beside_unattributed_session_energy_is_taken(
+    hass,
+    abb,
+    frozen_time,  # noqa: F811
+):
+    """The session value is not the total, and the clock total in its group is."""
+    abb.on_start_transaction(1, "tag", 0)
+    abb.on_meter_values(
+        **_with_clock_total(_untagged("1500", "Sample.Periodic"), "7959700")
+    )
+    assert _register(abb) == pytest.approx(7959.7)
+
+
+async def test_a_clock_total_beside_session_energy_is_taken_after_a_restart(
+    hass,
+    hass_storage,
+    frozen_time,  # noqa: F811
+):
+    """Before the mode is detected again, a lifetime meter start tells the two apart."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 2959.9}
+            },
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass.states.async_set("sensor.test_cpid_energy_active_import_register", "2963.801")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(
+        **_with_clock_total(_untagged("1500", "Sample.Periodic"), "2964000")
+    )
+    assert _register(cp) == pytest.approx(2964.0)

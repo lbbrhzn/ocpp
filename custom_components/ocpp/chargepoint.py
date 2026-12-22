@@ -1763,6 +1763,35 @@ class ChargePoint(cp):
                     continue
                 if kwh < 0.0 or kwh != kwh:
                     continue
+                # A charger that reports session energy in this measurand can
+                # also send it in a sample that is not attributed to the
+                # running transaction: one tagged with an id that is no longer
+                # the connector's (two StartTransactions seconds apart), or one
+                # with no id at all (#2233). Below the lifetime total it can
+                # only be session energy. Writing it would make the
+                # total_increasing sensor drop and climb back, and statistics
+                # count the whole lifetime total again on the way up. Such
+                # chargers send the lifetime total clock-aligned, so a
+                # Sample.Clock reading is always a candidate. Session energy is
+                # none, so a clock-aligned total beside it is still taken.
+                if sv.phase is None and self._unattributed_session_energy(
+                    connector_id,
+                    kwh,
+                    HA_ENERGY_UNIT,
+                    ctx,
+                    is_transaction=is_transaction,
+                    in_session=in_session,
+                ):
+                    _LOGGER.debug(
+                        "%s[%s]: Energy.Active.Import.Register sample %s kWh "
+                        "during a transaction it is not attributed to is below "
+                        "the lifetime total. Treating it as session energy and "
+                        "not as the lifetime total.",
+                        self.id,
+                        connector_id,
+                        kwh,
+                    )
+                    continue
                 pr = 0
                 if ctx == ReadingContext.transaction_end.value:
                     pr = 3
@@ -1830,22 +1859,9 @@ class ChargePoint(cp):
                 if phase is None:
                     is_eair = measurand == DEFAULT_MEASURAND
 
-                    # Determine if this is a single-connector charger (only if explicitly known)
-                    try:
-                        n_connectors = int(getattr(self, "num_connectors", 1) or 1)
-                    except Exception:
-                        n_connectors = 1
-
-                    single = n_connectors == 1
-
                     # Choose target connector id
                     if is_eair:
-                        if connector_id and connector_id > 0:
-                            # Always honor a positive connector_id for EAIR, even without txId
-                            target_cid = connector_id
-                        else:
-                            # connector_id == 0 or missing → map based on topology
-                            target_cid = 1 if single else 0
+                        target_cid = self._eair_target_connector(connector_id)
                     else:
                         target_cid = connector_id
 
@@ -1885,42 +1901,6 @@ class ChargePoint(cp):
                                 ms_metric.unit,
                             )
                             self._charger_reports_session_energy = True
-
-                    # A charger that reports session energy in this measurand can
-                    # also send it in a sample that is not attributed to the
-                    # running transaction: one tagged with an id that is no longer
-                    # the connector's (two StartTransactions seconds apart), or
-                    # one with no id at all (#2233). Below the lifetime total it
-                    # can only be session energy. Writing it would make the
-                    # total_increasing sensor drop and climb back, and statistics
-                    # count the whole lifetime total again on the way up. Such
-                    # chargers send the lifetime total clock-aligned, so a
-                    # Sample.Clock reading is always taken as the total. A reading
-                    # below its transaction's lifetime meter start is session
-                    # energy too, before the mode is detected again after a
-                    # restart.
-                    if (
-                        is_eair
-                        and not is_transaction
-                        and in_session
-                        and context != ReadingContext.sample_clock.value
-                        and (
-                            self._charger_reports_session_energy
-                            or self._below_meter_start(target_cid, value, unit)
-                        )
-                        and self._below_lifetime_register(target_cid, value, unit)
-                    ):
-                        _LOGGER.debug(
-                            "%s[%s]: Energy.Active.Import.Register sample %s %s "
-                            "during a transaction it is not attributed to is below "
-                            "the lifetime total. Treating it as session energy and "
-                            "not as the lifetime total.",
-                            self.id,
-                            target_cid,
-                            value,
-                            unit,
-                        )
-                        continue
 
                     # Determine whether to skip writing EAIR to the main metric:
                     # - Skip only if this is an EAIR reading,
@@ -1993,6 +1973,50 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
+
+    def _unattributed_session_energy(
+        self,
+        connector_id: int,
+        value: float,
+        unit: str | None,
+        context: str,
+        *,
+        is_transaction: bool,
+        in_session: bool,
+    ) -> bool:
+        """Return True if an energy register reading is session energy, not a total.
+
+        The reading is in a session but not attributed to its transaction, is
+        not clock-aligned, and is below the lifetime total, on a charger that
+        reports session energy: detected, about to be from a meter start of 0,
+        or shown by a reading below a lifetime meter start.
+        """
+        if is_transaction or not in_session:
+            return False
+        if context == ReadingContext.sample_clock.value:
+            return False
+        target_cid = self._eair_target_connector(connector_id)
+        session_mode = (
+            self._charger_reports_session_energy
+            or self._metrics[(connector_id, csess.meter_start)].value == 0
+            or self._below_meter_start(target_cid, value, unit)
+        )
+        return session_mode and self._below_lifetime_register(target_cid, value, unit)
+
+    def _eair_target_connector(self, connector_id: int) -> int:
+        """Return the connector an unphased energy register reading is filed under.
+
+        A positive connector id is always honoured, even without a transaction
+        id. Connector 0 or none maps by topology: connector 1 on a charger
+        known to have a single connector, else the main meter.
+        """
+        if connector_id and connector_id > 0:
+            return connector_id
+        try:
+            n_connectors = int(getattr(self, "num_connectors", 1) or 1)
+        except Exception:
+            n_connectors = 1
+        return 1 if n_connectors == 1 else 0
 
     def _below_meter_start(
         self, connector_id: int, value: float, unit: str | None
