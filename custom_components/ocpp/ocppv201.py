@@ -135,6 +135,7 @@ class ChargePoint(cp):
         )
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
+        self._direct_energy_ports: set[int] = set()
         self._global_to_evse: dict[int, tuple[int, int]] = {}
         self._evse_to_global: dict[tuple[int, int], int] = {}
         self._pending_status_notifications: list[tuple[str, str, int, int]] = []
@@ -1675,29 +1676,88 @@ class ChargePoint(cp):
                 )
             converted_values.append(measurands)
 
-        if applies_to_current_transaction and (
-            (tx_event_type == TransactionEventEnumType.started.value)
-            or (
-                (tx_event_type == TransactionEventEnumType.updated.value)
-                and (self._metrics[(global_idx, csess.meter_start)].value is None)
-            )
+        start = self._metrics[(global_idx, csess.meter_start)]
+        if tx_event_type == TransactionEventEnumType.started.value:
+            self._multiphase_locations.pop(global_idx, None)
+            self._direct_energy_ports.discard(global_idx)
+            # Partial phase evidence must not inherit a previous session.
+            start.value = None
+            self._metrics[(global_idx, csess.session_energy)].value = None
+        if start.value is None and tx_event_type in (
+            TransactionEventEnumType.started.value,
+            TransactionEventEnumType.updated.value,
         ):
-            energy_measurand = MeasurandEnumType.energy_active_import_register.value
-            for meter_value in converted_values:
-                for measurand_item in meter_value:
-                    if measurand_item.measurand == energy_measurand:
-                        energy_value = cp.get_energy_kwh(measurand_item)
-                        energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].value = energy_value
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].unit = energy_unit
+            locations = self._multiphase_locations.setdefault(global_idx, set())
+            locations.update(
+                item.location or "Outlet"
+                for bucket in converted_values
+                for item in bucket
+                if item.measurand
+                == MeasurandEnumType.energy_active_import_register.value
+                and item.phase in ("L2", "L3", "L2-N", "L3-N")
+                and isinstance(item.location or "Outlet", str)
+            )
+            candidates = [
+                (position, item)
+                for position, bucket in enumerate(converted_values)
+                for item in self._import_register_totals(
+                    bucket, baseline=True, multiphase=locations
+                )
+            ]
+            index = self._best_energy_index(
+                [item for _, item in candidates], baseline=True
+            )
+            if index is not None:
+                origin, initial = candidates[index]
+                start.value = cp.get_energy_kwh(initial)
+                start.unit = HA_ENERGY_UNIT
+                if initial.context != ReadingContextEnumType.sample_clock.value:
+                    # An aligned reading in the same event can predate the start.
+                    for position, bucket in enumerate(converted_values):
+                        try:
+                            delta = datetime.fromisoformat(
+                                meter_values[position]["timestamp"]
+                            ) - datetime.fromisoformat(
+                                meter_values[origin]["timestamp"]
+                            )
+                        except (KeyError, ValueError, TypeError):
+                            delta = None
+                        if delta is not None and delta.total_seconds() > 0:
+                            continue
+                        clocks = [
+                            item
+                            for item in self._import_register_totals(bucket)
+                            if item.measurand
+                            == MeasurandEnumType.energy_active_import_register.value
+                            and item.context
+                            == ReadingContextEnumType.sample_clock.value
+                        ]
+                        if not clocks or (
+                            (delta is None or not delta)
+                            and any(
+                                cp.get_energy_kwh(item) >= start.value
+                                for item in clocks
+                            )
+                        ):
+                            continue
+                        bucket[:] = [
+                            item
+                            for item in bucket
+                            if not (
+                                item.measurand
+                                == MeasurandEnumType.energy_active_import_register.value
+                                and item.context
+                                == ReadingContextEnumType.sample_clock.value
+                            )
+                        ]
 
+        # Session detection belongs to the current transaction on this connector.
+        self._charger_reports_session_energy = global_idx in self._direct_energy_ports
         self.process_measurands(
             converted_values, applies_to_current_transaction, global_idx
         )
+        if self._charger_reports_session_energy:
+            self._direct_energy_ports.add(global_idx)
 
         if (
             applies_to_current_transaction

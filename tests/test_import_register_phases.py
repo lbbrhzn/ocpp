@@ -1,0 +1,398 @@
+"""Phase details and transaction energy must not replace the lifetime meter."""
+
+import pytest
+
+from custom_components.ocpp.enums import HAChargerSession as Session
+
+from .test_v16_transaction_identity import _mk_cp, _settle
+from .test_v201_connector_charge_state import _mk_cp as _mk_cp201
+
+REGISTER = "Energy.Active.Import.Register"
+
+
+def _sample(value, phase=None, **extra):
+    return {
+        "measurand": REGISTER,
+        "value": str(value),
+        "unit": "kWh",
+        "phase": phase,
+        **extra,
+    }
+
+
+def _report(cp, samples, tx=None, port=1):
+    cp.on_meter_values(
+        port,
+        [{"timestamp": "2026-12-19T17:04:57Z", "sampled_value": samples}],
+        **({"transaction_id": tx} if tx else {}),
+    )
+
+
+@pytest.mark.parametrize("port", [0, 1])
+@pytest.mark.parametrize("phases", [("L2",), ("L1", "L2"), ("L2-N", "L3-N")])
+async def test_partial_energy_keeps_total(hass, port, phases):
+    """Individual phases remain visible without resetting the total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    _report(cp, [_sample(32000, p, unit="Wh") for p in phases], port=port)
+    await hass.async_block_till_done()
+    register = cp._metrics[(1, REGISTER)]
+    assert (register.value, register.unit) == (101, "kWh")
+    for phase in phases:
+        assert register.extra_attr[phase] == 32
+
+
+@pytest.mark.parametrize("phases", [("L1", "L2", "L3"), ("L1-N", "L2-N", "L3-N")])
+@pytest.mark.parametrize(
+    ("start", "reading", "expected", "energy"),
+    [(100000, 1, 101, 3), (100000, 35, 105, 5), (0, 1, 101, 3)],
+)
+async def test_transaction_phase_sum_uses_session_rules(
+    hass, phases, start, reading, expected, energy
+):
+    """Use normal session detection for a complete clock sample."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    tx = cp.on_start_transaction(1, "A", start).transaction_id
+    _report(
+        cp, [_sample(reading, phase, context="Sample.Clock") for phase in phases], tx
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == expected
+    assert cp._metrics[(1, Session.session_energy)].value == energy
+    _report(cp, [_sample(36, phase) for phase in phases])
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 108
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["context", "location", "duplicate", "begin", "explicit", "mixed_units", "default"],
+)
+async def test_energy_phase_group_boundaries(hass, case):
+    """Only combine comparable samples in one bucket."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    samples = [_sample(35, p) for p in ("L1", "L2", "L3")]
+    if case == "context":
+        samples[0]["context"] = "Sample.Clock"
+    elif case == "location":
+        samples[0]["location"] = "Inlet"
+    elif case == "duplicate":
+        samples.append(_sample(36, "L2"))
+    elif case == "begin":
+        for sample in samples:
+            sample["context"] = "Transaction.Begin"
+    elif case == "explicit":
+        samples.append(_sample(104))
+    elif case == "mixed_units":
+        samples[0].update(value="35000", unit="Wh")
+    else:
+        for sample in samples:
+            del sample["measurand"]
+    _report(cp, samples)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == {
+        "explicit": 104,
+        "mixed_units": 105,
+        "default": 105,
+    }.get(case, 101)
+
+
+async def test_v201_phase_baseline(hass):
+    """Use the whole EVSE register for both the baseline and its update."""
+    cp = _mk_cp201(hass)
+
+    def report(event, phases):
+        cp._set_meter_values(
+            event,
+            [
+                {
+                    "sampled_value": [
+                        {
+                            "value": value,
+                            "phase": phase,
+                            "unit_of_measure": {"unit": "Wh", "multiplier": 3},
+                        }
+                        for phase, value in phases.items()
+                    ]
+                }
+            ],
+            1,
+            1,
+        )
+
+    report("Started", {"L1": 30, "L2": 32, "L3": 38})
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    report("Updated", {"L2": 33})
+    assert cp._metrics[(1, REGISTER)].value == 100
+    report("Updated", {"L1": 31, "L2": 33, "L3": 39})
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("context", ["Transaction.Begin", "Sample.Periodic"])
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_v201_phase_context_order(hass, context, reverse):
+    """The first session baseline must not depend on sample order."""
+    cp = _mk_cp201(hass)
+    samples = [
+        {
+            "phase": phase,
+            "context": kind,
+            "value": value,
+            "unit_of_measure": {"unit": "kWh"},
+        }
+        for kind, values in ((context, (30, 32, 38)), ("Sample.Clock", (30, 32, 37)))
+        for phase, value in zip(("L1", "L2", "L3"), values, strict=True)
+    ]
+    if reverse:
+        samples.reverse()
+    cp._set_meter_values("Started", [{"sampled_value": samples}], 1, 1)
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    cp._set_meter_values("Updated", [{"sampled_value": [{"value": 103000}]}], 1, 1)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+async def test_v201_partial_register_discovery(hass):
+    """A phase detail still identifies the measurand that was received."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started", [{"sampled_value": [{"phase": "L2", "value": 32000}]}], 1, 1
+    )
+    assert REGISTER in cp._received_measurands
+    assert cp._metrics[(1, Session.meter_start)].value is None
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("bad", ["", "NaN", "-1", "inf"])
+async def test_invalid_phase_does_not_create_partial_total(hass, bad):
+    """Invalid phase data cannot turn a partial sum into session energy."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    _report(cp, [_sample(35, "L1"), _sample(35, "L2"), _sample(bad, "L3")], tx)
+    assert cp._metrics[(1, REGISTER)].value == 101
+    _report(cp, [_sample(102)], tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_v201_begin_precedes_aligned_history(hass, reverse):
+    """Transaction.Begin takes priority even when the clock sample arrives first."""
+    cp = _mk_cp201(hass)
+    groups = [
+        {
+            "sampled_value": [
+                {"phase": p, "value": kwh * 1000, "context": ctx}
+                for p in ("L1", "L2", "L3")
+            ]
+        }
+        for ctx, kwh in (("Sample.Clock", 33), ("Transaction.Begin", 34))
+    ]
+    if reverse:
+        groups.reverse()
+    cp._set_meter_values("Started", groups, 1, 1)
+    cp._set_meter_values("Updated", [{"sampled_value": [{"value": 105000}]}], 1, 1)
+    assert cp._metrics[(1, Session.meter_start)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_prefer_outlet_phase_total(hass, reverse):
+    """The outlet carries the vehicle energy regardless of sample order."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    samples = [
+        _sample(value, phase, location=location)
+        for location, value in (("Inlet", 36), ("Outlet", 35))
+        for phase in ("L1", "L2", "L3")
+    ]
+    if reverse:
+        samples.reverse()
+    _report(cp, samples)
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, REGISTER)].extra_attr["L1"] == 35
+    await hass.async_block_till_done()
+
+
+async def test_v201_new_partial_session(hass):
+    """Wait for a complete baseline when a new session opens with a detail."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [{"sampled_value": [{"value": 102000}]}], 1, 1)
+    cp._set_meter_values("Ended", [{"sampled_value": [{"value": 104000}]}], 1, 1)
+    cp._set_meter_values(
+        "Started", [{"sampled_value": [{"value": 34000, "phase": "L2"}]}], 1, 1
+    )
+    assert cp._metrics[(1, Session.meter_start)].value is None
+    cp._set_meter_values("Updated", [{"sampled_value": [{"value": 111000}]}], 1, 1)
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    await hass.async_block_till_done()
+
+
+async def test_v201_clock_total_above_start(hass):
+    """Compare the aligned sum with the baseline, never each individual phase."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [
+            {"sampled_value": [{"value": 102000, "context": "Transaction.Begin"}]},
+            {
+                "sampled_value": [
+                    {"value": 35000, "phase": p, "context": "Sample.Clock"}
+                    for p in ("L1", "L2", "L3")
+                ]
+            },
+        ],
+        1,
+        1,
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+async def test_v201_first_periodic_baseline(hass):
+    """Later periodic totals in one event represent energy already delivered."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [
+            {
+                "sampled_value": [
+                    {"value": value, "phase": p} for p in ("L1", "L2", "L3")
+                ]
+            }
+            for value in (34000, 35000)
+        ],
+        1,
+        1,
+    )
+    assert cp._metrics[(1, Session.meter_start)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("case", ["aligned", "isolated", "inlet", "single"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_v201_phase_evidence(hass, case, reverse):
+    """Use a stable outlet baseline across different shapes of meter evidence."""
+    cp = _mk_cp201(hass)
+
+    def phases(value):
+        return [{"phase": p, "value": value} for p in ("L1", "L2", "L3")]
+
+    samples = phases(34000)
+    groups = [{"sampled_value": samples}]
+    if case == "aligned":
+        groups.append({"sampled_value": [{"value": 99000, "context": "Sample.Clock"}]})
+    elif case == "inlet":
+        samples.append({"value": 108000, "location": "Inlet"})
+    elif case == "single":
+        samples[:] = [
+            {"phase": "L1", "value": 102000, "context": "Transaction.Begin"},
+            {"phase": "L1", "value": 105000},
+        ]
+    if reverse:
+        groups.reverse()
+        samples.reverse()
+    cp._set_meter_values("Started", groups, 1, 1)
+    if case == "isolated":
+        cp._set_meter_values(
+            "Updated", [{"sampled_value": [{"phase": "L1", "value": 35000}]}], 1, 1
+        )
+    if case != "single":
+        cp._set_meter_values("Updated", [{"sampled_value": phases(35000)}], 1, 1)
+    assert cp._metrics[(1, Session.meter_start)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()
+
+
+async def test_empty_phases_cannot_promote_l1(hass):
+    """Invalid phase values still indicate a multiphase meter."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    _report(cp, [_sample(35, "L1"), _sample("", "L2"), _sample("", "L3")])
+    assert cp._metrics[(1, REGISTER)].value == 101
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_v201_full_event_phase_evidence(hass, reverse):
+    """A later full group disambiguates the initial L1 sample."""
+    cp = _mk_cp201(hass)
+    groups = [
+        {
+            "sampled_value": [
+                {"phase": "L1", "context": "Transaction.Begin", "value": 34000}
+            ]
+        },
+        {"sampled_value": [{"phase": p, "value": 35000} for p in ("L1", "L2", "L3")]},
+    ]
+    if reverse:
+        groups.reverse()
+    cp._set_meter_values("Started", groups, 1, 1)
+    assert cp._metrics[(1, Session.meter_start)].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 0
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("second", [1, 3])
+async def test_v201_clock_timestamp(hass, second):
+    """Only clock samples predating the start are historical."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [
+            {
+                "timestamp": "2026-01-01T10:00:02Z",
+                "sampled_value": [{"context": "Transaction.Begin", "value": 100000}],
+            },
+            {
+                "timestamp": f"2026-01-01T10:00:0{second}Z",
+                "sampled_value": [
+                    {"phase": p, "context": "Sample.Clock", "value": 1000}
+                    for p in ("L1", "L2", "L3")
+                ],
+            },
+        ],
+        1,
+        1,
+    )
+    if second == 3:
+        assert cp._metrics[(1, Session.session_energy)].value == 3
+    cp._set_meter_values(
+        "Updated",
+        [{"sampled_value": [{"value": 104000 if second == 1 else 3000}]}],
+        1,
+        1,
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == (4 if second == 1 else 3)
+    await hass.async_block_till_done()
+
+
+async def test_v201_session_mode_is_local(hass):
+    """Direct session energy on one EVSE leaves its neighbor unchanged."""
+    cp = _mk_cp201(hass)
+    cp._evse_to_global = {(1, 1): 1, (2, 1): 2}
+    for port in (1, 2):
+        cp._set_meter_values(
+            "Started", [{"sampled_value": [{"value": 100000 * port}]}], port, 1
+        )
+    cp._set_meter_values(
+        "Updated",
+        [{"sampled_value": [{"phase": p, "value": 1000} for p in ("L1", "L2", "L3")]}],
+        1,
+        1,
+    )
+    cp._set_meter_values("Updated", [{"sampled_value": [{"value": 202000}]}], 2, 1)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(2, Session.session_energy)].value == 2
+    await hass.async_block_till_done()

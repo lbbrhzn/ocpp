@@ -2177,7 +2177,10 @@ async def test_boot_deferred_phase_units(hass, reply, direct):
     assert (
         register.extra_attr["L1"] == register.extra_attr["L3"] == (33 if direct else 36)
     )
-    assert register.value == ((105 if reply == "Rejected" else 99) if direct else 108)
+    # The 99 kWh sum is below meterStart and belongs to the session.
+    assert register.value == (105 if direct else 108)
+    if direct:
+        assert cp._metrics[(1, Session.session_energy)].value == 99
 
 
 @pytest.mark.parametrize("reply", ["Accepted", "Rejected"])

@@ -217,7 +217,6 @@ class ChargePoint(cp):
             central,
             charger,
         )
-        self._multiphase_locations: dict[int, set[str]] = {}
         self._last_register: dict[int, _Register] = {}
         self._pending_totals: dict[int, tuple[float, str | None, dict]] | None = None
         self._boot_registers: dict[int, _BootMeter] = {}
@@ -2925,11 +2924,16 @@ class ChargePoint(cp):
                 ):
                     measurand = DEFAULT_MEASURAND
                 value = sampled_value.get(om.value, None)
-                # Where an empty string is supplied convert to 0
+                # A malformed phase is missing evidence, not a zero reading.
                 try:
                     value = float(value)
                 except (ValueError, TypeError):
-                    value = 0.0
+                    if (
+                        measurand or DEFAULT_MEASURAND
+                    ) == DEFAULT_MEASURAND and sampled_value.get(om.phase):
+                        value = float("nan")
+                    else:
+                        value = 0.0
                 unit = sampled_value.get(om.unit, None)
                 phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)

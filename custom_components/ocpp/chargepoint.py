@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 import logging
-from math import sqrt
+from math import isfinite, sqrt
 import secrets
 import string
 import time
@@ -337,6 +337,7 @@ class ChargePoint(cp):
         self._charger_reports_session_energy = False
 
         # Connector-aware, but backwards compatible:
+        self._multiphase_locations: dict[int, set[str]] = {}
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
 
         # Init standard metrics for connector 0
@@ -1734,7 +1735,9 @@ class ChargePoint(cp):
         return measurand_value.value
 
     @staticmethod
-    def _best_energy_index(bucket: list[MeasurandValue]) -> int | None:
+    def _best_energy_index(
+        bucket: list[MeasurandValue], *, baseline=False
+    ) -> int | None:
         """Choose the same energy register for the baseline and live sensors."""
         # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
         best_eair_idx = None
@@ -1745,8 +1748,8 @@ class ChargePoint(cp):
             if meas != DEFAULT_MEASURAND:
                 continue
             ctx = sv.context or ReadingContext.sample_periodic.value
-            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
-            if ctx == ReadingContext.transaction_begin.value:
+            # Transaction.Begin is a baseline, never a live reading.
+            if not baseline and ctx == ReadingContext.transaction_begin.value:
                 continue
             try:
                 kwh = float(
@@ -1766,14 +1769,16 @@ class ChargePoint(cp):
             if kwh < 0.0 or kwh != kwh:
                 continue
             pr = 0
-            if ctx == ReadingContext.transaction_end.value:
+            if ctx == ReadingContext.transaction_begin.value:
+                pr = 4
+            elif ctx == ReadingContext.transaction_end.value:
                 pr = 3
             elif ctx == ReadingContext.sample_periodic.value:
                 pr = 2
             elif ctx == ReadingContext.sample_clock.value:
                 pr = 1
             if (pr > best_pr) or (
-                pr == best_pr and (best_val is None or kwh > best_val)
+                not baseline and pr == best_pr and (best_val is None or kwh > best_val)
             ):
                 best_pr = pr
                 best_val = kwh
@@ -1786,6 +1791,100 @@ class ChargePoint(cp):
         metric.value = value
         metric.unit = unit
         metric.extra_attr.update(attributes)
+
+    @classmethod
+    def _import_register_totals(
+        cls, bucket, *, details=None, baseline=False, multiphase=None
+    ):
+        """Keep phase detail but route complete imports through session detection."""
+        phased = [
+            item
+            for item in bucket
+            if (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND and item.phase
+        ]
+        if not phased:
+            return bucket
+
+        remaining = [
+            item
+            for item in bucket
+            if not (
+                (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and item.phase
+            )
+        ]
+        groups = defaultdict(dict)
+        for item in phased:
+            context = item.context or ReadingContext.sample_periodic.value
+            if not baseline and context == ReadingContext.transaction_begin.value:
+                continue
+            if item.unit not in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT):
+                continue
+            if (
+                item.phase not in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N")
+                or not isinstance(context, str)
+                or not isinstance(item.location or "Outlet", str)
+            ):
+                continue
+            value = cls.get_energy_kwh(item)
+            if not isfinite(value) or value < 0:
+                continue
+            phases = groups[(item.location or "Outlet", context)]
+            # Ambiguous duplicates cannot establish a total.
+            phases[item.phase] = value if item.phase not in phases else None
+
+        if multiphase is None:
+            multiphase = set()
+        for (location, _), group in groups.items():
+            if group.keys() & {"L2", "L3", "L2-N", "L3-N"}:
+                multiphase.add(location)
+
+        # An explicit total takes precedence over a derived one for that context.
+        for location, context in sorted(groups, key=lambda group: group[0] != "Outlet"):
+            phases = groups[location, context]
+            valid = {
+                phase: value for phase, value in phases.items() if value is not None
+            }
+            if details is not None:
+                details[(location, context)] = valid
+            if len(valid) != len(phases) or any(
+                (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and (len(phases) == 1 or (item.location or "Outlet") == location)
+                and (item.context or ReadingContext.sample_periodic.value) == context
+                for item in remaining
+            ):
+                continue
+            if phases.keys() in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}) or (
+                phases.keys() in ({"L1"}, {"L1-N"})
+                and location not in multiphase
+                and all(item.phase in ("L1", "L1-N") for item in phased)
+            ):
+                remaining.append(
+                    MeasurandValue(
+                        DEFAULT_MEASURAND,
+                        sum(valid.values()),
+                        None,
+                        HA_ENERGY_UNIT,
+                        context,
+                        location,
+                    )
+                )
+        outlets = {
+            item.context or ReadingContext.sample_periodic.value
+            for item in remaining
+            if (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and (item.location or "Outlet") == "Outlet"
+            and isinstance(item.context or ReadingContext.sample_periodic.value, str)
+        }
+        remaining = [
+            item
+            for item in remaining
+            if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (item.location or "Outlet") == "Outlet"
+            or not isinstance(item.context or ReadingContext.sample_periodic.value, str)
+            or (item.context or ReadingContext.sample_periodic.value) not in outlets
+        ]
+        return remaining
 
     def process_measurands(
         self,
@@ -1809,16 +1908,31 @@ class ChargePoint(cp):
             }
         )
         for bucket in meter_values:
+            details = {}
+            port = connector_id or (
+                1 if (getattr(self, "num_connectors", 1) or 1) == 1 else 0
+            )
+            bucket = self._import_register_totals(
+                bucket,
+                details=details,
+                multiphase=self._multiphase_locations.setdefault(port, set()),
+            )
             best_eair_idx = self._best_energy_index(bucket)
+            if details:
+                if best_eair_idx is not None:
+                    chosen = bucket[best_eair_idx]
+                    key = (
+                        chosen.location or "Outlet",
+                        chosen.context or "Sample.Periodic",
+                    )
+                else:
+                    key = next(iter(details))
+                attributes = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
+                if details.get(key):
+                    attributes.update(details[key])
+                    attributes[om.unit] = HA_ENERGY_UNIT
 
             unprocessed: list[MeasurandValue] = []
-
-            # Pre-scan: Count how many distinct phases are reported for the main energy register
-            eair_phases = set()
-            for v in bucket:
-                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
-                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
-                    eair_phases.add(v.phase)
 
             for idx, sampled_value in enumerate(bucket):
                 measurand = sampled_value.measurand
@@ -1827,16 +1941,6 @@ class ChargePoint(cp):
                 phase = sampled_value.phase
                 location = sampled_value.location
                 context = sampled_value.context or ReadingContext.sample_periodic.value
-
-                # Strip the phase tag ONLY if a single-phase charger sends an isolated L1 or L1-N energy reading.
-                # If multiple phases exist (e.g., L1, L2), leave them intact so process_phases() can sum them.
-                normalized_measurand = measurand or DEFAULT_MEASURAND
-                if (
-                    normalized_measurand == DEFAULT_MEASURAND
-                    and phase in (Phase.l1.value, Phase.l1_n.value)
-                    and len(eair_phases) == 1
-                ):
-                    phase = None
 
                 # Backwards compatibility
                 if sampled_value.measurand is None:
@@ -1937,6 +2041,10 @@ class ChargePoint(cp):
 
                     if not skip_eair:
                         attributes = {om.context: context}
+                        if is_eair:
+                            attributes.update(
+                                details.get((location or "Outlet", context), {})
+                            )
                         if location is not None:
                             attributes[om.location] = location
                         self._write_metric(
