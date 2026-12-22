@@ -2598,3 +2598,20 @@ async def test_exact_owner_closing_register(hass, phases, expected):
     await hass.async_block_till_done()
     assert not cp._active_tx[3]
     assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("split", [True, False])
+async def test_exact_owner_mixed_closing_register(hass, split):
+    """Do not publish a periodic register instead of a simultaneous closing L1."""
+    cp = await pending(hass)
+    cp._metrics[(3, Session.meter_start)].value = 1.0
+    sample(cp, 3)
+    end = _closing(15, "4500")
+    end["sampled_value"][0]["phase"] = "L1"
+    periodic = _closing(15, "9000")
+    periodic["sampled_value"][0]["context"] = "Sample.Periodic"
+    if not split:
+        end["sampled_value"].extend(periodic["sampled_value"])
+    cp.on_meter_values(3, [end, periodic] if split else [end], transaction_id=4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(3, Session.session_energy)].value == pytest.approx(3.5)

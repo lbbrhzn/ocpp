@@ -2375,6 +2375,10 @@ class ChargePoint(cp):
         if not meter_value:
             return call_result.MeterValues()
         tx_end_context = any(self._closing_group(group) for group in meter_value)
+        if tx_end_context and tx_has_id and self._pending_stops:
+            meter_value = self._prepare_owner_end(
+                connector_id, transaction_id, meter_value
+            )
 
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
@@ -3437,6 +3441,39 @@ class ChargePoint(cp):
 
         return result, latest
 
+    def _prepare_owner_end(self, conn, tx, groups):
+        """Use the same closing register for parsing and meterStop precedence."""
+        key = _stop_key(tx, "", "")
+        stops = [
+            p["stopped"] for p in self._pending_stops.values() if p["waiting"] == key
+        ]
+        if len(stops) != 1 or self._exact_stop_owner(tx, stops[0]) != conn:
+            return groups
+        stamp = stops[0]
+        at_stop = [g for g in groups if _stop_time(g.get("timestamp")) == stamp]
+        if not any(self._closing_group(g) for g in at_stop):
+            return groups
+        end = self._group_final_samples(at_stop)[0]
+        totals = self._closing_registers(end)
+        if not totals:
+            return groups
+        # An explicit end outranks periodic readings at the same instant.
+        # Keep telemetry and phase details alongside the selected total.
+        end[om.sampled_value.name] = [
+            s
+            for s in end[om.sampled_value.name]
+            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                s.get(om.phase)
+                and s.get(om.context) == ReadingContext.transaction_end.value
+            )
+        ] + totals
+        return [
+            end if g is at_stop[-1] else g
+            for g in groups
+            if g is at_stop[-1] or _stop_time(g.get("timestamp")) != stamp
+        ]
+
     def _observe_retry_owner(self, conn, tx, groups, *, closing=False):
         """Keep the latest charger timestamp only for potential retries."""
         if not self._known_stop_connector(conn):
@@ -3502,7 +3539,7 @@ class ChargePoint(cp):
                 and last_end == matches[0]["stopped"]
                 and not any(
                     self._has_final_total(group)
-                    for group in self._group_final_samples(groups)
+                    for group in groups
                     if _stop_time(group.get("timestamp")) == last_end
                 )
                 and self._exact_stop_owner(tx, last_end) == conn
