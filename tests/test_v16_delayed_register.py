@@ -1395,7 +1395,8 @@ async def test_boot_clock_evidence(hass, deferred, other, expected, phase, clock
 @pytest.mark.parametrize(
     "order,expected", [("first", 100.2), ("last", 0.98), ("only", 0.98)]
 )
-async def test_boot_selected_clock_position(hass, deferred, order, expected):
+@pytest.mark.parametrize("second", [3, 56])
+async def test_boot_selected_clock_position(hass, deferred, order, expected, second):
     """Keep clock evidence separate from the periodic ordering watermark."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -1409,7 +1410,7 @@ async def test_boot_selected_clock_position(hass, deferred, order, expected):
         if order == "last":
             cp.on_meter_values(1, [_reading(2, 100.2)], transaction_id=tx)
         cp.on_meter_values(
-            1, [_reading(3, 0.98, context="Sample.Clock")], transaction_id=tx
+            1, [_reading(second, 0.98, context="Sample.Clock")], transaction_id=tx
         )
         if order == "first":
             cp.on_meter_values(1, [_reading(4, 100.2)], transaction_id=tx)
@@ -1433,7 +1434,8 @@ async def test_boot_selected_clock_position(hass, deferred, order, expected):
 
 @pytest.mark.parametrize("ports", [(1, 2), (2, 1)])
 @pytest.mark.parametrize("later", [False, True])
-async def test_boot_replay_follows_arrival(hass, ports, later):
+@pytest.mark.parametrize("second", [3, 55, 56])
+async def test_boot_replay_follows_arrival(hass, ports, later, second):
     """Do not apply another port's later mode switch to an earlier total."""
     cp = _mk_cp(hass, connectors=2)
     await _settle(hass, cp)
@@ -1448,7 +1450,7 @@ async def test_boot_replay_follows_arrival(hass, ports, later):
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
         cp.on_meter_values(2, [_reading(2, 100.2)], transaction_id=tx[2])
         cp.on_meter_values(
-            1, [_reading(3, 0.5, context="Sample.Clock")], transaction_id=tx[1]
+            1, [_reading(second, 0.5, context="Sample.Clock")], transaction_id=tx[1]
         )
         if later:
             cp.on_meter_values(2, [_reading(4, 100.3)], transaction_id=tx[2])
@@ -1465,3 +1467,202 @@ async def test_boot_replay_follows_arrival(hass, ports, later):
     assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
         100.3 if later else 0.2
     )
+
+
+@pytest.mark.parametrize("before_reply", [True, False])
+@pytest.mark.parametrize("stop_peer", [False, True])
+async def test_boot_replay_preserves_unbuffered_peer_mode(
+    hass, before_reply, stop_peer
+):
+    """A peer without a retained register cannot reassert its mode in replay."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    peer = cp.on_start_transaction(1, "A", 100000).transaction_id
+    tx = cp.on_start_transaction(2, "B", 100000).transaction_id
+    cp.on_meter_values(2, [_reading(55, 101)], transaction_id=tx)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(2, [_reading(2, 100.2)], transaction_id=tx)
+        cp.on_meter_values(
+            1, [_reading(56, 0.5, context="Sample.Clock")], transaction_id=peer
+        )
+        if before_reply:
+            cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
+        if stop_peer:
+            cp.on_stop_transaction(100500, "2026-12-19T17:04:57Z", peer)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    if not before_reply:
+        assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
+        cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.3)
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
+        100.2
+    )
+    if not stop_peer:
+        cp.on_meter_values(1, [_reading(58, 100.4)], transaction_id=peer)
+        await hass.async_block_till_done()
+        assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(100.4)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_boot_replay_replaces_inlet_mode_with_outlet(hass, deferred):
+    """Retain the first outlet total even after a live switch on the old clock."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        for sample in (
+            _reading(2, 110, location="Inlet"),
+            _reading(56, 0.5, context="Sample.Clock"),
+            _reading(3, 100.2),
+            _reading(4, 0.6, context="Sample.Clock"),
+        ):
+            cp.on_meter_values(1, [sample], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    if deferred:
+        cp._connection.send = send
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == pytest.approx(
+        100.2
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("value", [0, 0.5])
+@pytest.mark.parametrize("already_direct", [False, True])
+async def test_boot_zero_baseline_switches_before_peer_total(
+    hass, already_direct, value
+):
+    """Match the live parser when the first recovered reading set a zero start."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(2, "B", 100000).transaction_id
+    cp.on_meter_values(2, [_reading(55, 101)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(55, 0)], transaction_id=71)
+    assert cp._metrics[(1, Session.meter_start)].value == 0
+    if already_direct:
+        cp.on_meter_values(1, [_reading(56, 0.1)], transaction_id=71)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_reading(2, value)], transaction_id=71)
+        cp.on_meter_values(2, [_reading(3, 100.2)], transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(value)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.2)
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(101)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("peer", [False, True])
+@pytest.mark.parametrize("before_reply", [False, True])
+async def test_boot_ignores_discarded_low_reading(hass, deferred, peer, before_reply):
+    """Only accepted readings on the new clock can establish the next mode."""
+    cp = _mk_cp(hass, connectors=2 if peer else 1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    if peer:
+        cp.on_start_transaction(2, "B", 100000)
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        for second, value in ((3, 100.1), (2, 100.2), (56, 0.5)):
+            cp.on_meter_values(1, [_reading(second, value)], transaction_id=tx)
+
+        if before_reply:
+            cp.on_meter_values(1, [_reading(57, 100.3)], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    if deferred:
+        cp._connection.send = send
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    if not before_reply:
+        assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.2)
+        cp.on_meter_values(1, [_reading(57, 100.3)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("source", ["voltage", "batched"])
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_boot_zero_baseline_telemetry(hass, source, deferred):
+    """Match live detection for zero starts without a separate energy message."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(2, "B", 100000).transaction_id
+    cp.on_meter_values(2, [_reading(55, 101)], transaction_id=tx)
+    if source == "voltage":
+        cp.on_meter_values(1, [_reading(55, 0)], transaction_id=71)
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        readings = (
+            [_reading(56, 230, measurand="Voltage", unit="V")]
+            if source == "voltage"
+            else [_reading(1, 0), _reading(2, 0.5)]
+        )
+        cp.on_meter_values(1, readings, transaction_id=71)
+        cp.on_meter_values(2, [_reading(3, 100.2)], transaction_id=tx)
+
+    async def send(message):
+        report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    if deferred:
+        cp._connection.send = send
+        assert not await cp.trigger_boot_notification()
+    else:
+        report()
+    await hass.async_block_till_done()
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.2)
+    cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.3)
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(101)

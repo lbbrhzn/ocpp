@@ -181,6 +181,7 @@ class _BootMeter:
     """Bound the tentative new clock to one summary per existing connector."""
 
     register: _Register | None = None
+    baseline: float | None = None
     # At most three observations per port, ordered by arrival across ports.
     lifetime: tuple[int, MeasurandValue] | None = None
     first_direct: tuple[int, MeasurandValue] | None = None
@@ -1018,24 +1019,33 @@ class ChargePoint(cp):
                 meter.reset_mode = self._can_reset_energy_mode(port)
                 if meter.reset_mode:
                     meter.first_direct = meter.latest = meter.lifetime = None
+                    self._boot_direct = False
 
         # A clock sample may establish direct reporting before or after a
         # periodic total. Preserve its order relative to other connectors.
+        # A recovered transaction may establish its baseline in this very
+        # message, before the live parser has processed any of its buckets.
+        if meter.baseline is None:
+            meter.baseline = self._metrics[(port, csess.meter_start)].value
+        start = meter.baseline
+        if start == 0 and selected:
+            # The live parser checks zero starts even for non-energy telemetry.
+            self._boot_direct = True
         reading = self._boot_energy_evidence(selected)
         if reading is None:
             return
+        if start is None:
+            meter.baseline = reading.value
         self._boot_sequence += 1
         meter.latest = (self._boot_sequence, reading)
         if meter.first_direct is None:
-            start = self._metrics[(port, csess.meter_start)].value
-            if (
+            if start == 0 or (
                 start is not None
                 and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
                 meter.first_direct = meter.latest
-            elif not any(m.first_direct for m in self._boot_registers.values()):
-                # A peer's low reading switches this charger's shared mode.
-                # Preserve the last total before that switch on every port.
+                self._boot_direct = True
+            elif not self._boot_direct:
                 meter.lifetime = meter.latest
 
     @classmethod
@@ -1090,6 +1100,7 @@ class ChargePoint(cp):
         """Apply the latest post-boot total if the trigger was not accepted."""
         super()._handle_unsolicited_boot()
         replay = {}
+        protect_peer = False
         for port, meter in self._boot_registers.items():
             self._last_register.pop(port, None)
             self._multiphase_locations[port] = meter.multiphase
@@ -1104,17 +1115,23 @@ class ChargePoint(cp):
             if meter.latest is None:
                 continue
             self._clear_register_phases(port)
-            reset = meter.reset_mode
+            if meter.reset_mode and not self._can_reset_energy_mode(port):
+                protect_peer = self._charger_reports_session_energy
             for event in (meter.lifetime, meter.first_direct, meter.latest):
                 if event is not None and event[0] not in replay:
-                    replay[event[0]] = (port, event[1], reset)
-                    reset = False
+                    replay[event[0]] = (port, event[1], event is not meter.lifetime)
 
-        for order in sorted(replay):
-            port, reading, reset = replay[order]
-            if reset:
-                self._reset_energy_mode(port)
-            self.process_measurands([[reading]], True, port)
+        # Only the new clock's accepted readings determine its reporting mode.
+        # The live parser may have processed a low value rejected on this clock.
+        if replay:
+            try:
+                for order in sorted(replay):
+                    port, reading, direct = replay[order]
+                    self._charger_reports_session_energy = protect_peer or direct
+                    self.process_measurands([[reading]], True, port)
+            finally:
+                # The port that established direct reporting may have stopped.
+                self._charger_reports_session_energy = protect_peer or self._boot_direct
         for port, meter in self._boot_registers.items():
             if meter.latest is not None:
                 self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(meter.phases)
@@ -2635,7 +2652,11 @@ class ChargePoint(cp):
                 and self._periodic_total({**sample, om.phase: None}) is not None
             }
             multiphase.update(locations)
-            if connector_id in self._boot_registers:
+            if self._boot_registers:
+                # A peer without a previous register can still switch the
+                # shared reporting mode before the trigger response arrives.
+                if connector_id not in self._boot_registers:
+                    self._boot_registers[connector_id] = _BootMeter()
                 self._boot_registers[connector_id].multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
@@ -2759,6 +2780,7 @@ class ChargePoint(cp):
         if self._pending_boot_generation == self.charger_generation:
             # One alternate clock per existing session, no raw message queue.
             self._boot_sequence = 0
+            self._boot_direct = self._charger_reports_session_energy
             self._boot_registers = {port: _BootMeter() for port in self._last_register}
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
