@@ -2383,7 +2383,6 @@ class ChargePoint(cp):
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
             self._ended_tx.pop(connector_id, None)
-            self._closing_energy_mode.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
                 # can no longer be attributed to anyone.
@@ -2392,6 +2391,7 @@ class ChargePoint(cp):
                     connector_id, "started a new transaction"
                 )
             self._last_register.pop(connector_id, None)
+            self._closing_energy_mode.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)
