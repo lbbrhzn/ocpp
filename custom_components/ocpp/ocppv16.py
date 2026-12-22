@@ -181,10 +181,10 @@ class _BootMeter:
     """Bound the tentative new clock to one summary per existing connector."""
 
     register: _Register | None = None
-    minimum: Decimal | None = None
-    latest_energy: Decimal | None = None
-    latest_location: str = "Outlet"
-    lifetime: tuple[Decimal, str] | None = None
+    # At most three observations per port, ordered by arrival across ports.
+    lifetime: tuple[int, MeasurandValue] | None = None
+    first_direct: tuple[int, MeasurandValue] | None = None
+    latest: tuple[int, MeasurandValue] | None = None
     reset_mode: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
@@ -1016,33 +1016,29 @@ class ChargePoint(cp):
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
                 meter.reset_mode = self._can_reset_energy_mode(port)
-                meter.minimum = None
-                meter.latest_energy = None
-                meter.lifetime = None
+                meter.first_direct = meter.latest = meter.lifetime = None
 
-        # The last accepted energy need not be the periodic watermark.
-        # Clock samples can precede the first periodic total or follow the last.
-        evidence = self._boot_energy_evidence(selected)
-        if evidence is not None:
-            evidence, meter.latest_location = evidence
-            meter.latest_energy = evidence
-            if meter.minimum is None or evidence < meter.minimum:
-                meter.minimum = evidence
-            # Preserve the last lifetime reading before the first low sample
-            # establishes direct reporting. Keep memory bounded per connector.
+        # A clock sample may establish direct reporting before or after a
+        # periodic total. Preserve its order relative to other connectors.
+        reading = self._boot_energy_evidence(selected)
+        if reading is None:
+            return
+        self._boot_sequence += 1
+        meter.latest = (self._boot_sequence, reading)
+        if meter.first_direct is None:
             start = self._metrics[(port, csess.meter_start)].value
             if (
                 start is not None
-                and float(meter.minimum)
-                >= float(start) - SESSION_ENERGY_DETECT_TOLERANCE
+                and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
-                meter.lifetime = (evidence, meter.latest_location)
+                meter.first_direct = meter.latest
+            else:
+                meter.lifetime = meter.latest
 
     @classmethod
     def _boot_energy_evidence(cls, samples):
         """Use the live parser's ranking without advancing the periodic watermark."""
         bucket = []
-        values = []
         for sample in samples:
             value = cls._periodic_total(
                 {
@@ -1052,7 +1048,6 @@ class ChargePoint(cp):
                 }
             )
             if value is not None:
-                values.append(value)
                 bucket.append(
                     MeasurandValue(
                         DEFAULT_MEASURAND,
@@ -1072,7 +1067,15 @@ class ChargePoint(cp):
             or any(v.phase and v.phase != phase for v in bucket)
         ):
             return None
-        return values[index], bucket[index].location or "Outlet"
+        reading = bucket[index]
+        return MeasurandValue(
+            DEFAULT_MEASURAND,
+            reading.value,
+            None,
+            "kWh",
+            reading.context or "Sample.Periodic",
+            reading.location or "Outlet",
+        )
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""
@@ -1083,6 +1086,7 @@ class ChargePoint(cp):
     def _accept_new_clock(self):
         """Apply the latest post-boot total if the trigger was not accepted."""
         super()._handle_unsolicited_boot()
+        replay = {}
         for port, meter in self._boot_registers.items():
             self._last_register.pop(port, None)
             self._multiphase_locations[port] = meter.multiphase
@@ -1094,33 +1098,23 @@ class ChargePoint(cp):
                     self._update_session_time(port, self._active_tx[port])
             if register is not None:
                 self._last_register[port] = register
-            if meter.latest_energy is None:
+            if meter.latest is None:
                 continue
-            if meter.reset_mode:
-                self._reset_energy_mode(port)
             self._clear_register_phases(port)
-            # Replay the minimum first to detect direct reporting even when
-            # the last reading has already crossed the meter start.
-            totals = [(meter.latest_energy, meter.latest_location)]
-            if meter.minimum is not None and meter.minimum < meter.latest_energy:
-                totals.insert(0, (meter.minimum, meter.latest_location))
-            if meter.lifetime and meter.lifetime != totals[0]:
-                totals.insert(0, meter.lifetime)
-            groups = [
-                [
-                    MeasurandValue(
-                        DEFAULT_MEASURAND,
-                        float(value),
-                        None,
-                        "kWh",
-                        "Sample.Periodic",
-                        location,
-                    )
-                ]
-                for value, location in totals
-            ]
-            self.process_measurands(groups, True, port)
-            self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(meter.phases)
+            reset = meter.reset_mode
+            for event in (meter.lifetime, meter.first_direct, meter.latest):
+                if event is not None and event[0] not in replay:
+                    replay[event[0]] = (port, event[1], reset)
+                    reset = False
+
+        for order in sorted(replay):
+            port, reading, reset = replay[order]
+            if reset:
+                self._reset_energy_mode(port)
+            self.process_measurands([[reading]], True, port)
+        for port, meter in self._boot_registers.items():
+            if meter.latest is not None:
+                self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(meter.phases)
         self.hass.async_create_task(self.update(self.settings.cpid))
 
     def _awaiting_boot_report(self) -> bool:
@@ -2761,6 +2755,7 @@ class ChargePoint(cp):
         )
         if self._pending_boot_generation == self.charger_generation:
             # One alternate clock per existing session, no raw message queue.
+            self._boot_sequence = 0
             self._boot_registers = {port: _BootMeter() for port in self._last_register}
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)

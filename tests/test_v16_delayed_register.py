@@ -1429,3 +1429,32 @@ async def test_boot_selected_clock_position(hass, deferred, order, expected):
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
     register = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert register.value == pytest.approx(100.2 if order == "last" else 101)
+
+
+@pytest.mark.parametrize("ports", [(1, 2), (2, 1)])
+async def test_boot_replay_follows_arrival(hass, ports):
+    """Do not apply another port's later mode switch to an earlier total."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = {}
+    for port in ports:
+        tx[port] = cp.on_start_transaction(port, str(port), 100000).transaction_id
+        cp.on_meter_values(port, [_reading(55, 101)], transaction_id=tx[port])
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(2, [_reading(2, 100.2)], transaction_id=tx[2])
+        cp.on_meter_values(
+            1, [_reading(3, 0.5, context="Sample.Clock")], transaction_id=tx[1]
+        )
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.5)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
