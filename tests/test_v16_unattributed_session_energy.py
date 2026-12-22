@@ -19,9 +19,12 @@ from custom_components.ocpp.const import DEFAULT_MEASURAND
 from custom_components.ocpp.enums import HAChargerSession as csess
 
 from .test_v16_transaction_identity import (
+    NOW,
     _meter_values,
     _mk_cp,
+    _mk_entry,
     _settle,
+    _store_key,
     frozen_time,  # noqa: F401
 )
 
@@ -131,3 +134,56 @@ async def test_a_charger_reporting_its_lifetime_total_is_unaffected(
 
     cp.on_meter_values(**_meter_values(first, value="2960000"))
     assert _register(cp) == 2960.0
+
+
+async def test_an_idle_connectors_lower_total_is_taken_while_another_charges(
+    hass,
+    frozen_time,  # noqa: F811
+):
+    """Only a transaction on the reporting connector puts its samples in a session."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.on_start_transaction(1, "tag", 0)
+    cp.on_meter_values(**_meter_values(0, value="1000"))  # session-energy mode
+    assert cp._charger_reports_session_energy
+
+    idle = _untagged("100000")
+    idle["connector_id"] = 2
+    cp.on_meter_values(**idle)
+    reset = _untagged("12000", context="Sample.Periodic")
+    reset["connector_id"] = 2
+    cp.on_meter_values(**reset)
+    assert cp._metrics[(2, DEFAULT_MEASURAND)].value == 12.0
+
+
+async def test_session_energy_below_the_meter_start_is_kept_out_after_a_restart(
+    hass,
+    hass_storage,
+    frozen_time,  # noqa: F811
+):
+    """A lifetime meter start, and no session-energy mode detected yet after a restart.
+
+    Such a charger is recognised as reporting session energy only once a sample
+    of its transaction comes in below the meter start. Until then, a sample
+    below its own transaction's meter start still cannot be the lifetime total.
+    """
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {
+                "1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 2959.9}
+            },
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass.states.async_set("sensor.test_cpid_energy_active_import_register", "2963.801")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    cp.on_meter_values(**_meter_values(4241, value="1500"))
+    assert not cp._charger_reports_session_energy
+    assert _register(cp) is None

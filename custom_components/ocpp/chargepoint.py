@@ -1895,13 +1895,19 @@ class ChargePoint(cp):
                     # total_increasing sensor drop and climb back, and statistics
                     # count the whole lifetime total again on the way up. Such
                     # chargers send the lifetime total clock-aligned, so a
-                    # Sample.Clock reading is always taken as the total.
+                    # Sample.Clock reading is always taken as the total. A reading
+                    # below its transaction's lifetime meter start is session
+                    # energy too, before the mode is detected again after a
+                    # restart.
                     if (
                         is_eair
                         and not is_transaction
                         and in_session
                         and context != ReadingContext.sample_clock.value
-                        and self._charger_reports_session_energy
+                        and (
+                            self._charger_reports_session_energy
+                            or self._below_meter_start(target_cid, value, unit)
+                        )
                         and self._below_lifetime_register(target_cid, value, unit)
                     ):
                         _LOGGER.debug(
@@ -1987,6 +1993,22 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
+
+    def _below_meter_start(
+        self, connector_id: int, value: float, unit: str | None
+    ) -> bool:
+        """Return True if an energy reading is below a lifetime meter start.
+
+        A lifetime register cannot read less than its transaction's meter start,
+        so such a reading is session energy. A meter start of 0 says nothing.
+        """
+        meter_start = self._metrics[(connector_id, csess.meter_start)]
+        return (
+            meter_start.value is not None
+            and meter_start.unit == unit
+            and meter_start.value > 0
+            and value < meter_start.value - SESSION_ENERGY_DETECT_TOLERANCE
+        )
 
     def _below_lifetime_register(
         self, connector_id: int, value: float, unit: str | None
