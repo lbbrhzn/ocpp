@@ -1,0 +1,133 @@
+"""Session energy in a sample not attributed to the running transaction (#2233).
+
+An ABB Terra AC (firmware 1.8.37) reports session energy in
+Energy.Active.Import.Register during a transaction (its meterStart is 0) and
+its lifetime total in clock-aligned samples that carry no transaction id. On
+2026-12-22 it sent two StartTransactions six seconds apart, then a periodic
+sample of 0 Wh for the first one. That id no longer matched the connector's
+transaction, so the sample was processed as a non-transaction reading and its
+session value replaced the lifetime total: the register sensor read 0.0 once,
+and Home Assistant's statistics counted the whole total (7,959 kWh) again when
+the next clock-aligned sample brought it back. #2233 reports the same jumps,
+with a session value every minute and the lifetime total every 15 minutes,
+after a paused session is resumed.
+"""
+
+import pytest
+
+from custom_components.ocpp.const import DEFAULT_MEASURAND
+from custom_components.ocpp.enums import HAChargerSession as csess
+
+from .test_v16_transaction_identity import (
+    _meter_values,
+    _mk_cp,
+    _settle,
+    frozen_time,  # noqa: F401
+)
+
+LIFETIME_WH = 7_959_117
+LIFETIME_KWH = LIFETIME_WH / 1000
+
+
+def _untagged(value: str, context: str = "Sample.Clock") -> dict:
+    """Build a connector 1 sample with no transaction id, as the ABB sends its total."""
+    values = _meter_values(0, context=context, value=value)
+    values.pop("transaction_id")
+    return values
+
+
+def _register(cp):
+    return cp._metrics[(1, DEFAULT_MEASURAND)].value
+
+
+@pytest.fixture
+async def abb(hass, frozen_time):  # noqa: F811
+    """Return a single-connector charger that knows its lifetime total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_meter_values(**_untagged(str(LIFETIME_WH)))
+    assert _register(cp) == LIFETIME_KWH
+    return cp
+
+
+async def test_a_sample_for_a_superseded_transaction_keeps_the_lifetime_total(
+    hass,
+    abb,
+    frozen_time,  # noqa: F811
+):
+    """Two StartTransactions, then a sample for the first: the 2026-12-22 sequence."""
+    first = abb.on_start_transaction(1, "tag", 0).transaction_id
+    frozen_time["now"] += 6
+    second = abb.on_start_transaction(1, "tag", 0).transaction_id
+    assert first != second
+
+    abb.on_meter_values(**_meter_values(first, value="0"))
+    assert _register(abb) == LIFETIME_KWH
+
+    # The running session still counts, and the next total is still taken.
+    abb.on_meter_values(**_meter_values(second, value="199"))
+    assert abb._metrics[(1, csess.session_energy)].value == pytest.approx(0.199)
+    assert _register(abb) == LIFETIME_KWH
+    abb.on_meter_values(**_untagged("7959675"))
+    assert _register(abb) == pytest.approx(7959.675)
+
+
+async def test_an_untagged_session_value_during_a_transaction_is_not_the_total(
+    hass, abb
+):
+    """#2233: session values without the transaction's id between clock totals."""
+    abb.on_start_transaction(1, "tag", 0)
+
+    for value in ("0", "1500", "2500"):
+        abb.on_meter_values(**_untagged(value, context="Sample.Periodic"))
+        assert _register(abb) == LIFETIME_KWH
+
+    abb.on_meter_values(**_untagged("7961617"))
+    assert _register(abb) == pytest.approx(7961.617)
+
+
+async def test_the_total_restored_from_home_assistant_guards_after_a_restart(
+    hass,
+    frozen_time,  # noqa: F811
+):
+    """Before the first clock total, Home Assistant's last state is the reference."""
+    hass.states.async_set(
+        "sensor.test_cpid_energy_active_import_register", str(LIFETIME_KWH)
+    )
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag", 0).transaction_id
+    frozen_time["now"] += 6
+    cp.on_start_transaction(1, "tag", 0)
+
+    cp.on_meter_values(**_meter_values(first, value="0"))
+    assert _register(cp) is None
+
+
+async def test_a_lower_clock_aligned_total_during_a_transaction_is_taken(hass, abb):
+    """Clock-aligned readings are the lifetime total on these chargers: a new meter."""
+    abb.on_start_transaction(1, "tag", 0)
+
+    abb.on_meter_values(**_untagged("1101452"))
+    assert _register(abb) == pytest.approx(1101.452)
+
+
+async def test_a_lower_total_outside_any_transaction_is_still_taken(hass, abb):
+    """With no transaction running, the reading may be a new or reset meter."""
+    abb.on_meter_values(**_untagged("12000", context="Sample.Periodic"))
+    assert _register(abb) == 12.0
+
+
+async def test_a_charger_reporting_its_lifetime_total_is_unaffected(
+    hass,
+    frozen_time,  # noqa: F811
+):
+    """Without session-energy mode, a sample of an unknown id is read as before."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag", 2_959_900).transaction_id
+    frozen_time["now"] += 6
+    cp.on_start_transaction(1, "tag", 2_959_900)
+
+    cp.on_meter_values(**_meter_values(first, value="2960000"))
+    assert _register(cp) == 2960.0

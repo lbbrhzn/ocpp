@@ -1709,8 +1709,16 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]],
         is_transaction: bool,
         connector_id: int = 0,
+        in_session: bool | None = None,
     ):
-        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
+        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent.
+
+        in_session: the values were sent while a transaction runs on the
+        charger, even if they are not attributed to it. Defaults to
+        is_transaction.
+        """
+        if in_session is None:
+            in_session = is_transaction
 
         # Only names that are strings, so a malformed one, which skipping
         # schema validation lets through, can't make this check fail
@@ -1878,6 +1886,36 @@ class ChargePoint(cp):
                             )
                             self._charger_reports_session_energy = True
 
+                    # A charger that reports session energy in this measurand can
+                    # also send it in a sample that is not attributed to the
+                    # running transaction: one tagged with an id that is no longer
+                    # the connector's (two StartTransactions seconds apart), or
+                    # one with no id at all (#2233). Below the lifetime total it
+                    # can only be session energy. Writing it would make the
+                    # total_increasing sensor drop and climb back, and statistics
+                    # count the whole lifetime total again on the way up. Such
+                    # chargers send the lifetime total clock-aligned, so a
+                    # Sample.Clock reading is always taken as the total.
+                    if (
+                        is_eair
+                        and not is_transaction
+                        and in_session
+                        and context != ReadingContext.sample_clock.value
+                        and self._charger_reports_session_energy
+                        and self._below_lifetime_register(target_cid, value, unit)
+                    ):
+                        _LOGGER.debug(
+                            "%s[%s]: Energy.Active.Import.Register sample %s %s "
+                            "during a transaction it is not attributed to is below "
+                            "the lifetime total. Treating it as session energy and "
+                            "not as the lifetime total.",
+                            self.id,
+                            target_cid,
+                            value,
+                            unit,
+                        )
+                        continue
+
                     # Determine whether to skip writing EAIR to the main metric:
                     # - Skip only if this is an EAIR reading,
                     # - AND the charger reports session energy (meter_start == 0),
@@ -1949,6 +1987,28 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
+
+    def _below_lifetime_register(
+        self, connector_id: int, value: float, unit: str | None
+    ) -> bool:
+        """Return True if an energy reading is below the connector's lifetime total.
+
+        The reference is the last total taken, or before the first one after a
+        restart, the register sensor's state in Home Assistant, which is in kWh.
+        """
+        metric = self._metrics[(connector_id, DEFAULT_MEASURAND)]
+        stored = metric.value if metric.unit == unit else None
+        if stored is None and unit == HA_ENERGY_UNIT:
+            try:
+                restored = self.get_ha_metric(DEFAULT_MEASURAND, connector_id)
+                stored = float(restored) if restored is not None else None
+            except (TypeError, ValueError):
+                stored = None
+        return (
+            stored is not None
+            and stored > 0
+            and value < stored - SESSION_ENERGY_DETECT_TOLERANCE
+        )
 
     @property
     def supported_features(self) -> int:
