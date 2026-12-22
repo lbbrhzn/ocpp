@@ -1681,3 +1681,298 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
     assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
         101 if direct else 100.3
     )
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("independent", [None, 1, 0, "rollback"])
+async def test_boot_lifetime_register_after_live_write(
+    hass, reply, batched, independent
+):
+    """A later periodic sample may have already reached the lifetime sensor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    prior = _reading(55, 101)
+    prior["sampled_value"].extend(_reading(55, 31, phase="L1")["sampled_value"])
+    cp.on_meter_values(1, [prior], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    original = (register.value, register.unit, dict(register.extra_attr))
+
+    published = []
+
+    async def publish(cpid):
+        published.append(register.value)
+
+    cp.update = publish
+
+    def report():
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        readings = [_reading(3, 0.98, context="Sample.Clock"), _reading(56, 102)]
+        for group in [readings] if batched else [[r] for r in readings]:
+            cp.on_meter_values(1, group, transaction_id=tx)
+
+        if independent == "rollback":
+            cp.on_meter_values(1, [_reading(4, 105)])
+        elif independent is not None:
+            cp.on_meter_values(independent, [_reading(57, 105)])
+
+    async def send(message):
+        report()
+        await hass.async_block_till_done()
+        assert published and set(published) <= {101, 105}
+        assert published[-1] == (101 if independent is None else 105)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    if reply is None:
+        report()
+    else:
+        cp._connection.send = send
+        assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+    energy = cp._metrics[(1, Session.session_energy)]
+    expected = 105 if independent is not None else (102 if reply == "Accepted" else 101)
+    assert register.value == published[-1] == expected
+    if reply == "Accepted":
+        assert energy.value == 2
+    else:
+        if independent is None:
+            # Existing clock replay clears phase details from the prior timeline.
+            value, unit, attributes = original
+            if reply == "Rejected":
+                attributes.pop("L1")
+            assert (register.value, register.unit, register.extra_attr) == (
+                value,
+                unit,
+                attributes,
+            )
+        assert energy.value == 102
+        cp.on_meter_values(1, [_reading(58, 103)], transaction_id=tx)
+        await hass.async_block_till_done()
+        assert (register.value, energy.value) == (expected, 103)
+
+
+@pytest.mark.parametrize(
+    "event", ["phase", "phase_first", "unbound_phase", "phase_sum", "outlet", "stop"]
+)
+async def test_accepted_boot_pending_total(hass, event):
+    """Only a later total may supersede the pending lifetime write."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    location = "Inlet" if event == "outlet" else "Outlet"
+    cp.on_meter_values(1, [_reading(55, 101, location=location)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(
+            1,
+            [_reading(3, 0.98, context="Sample.Clock", location=location)],
+            transaction_id=tx,
+        )
+        if event == "phase_first":
+            cp.on_meter_values(1, [_reading(56, 32, phase="L2")], transaction_id=tx)
+        cp.on_meter_values(1, [_reading(56, 102, location=location)], transaction_id=tx)
+        assert register.value == 101
+        if event == "phase":
+            cp.on_meter_values(1, [_reading(57, 32, phase="L2")], transaction_id=tx)
+        elif event == "unbound_phase":
+            cp.on_meter_values(1, [_reading(57, 32, phase="L2")])
+        elif event == "phase_sum":
+            total = _reading(57, 35)
+            total["sampled_value"] = [
+                {
+                    "measurand": "Energy.Active.Import.Register",
+                    "phase": phase,
+                    "value": "35",
+                    "unit": "kWh",
+                }
+                for phase in ("L1", "L2", "L3")
+            ]
+            cp.on_meter_values(1, [total])
+            assert register.value == 105
+            assert register.extra_attr["L2"] == 35
+        elif event == "outlet":
+            cp.on_meter_values(
+                1, [_reading(57, 104, location="Outlet")], transaction_id=tx
+            )
+        elif event == "stop":
+            cp.on_stop_transaction(102000, "2026-12-19T17:04:57Z", tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Accepted"})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert register.value == {"outlet": 104, "phase_sum": 105}.get(event, 102)
+    if event in ("phase", "phase_first"):
+        assert register.extra_attr["L2"] == 32
+
+
+@pytest.mark.parametrize("batched", [False, True])
+async def test_boot_total_before_direct_reading_and_stop(hass, batched):
+    """A later direct sample must not reclassify an earlier lifetime reading."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        readings = [_reading(56, 102), _reading(57, 0.98, context="Sample.Clock")]
+        for group in [readings] if batched else [[r] for r in readings]:
+            cp.on_meter_values(1, group, transaction_id=tx)
+        cp.on_stop_transaction(102000, "2026-12-19T17:04:58Z", tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert register.value == 102
+
+
+@pytest.mark.parametrize("clock", [False, True])
+@pytest.mark.parametrize("prior_direct", [False, True])
+async def test_boot_direct_at_new_location(hass, clock, prior_direct):
+    """A direct Inlet report must not inherit Outlet phases."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    prior = _reading(55, 1 if prior_direct else 101, location="Outlet")
+    prior["sampled_value"].extend(
+        _reading(55, 31, phase="L1", location="Outlet")["sampled_value"]
+    )
+    cp.on_meter_values(1, [prior], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    original = register.value
+    assert register.extra_attr["L1"] == 31
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        direct = _reading(3, 0.98, location="Inlet")
+        if clock:
+            direct["sampled_value"][0]["context"] = "Sample.Clock"
+        else:
+            direct["sampled_value"].extend(
+                _reading(3, 0.5, phase="L2", location="Inlet")["sampled_value"]
+            )
+        cp.on_meter_values(1, [direct], transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert register.value == original
+    assert "L1" not in register.extra_attr
+    if not clock:
+        assert register.extra_attr["L2"] == 0.5
+
+
+async def test_boot_discarded_phase_on_rejected_clock(hass):
+    """Do not retain a phase update accepted only by the old clock."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        late = _reading(56, 1)
+        late["sampled_value"].extend(_reading(56, 0.33, phase="L1")["sampled_value"])
+        for report in (_reading(3, 0.98), _reading(2, 1.1), late):
+            cp.on_meter_values(1, [report], transaction_id=tx)
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert register.value == 101
+    assert "L1" not in register.extra_attr
+
+
+async def test_boot_pending_total_on_reconnect(hass):
+    """Reconnect keeps the live watermark, so a duplicate cannot repair a lost total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+
+    async def no_ws(tasks):
+        for task in tasks:
+            task.close()
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(
+            1,
+            [_reading(3, 0.98, context="Sample.Clock"), _reading(56, 102)],
+            transaction_id=tx,
+        )
+        assert register.value == 101
+        await cp.reconnect(SimpleNamespace(state=State.CLOSED, close=AsyncMock()))
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Rejected"})
+        )
+
+    cp.run = no_ws
+    cp._connection.send = send
+    assert not await cp.trigger_boot_notification()
+    cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert register.value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_boot_refresh_after_early_bucket(hass):
+    """A discarded final bucket must not suppress a prior telemetry update."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        await hass.async_block_till_done()
+        cp.update = AsyncMock()
+        cp.on_meter_values(
+            1,
+            [_reading(3, 230, measurand="Voltage", unit="V"), _reading(55, 101)],
+            transaction_id=tx,
+        )
+        await hass.async_block_till_done()
+        assert cp._metrics[(1, "Voltage")].value == 230
+        cp.update.assert_awaited()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": "Accepted"})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification()
+    await hass.async_block_till_done()

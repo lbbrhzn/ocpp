@@ -1692,11 +1692,17 @@ class ChargePoint(cp):
                 metric_unit = phase_info.get(om.unit)
 
                 if metric_unit == DEFAULT_POWER_UNIT:
-                    self._metrics[(target_cid, metric)].value = metric_value / 1000
-                    self._metrics[(target_cid, metric)].unit = HA_POWER_UNIT
+                    metric_value /= 1000
+                    metric_unit = HA_POWER_UNIT
                 elif metric_unit == DEFAULT_ENERGY_UNIT:
-                    self._metrics[(target_cid, metric)].value = metric_value / 1000
-                    self._metrics[(target_cid, metric)].unit = HA_ENERGY_UNIT
+                    metric_value /= 1000
+                    metric_unit = HA_ENERGY_UNIT
+                if metric == DEFAULT_MEASURAND:
+                    # An aggregate already selected by the phase parser also
+                    # supersedes any deferred scalar write to this register.
+                    self._write_metric(
+                        target_cid, metric, metric_value, metric_unit, {}, False
+                    )
                 else:
                     self._metrics[(target_cid, metric)].value = metric_value
                     self._metrics[(target_cid, metric)].unit = metric_unit
@@ -1754,6 +1760,13 @@ class ChargePoint(cp):
                 best_val = kwh
                 best_eair_idx = j
         return best_eair_idx
+
+    def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
+        """Publish a selected, normalized reading without replacing phase details."""
+        metric = self._metrics[(port, measurand)]
+        metric.value = value
+        metric.unit = unit
+        metric.extra_attr.update(attributes)
 
     def process_measurands(
         self,
@@ -1904,16 +1917,17 @@ class ChargePoint(cp):
                     )
 
                     if not skip_eair:
-                        # Normal write
-                        self._metrics[(target_cid, measurand)].value = value
-                        self._metrics[(target_cid, measurand)].unit = unit
+                        attributes = {om.context: context}
                         if location is not None:
-                            self._metrics[(target_cid, measurand)].extra_attr[
-                                om.location
-                            ] = location
-                        self._metrics[(target_cid, measurand)].extra_attr[
-                            om.context
-                        ] = context
+                            attributes[om.location] = location
+                        self._write_metric(
+                            target_cid,
+                            measurand,
+                            value,
+                            unit,
+                            attributes,
+                            is_transaction,
+                        )
 
                     # Session handling, only for EAIR during a transaction (per-connector)
                     if is_transaction and is_eair:

@@ -218,6 +218,7 @@ class ChargePoint(cp):
         )
         self._multiphase_locations: dict[int, set[str]] = {}
         self._last_register: dict[int, _Register] = {}
+        self._pending_totals: dict[int, tuple[float, str | None, dict]] | None = None
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
         self._boot_report_deadline = 0.0
@@ -965,14 +966,41 @@ class ChargePoint(cp):
         """Expire boot requests on reconnect without discarding meter history."""
         self.triggered_boot_notification = False
         self._pending_boot_generation = None
+        # A silent reconnect retains the live register and rejects duplicates.
+        self._settle_boot_totals(accepted=True)
         self._boot_registers.clear()
 
     def _handle_unsolicited_boot(self):
         """Reset the meter clock only on a spontaneous boot."""
+        self._pending_totals = None
         self._boot_registers.clear()
         self._multiphase_locations.clear()
         self._last_register.clear()
         super()._handle_unsolicited_boot()
+
+    def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
+        """Hold only lifetime writes that could be session energy on the new clock."""
+        pending = self._pending_totals
+        if pending is not None and measurand == DEFAULT_MEASURAND:
+            meter = self._boot_registers.get(port)
+            if is_transaction and meter and self._boot_direct:
+                # The lifetime sensor outlives StopTransaction. Keep one write
+                # per port and leave phase updates on the live metric.
+                pending[port] = (value, unit, attributes)
+                return
+            # A newer total from the station or connector takes precedence.
+            pending.pop(port, None)
+        super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
+
+    def _settle_boot_totals(self, accepted):
+        """Release live totals only if the original clock remains authoritative."""
+        pending, self._pending_totals = self._pending_totals, None
+        if accepted and pending:
+            for port, (value, unit, attributes) in pending.items():
+                super()._write_metric(
+                    port, DEFAULT_MEASURAND, value, unit, attributes, True
+                )
+            self.hass.async_create_task(self.update(self.settings.cpid))
 
     def _observe_boot_meter(self, meter, samples, timestamp, port):
         """Track an alternative first reading until the boot trigger settles."""
@@ -1191,6 +1219,7 @@ class ChargePoint(cp):
                     )
                 return accepted
             finally:
+                self._settle_boot_totals(accepted)
                 del self._send_checks[task]
                 pending = self._pending_boot_generation
                 self._pending_boot_generation = None
@@ -2640,6 +2669,7 @@ class ChargePoint(cp):
             )
 
         track_register = bool(transaction_id and transaction_id == active_tx)
+        processed = False
         latest = self._last_register.get(connector_id)
         has_activity = False
         phases = {}
@@ -2670,6 +2700,15 @@ class ChargePoint(cp):
             samples = bucket.get(om.sampled_value.name, [])
             if track_register:
                 if meter := self._boot_registers.get(connector_id):
+                    # A later bucket can switch reporting mode. Commit earlier
+                    # buckets under their own classification, just as if sent
+                    # in separate MeterValues messages.
+                    if meter_values:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                        processed = True
+                        meter_values = []
                     self._observe_boot_meter(
                         meter, samples, bucket.get("timestamp"), connector_id
                     )
@@ -2717,7 +2756,9 @@ class ChargePoint(cp):
             self._last_register[connector_id] = latest
         if phases:
             self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(phases)
-        if track_register and not (meter_values or tx_ended or has_activity or phases):
+        if track_register and not (
+            processed or meter_values or tx_ended or has_activity or phases
+        ):
             # Discarded samples cannot confirm that a held connector is running.
             return call_result.MeterValues()
         if tx_ended and transaction_id == self._ended_tx.get(connector_id):
@@ -2785,6 +2826,7 @@ class ChargePoint(cp):
         )
         if self._pending_boot_generation == self.charger_generation:
             # One alternate clock per existing session, no raw message queue.
+            self._pending_totals = {}
             self._boot_sequence = 0
             self._boot_direct = self._charger_reports_session_energy
             self._boot_registers = {port: _BootMeter() for port in self._last_register}
