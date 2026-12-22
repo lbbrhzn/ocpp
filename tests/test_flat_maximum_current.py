@@ -609,7 +609,6 @@ async def test_session_entity_follows_the_displayed_transaction(
     assert entity.available
     assert entity.native_value is None
     assert entity.extra_state_attributes["transaction_id"] == "55"
-    assert entity.extra_state_attributes["profile_purpose"] == "TxProfile"
     assert entity.extra_state_attributes["profile_id"] == 3001
 
     sent = []
@@ -630,6 +629,9 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     await entity.async_set_native_value(10)
     assert entity.native_value == 10
+    assert (
+        hass.states.get(entity.entity_id).attributes["profile_purpose"] == "TxProfile"
+    )
     profile = sent[-1].cs_charging_profiles
     assert sent[-1].connector_id == 1
     assert profile["chargingProfileId"] == 3001
