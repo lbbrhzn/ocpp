@@ -594,7 +594,10 @@ async def test_complete_clock_and_periodic_phase_order(hass, reply, periodic_las
     assert metric.extra_attr["L2"] == (36 if periodic_last else 35)
     assert metric.extra_attr["L1"] == 35
     assert metric.value == (102 if reply == "Rejected" else 105)
-    assert cp._metrics[(1, Session.session_energy)].value == 2
+    # Complete phase sums also update session energy on the live clock.
+    assert cp._metrics[(1, Session.session_energy)].value == (
+        2 if reply == "Rejected" else 5
+    )
 
 
 @pytest.mark.parametrize(

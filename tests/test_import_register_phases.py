@@ -396,3 +396,21 @@ async def test_v201_session_mode_is_local(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 3
     assert cp._metrics[(2, Session.session_energy)].value == 2
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    "bad", [{"unit": "W"}, {"phase": "N"}, {"location": 42}, {"context": 42}]
+)
+async def test_invalid_phase_metadata_does_not_complete_a_total(hass, bad):
+    """Reject malformed or incompatible phase metadata without losing valid legs."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    third = _sample(35, "L3")
+    third.update(bad)
+    _report(cp, [_sample(35, "L1"), _sample(35, "L2"), third])
+    await hass.async_block_till_done()
+    register = cp._metrics[(1, REGISTER)]
+    assert register.value == 101
+    assert register.extra_attr["L2"] == 35
+    assert "L3" not in register.extra_attr
