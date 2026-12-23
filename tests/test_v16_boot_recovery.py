@@ -1305,3 +1305,40 @@ async def test_mixed_clock_resolution_after_out_of_order_delta(hass, phased, rol
     cp.on_meter_values(1, [_reading(58, 104)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 4
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_mixed_clock_keeps_rollback_guard(hass):
+    """Only periodic catch-up can release the stop after a clock rollback."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    cp.on_meter_values(
+        1, [_reading(57, 105, context="Sample.Clock")], transaction_id=tx
+    )
+    cp.on_meter_values(1, [_reading(58, 0.25)], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    cp.on_meter_values(1, [_reading(59, 106)], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+
+
+@pytest.mark.parametrize("detail_last", [False, True])
+async def test_mixed_clock_phase_order(hass, detail_last):
+    """Preserve the latest detail without changing the complete clock total."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    group = _reading(57, 36, phase="L2")
+    clock = [
+        {"value": "35", "unit": "kWh", "context": "Sample.Clock", "phase": phase}
+        for phase in ("L1", "L2", "L3")
+    ]
+    if detail_last:
+        group["sampled_value"] = clock + group["sampled_value"]
+    else:
+        group["sampled_value"] += clock
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 105
+    assert metric.extra_attr["L2"] == (36 if detail_last else 35)
