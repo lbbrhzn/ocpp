@@ -1070,12 +1070,15 @@ class ChargePoint(cp):
             )
         super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
 
-    def _select_live_phases(self, port, meter, location):
-        """Keep published phase attributes on the same meter as the total."""
-        previous = meter.live_phase_location or self._metrics[
+    def _visible_location(self, port, meter):
+        """Use the location already visible in HA for the first boot sample."""
+        return meter.live_phase_location or self._metrics[
             (port, DEFAULT_MEASURAND)
         ].extra_attr.get(om.location, "Outlet")
-        if previous != location:
+
+    def _select_live_phases(self, port, meter, location):
+        """Keep published phase attributes on the same meter as the total."""
+        if self._visible_location(port, meter) != location:
             self._clear_register_phases(port)
         meter.live_phase_location = location
         if deferred := meter.deferred_phases.pop(location, None):
@@ -1410,7 +1413,7 @@ class ChargePoint(cp):
                     or s.get(om.phase) is None
                 ]
         periodic_phases = {}
-        selected, meter.register, live = self._ordered_registers(
+        selected, meter.register, live, _ = self._ordered_registers(
             samples, timestamp, prior, periodic_phases, meter.multiphase
         )
         if meter.register and (periodic_phases or meter.register != prior):
@@ -2767,6 +2770,7 @@ class ChargePoint(cp):
             phases.clear()
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
+        mixed = False
         if (
             phase_samples
             and stamp is not None
@@ -2785,8 +2789,11 @@ class ChargePoint(cp):
                 and s.get(om.phase) is not None
                 and s.get(om.context) == "Sample.Clock"
             ]
-            if clock and self._boot_clock_sum(clock) is None:
-                selected = [s for s in selected if s not in clock]
+            if clock:
+                if self._boot_clock_sum(clock) is None:
+                    selected = [s for s in selected if s not in clock]
+                else:
+                    mixed = clock[0].get(om.location, "Outlet") == current.location
                 phase_samples = [s for s in ordered if s in clock or s in phase_samples]
             for sample in phase_samples:
                 if sample.get(om.location, "Outlet") == current.location:
@@ -2795,7 +2802,7 @@ class ChargePoint(cp):
                         if sample[om.phase] in ("L2", "L3", "L2-N", "L3-N"):
                             multiphase.add(current.location)
                         phases[sample[om.phase]] = value
-        return selected, current, activity
+        return selected, current, activity, mixed
 
     def _select_register(self, samples, totals, stamp, latest, fresh):
         """Keep energy selection independent of evidence for a running session."""
@@ -3146,7 +3153,7 @@ class ChargePoint(cp):
                         meter, samples, bucket.get("timestamp"), connector_id
                     )
                 previous = latest
-                samples, latest, activity = self._ordered_registers(
+                samples, latest, activity, mixed = self._ordered_registers(
                     samples, bucket.get("timestamp"), latest, phases, multiphase
                 )
                 if previous and latest and previous.location != latest.location:
@@ -3161,11 +3168,12 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
-                if meter and phases:
+                if meter and phases and not mixed:
                     # Commit periodic details before processing the next group.
-                    if latest and meter.live_phase_location not in (
-                        None,
-                        latest.location,
+                    if (
+                        latest
+                        and self._visible_location(connector_id, meter)
+                        != latest.location
                     ):
                         # Only a published total may switch the visible meter.
                         # Hold details from the other location until that write.
@@ -3217,6 +3225,17 @@ class ChargePoint(cp):
                 )
             if measurands:
                 meter_values.append(measurands)
+                # Preserve the clock sum, then publish details in sample order.
+                if track_register and mixed:
+                    self.process_measurands(
+                        meter_values, transaction_matches, connector_id
+                    )
+                    meter_values = []
+                    self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(
+                        phases
+                    )
+                    phases.clear()
+                    processed = True
 
         if track_register and latest is not None:
             self._last_register[connector_id] = latest
