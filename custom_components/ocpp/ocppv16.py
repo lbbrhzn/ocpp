@@ -3201,18 +3201,17 @@ class ChargePoint(cp):
         if legs:
             total = self._phase_sum(legs)
         else:
-            # Scalar candidates with the same context are ranked by energy.
+            # Match the winning scalar or single-phase reading before
+            # recovering its precision from the wire value.
+            candidates = (
+                self._periodic_total(
+                    {**s, om.context: "Sample.Periodic", om.phase: None}
+                )
+                for s in clock
+                if s.get(om.phase) in (None, "L1", "L1-N")
+            )
             total = max(
-                (
-                    raw
-                    for s in clock
-                    if (
-                        raw := self._periodic_total(
-                            {**s, om.context: "Sample.Periodic"}
-                        )
-                    )
-                    is not None
-                ),
+                (raw for raw in candidates if raw is not None and float(raw) == value),
                 default=Decimal(str(value)),
             )
         if latest is None:

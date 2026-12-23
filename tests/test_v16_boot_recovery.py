@@ -1427,3 +1427,22 @@ async def test_mixed_clock_advances_rollback_guard(hass, layout):
     cp.on_meter_values(1, [_reading(59, 108)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 8
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_mixed_clock_candidate_matches_publication(hass):
+    """The register protecting an uncertain stop must match the published total."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    cp.on_meter_values(
+        1, [_reading(57, 105, context="Sample.Clock")], transaction_id=tx
+    )
+    group = _reading(58, 106, context="Sample.Clock")
+    group["sampled_value"] += _reading(58, 108, phase="L1", context="Sample.Clock")[
+        "sampled_value"
+    ]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 8
+    cp.on_meter_values(1, [_reading(59, 107)], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 8
