@@ -399,15 +399,22 @@ async def test_delayed_equivalent_wh_is_not_activity(hass, frozen_time):  # noqa
 
 
 @pytest.mark.parametrize("stamp", [[], {}])
-@pytest.mark.parametrize("value", ["", "101"])
-async def test_malformed_timestamp_does_not_drop_the_message(hass, stamp, value):
+@pytest.mark.parametrize("value, held", [("", True), ("101", False)])
+async def test_malformed_timestamp_does_not_drop_the_message(
+    hass,
+    stamp,
+    value,
+    held,
+    frozen_time,  # noqa: F811
+):
     """Without schema validation, a timestamp can be of any type."""
-    cp = _mk_cp(hass)
-    await _settle(hass, cp)
-    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp, tx = await _hold_connector(hass)
+    frozen_time["now"] += 300
     voltage = _reading(1, 231, measurand="Voltage", unit="V")
     reports = [_reading(1, value), voltage]
     for report in reports:
         report["timestamp"] = stamp
     cp.on_meter_values(1, reports, transaction_id=tx)
     assert cp._metrics[(1, "Voltage")].value == 231
+    assert (1 in cp._tx_indeterminate) is held
+    assert cp._metrics[(1, Session.session_time)].value == (0 if held else 5)
