@@ -3811,7 +3811,7 @@ class ChargePoint(cp):
                         )
                     ]
                 secondary = self._periodic_phase_totals(samples)
-                samples = self._select_clock_location(samples, latest)
+            samples = self._select_clock_location(samples, latest)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
                     self.process_measurands(
