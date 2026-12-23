@@ -1334,7 +1334,7 @@ class ChargePoint(cp):
             return None
         return phases
 
-    def _raw_import_samples(self, samples, port):
+    def _raw_import_samples(self, samples, port, *, learn_topology):
         """Keep phase labels as topology evidence, never decode signed values."""
         raw = []
         for sample in samples:
@@ -1344,7 +1344,15 @@ class ChargePoint(cp):
                 if phase and location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
                     continue
                 if sample.get("format", "Raw") != "Raw":
-                    if phase in ("L2", "L3", "L2-N", "L3-N"):
+                    if learn_topology and phase in (
+                        "L2",
+                        "L3",
+                        "L2-N",
+                        "L3-N",
+                        "L1-L2",
+                        "L2-L3",
+                        "L3-L1",
+                    ):
                         self._multiphase_locations.setdefault(port, set()).add(location)
                         if meter := self._boot_registers.get(port):
                             meter.multiphase.add(location)
@@ -3281,7 +3289,9 @@ class ChargePoint(cp):
             visible = None
             port = connector_id or (1 if self.num_connectors == 1 else 0)
             samples = self._raw_import_samples(
-                bucket.get(om.sampled_value.name, []), port
+                bucket.get(om.sampled_value.name, []),
+                port,
+                learn_topology=track_register or not transaction_id,
             )
             if track_register:
                 inlet = self._periodic_phase_totals(samples)
