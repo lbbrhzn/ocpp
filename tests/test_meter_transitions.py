@@ -256,9 +256,17 @@ async def test_unknown_location_cannot_advance_meter(hass):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("extra", ["none", "clock", "explicit"])
-async def test_clock_outlet_over_periodic_inlet(hass, reverse, extra):
+@pytest.mark.parametrize("location", ["Inlet", "EV", "Body", "Cable"])
+@pytest.mark.parametrize("first", [True, False])
+async def test_clock_outlet_over_secondary_meter(hass, reverse, extra, location, first):
     """A secondary periodic group cannot displace an aligned outlet sum."""
-    cp, tx = await _station(hass)
+    if first:
+        cp = _mk_cp(hass, connectors=2)
+        await _settle(hass, cp)
+        tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+        cp.on_start_transaction(2, "B", 200000)
+    else:
+        cp, tx = await _station(hass)
     bucket = _reading(56, 0)
     samples = [
         {
@@ -271,14 +279,16 @@ async def test_clock_outlet_over_periodic_inlet(hass, reverse, extra):
         }
         for ctx, loc, value in [
             ("Sample.Clock", "Outlet", "35"),
-            ("Sample.Periodic", "Inlet", "36"),
+            ("Sample.Periodic", location, "36"),
         ]
         for p in ("L1", "L2", "L3")
     ]
     if extra == "clock":
-        samples.extend([{**s, "location": "Inlet", "value": "37"} for s in samples[:3]])
+        samples.extend(
+            [{**s, "location": location, "value": "37"} for s in samples[:3]]
+        )
     if extra == "explicit":
-        samples = samples[:3] + _reading(56, 108, location="Inlet")["sampled_value"]
+        samples = samples[:3] + _reading(56, 108, location=location)["sampled_value"]
     bucket["sampled_value"] = samples[::-1] if reverse else samples
     cp.on_meter_values(1, [bucket], transaction_id=tx)
     await hass.async_block_till_done()
@@ -287,3 +297,8 @@ async def test_clock_outlet_over_periodic_inlet(hass, reverse, extra):
     cp.on_stop_transaction(150000, "2026-12-19T17:04:58Z", 4242)
     cp.on_meter_values(1, [bucket], transaction_id=tx)
     assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(57, 110, location="Inlet")], transaction_id=tx)
+    assert cp._metrics[(1, REGISTER)].value == 105
+    cp.on_meter_values(1, [_reading(58, 106)], transaction_id=tx)
+    assert cp._metrics[(1, REGISTER)].value == 106
+    assert cp._metrics[(1, Session.session_energy)].value == 6
