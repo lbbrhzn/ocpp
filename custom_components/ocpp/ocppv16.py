@@ -1671,6 +1671,8 @@ class ChargePoint(cp):
         if start == 0 and selected:
             # The live parser checks zero starts even for non-energy telemetry.
             meter.direct = True
+        if meter.mixed_start:
+            selected = self._without_registers(selected, "Outlet")
         reading, followed = self._boot_energy_evidence(selected)
         if reading is None or (meter.mixed_start and reading.location != "Outlet"):
             return
@@ -3157,17 +3159,15 @@ class ChargePoint(cp):
             for s in raw_group
         ):
             return
-        # Follow the same priority as the live parser. A clock total can
-        # resolve an ambiguous start, but cannot outrank a periodic total.
+        # Restrict both ranking and publication to the same meter.
+        if mixed:
+            selected[:] = self._without_registers(selected, "Outlet")
         reading, _ = self._boot_energy_evidence(selected)
-        if reading is None or reading.context not in (
-            "Sample.Periodic",
-            "Sample.Clock",
+        if (
+            reading is None
+            or reading.location != "Outlet"
+            or reading.context not in ("Sample.Periodic", "Sample.Clock")
         ):
-            return
-        if reading.location != "Outlet":
-            if mixed:
-                selected[:] = self._without_registers(selected)
             return
         if mixed:
             if reading.value < start:
