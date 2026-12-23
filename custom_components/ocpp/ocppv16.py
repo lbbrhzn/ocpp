@@ -1361,6 +1361,13 @@ class ChargePoint(cp):
 
     def _raw_import_samples(self, samples, port, *, learn_topology):
         """Keep phase labels as topology evidence, never decode signed values."""
+        # Preserve the legacy scalar-only fallback. A malformed scalar in
+        # a phase group must not become a zero that outranks its valid sum.
+        has_phases = any(
+            s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.phase)
+            for s in samples
+        )
         raw = []
         for sample in samples:
             if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
@@ -1386,7 +1393,8 @@ class ChargePoint(cp):
                 if sample.get("format", "Raw") != "Raw":
                     continue
                 if (
-                    phase is None
+                    has_phases
+                    and phase is None
                     and self._periodic_total({**sample, om.context: "Sample.Periodic"})
                     is None
                 ):
