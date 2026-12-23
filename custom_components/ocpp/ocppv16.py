@@ -3223,18 +3223,36 @@ class ChargePoint(cp):
             selected, self._multiphase_locations.get(port, ())
         )
         if mixed:
-            # Only retain phase details for contexts with a valid Outlet
-            # total. An unrelated Trigger cannot validate a clock phase.
-            contexts = {item.context or "Sample.Periodic" for item in totals}
-            selected[:] = [
+            # Leave partial Outlet groups intact. Only suppress a lone
+            # first phase if removing a competing meter would promote it.
+            outlet = [
                 item
                 for item in selected
                 if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
                 or (
                     (item.location or "Outlet") == "Outlet"
-                    and (item.context or "Sample.Periodic") in contexts
+                    and isinstance(item.context or "Sample.Periodic", str)
                 )
             ]
+            if len(outlet) != len(selected):
+                other_leg = any(
+                    (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    and item.phase in ("L2", "L3", "L2-N", "L3-N")
+                    for item in outlet
+                )
+                contexts = {
+                    item.context or "Sample.Periodic"
+                    for item in totals
+                    if isinstance(item.context or "Sample.Periodic", str)
+                }
+                selected[:] = [
+                    item
+                    for item in outlet
+                    if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                    or other_leg
+                    or item.phase not in ("L1", "L1-N")
+                    or (item.context or "Sample.Periodic") in contexts
+                ]
         index = self._best_energy_index(totals)
         if index is None:
             return

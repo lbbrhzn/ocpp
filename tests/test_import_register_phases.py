@@ -1005,3 +1005,28 @@ async def test_mixed_clock_leg_is_not_promoted_after_filtering(hass, boot, trigg
     cp.on_meter_values(1, [_timed(13, [_sample(105)])], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 5
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+@pytest.mark.parametrize("inlet", [False, True])
+async def test_mixed_partial_clock_details(hass, invalid, inlet):
+    """Keep useful telemetry and partial phases without inventing a total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    mixed = [_sample(0.2), _sample(102, location="Inlet")]
+    cp.on_meter_values(1, [_timed(1, mixed)], transaction_id=tx)
+    samples = [
+        _sample(33, "L1", context=["invalid"] if invalid else "Sample.Clock"),
+        _sample(34, "L2", context="Sample.Clock"),
+        {"measurand": "Voltage", "unit": "V", "value": "230"},
+    ]
+    if inlet:
+        samples.append(_sample(120, location="Inlet", context="Sample.Clock"))
+    cp.on_meter_values(1, [_timed(2, samples)], transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 230
+    assert cp._metrics[(1, Session.session_energy)].value == 0.2
+    attrs = cp._metrics[(1, REGISTER)].extra_attr
+    assert attrs["L2"] == 34
+    assert attrs.get("L1") == (None if invalid else 33)
+    await hass.async_block_till_done()
