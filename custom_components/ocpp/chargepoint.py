@@ -1914,8 +1914,8 @@ class ChargePoint(cp):
                         ):
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
-                                "%s %s is below meter_start %s %s. Treating this "
-                                "charger as reporting session energy directly.",
+                                "%s %s is below meter_start %s %s. Treating the "
+                                "reading as session energy for this connector.",
                                 csess.session_energy,
                                 target_cid,
                                 value,
