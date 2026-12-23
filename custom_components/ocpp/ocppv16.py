@@ -1925,14 +1925,20 @@ class ChargePoint(cp):
     @staticmethod
     def _register_time(timestamp):
         """Compare instants across offsets, retaining digits beyond microseconds."""
+        if not isinstance(timestamp, str):
+            return None
+        match = re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.]([0-9]+))?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])",
+            timestamp,
+        )
+        if not match:
+            return None
         try:
-            stamp = datetime.fromisoformat(timestamp)
-        except (ValueError, TypeError):
+            stamp = datetime.fromisoformat(timestamp.upper())
+        except ValueError:
             return None
-        if stamp.tzinfo is None:
-            return None
-        fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
-        return stamp, fraction[1][6:].rstrip("0") if fraction else ""
+        return stamp, (match[1] or "")[6:].rstrip("0")
 
     def _select_register(
         self, registers, transaction_id, bucket, readings, stamp

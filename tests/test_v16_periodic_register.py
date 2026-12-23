@@ -4,7 +4,7 @@ import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
 
-from .test_v16_transaction_identity import _mk_cp, _settle
+from .test_v16_transaction_identity import _mk_cp, _settle, frozen_time  # noqa: F401
 
 
 def _reading(second, kwh, **fields):
@@ -78,7 +78,16 @@ async def test_register_clock_and_session_scope(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 3
 
 
-@pytest.mark.parametrize("stamp", [None, "bad", "2026-12-19T17:04:13"])
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        None,
+        "bad",
+        "2026-12-19T17:04:13",
+        "2099-12-19X17:04:13Z",
+        "2099-02-30T17:04:13Z",
+    ],
+)
 async def test_no_order_without_offset(hass, stamp):
     """Do not infer order from an invalid or timezone-naive timestamp."""
     cp = _mk_cp(hass)
@@ -182,7 +191,7 @@ async def test_mixed_registers_keep_existing_priority(hass):
 
 
 @pytest.mark.parametrize("layout", ["alone", "together", "split", "reversed"])
-async def test_stale_bucket_cannot_confirm_activity(hass, layout):
+async def test_stale_bucket_cannot_confirm_activity(hass, layout, frozen_time):  # noqa: F811
     """A queued energy report cannot settle an unattributed stop."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
@@ -191,6 +200,7 @@ async def test_stale_bucket_cannot_confirm_activity(hass, layout):
     cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
     assert 1 in cp._tx_indeterminate
+    frozen_time["now"] += 300
     delayed = _reading(40, 102)
     reports = [delayed]
     voltage = _reading(40, 231, measurand="Voltage", unit="V")
@@ -204,8 +214,10 @@ async def test_stale_bucket_cannot_confirm_activity(hass, layout):
         assert cp._metrics[(1, "Voltage")].value == 231
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 5
+    assert cp._metrics[(1, Session.session_time)].value == 0
     cp.on_meter_values(1, [_reading(52, 106)], transaction_id=tx)
     assert 1 not in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_time)].value == 5
 
 
 @pytest.mark.parametrize(
