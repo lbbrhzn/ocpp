@@ -795,3 +795,72 @@ async def test_bad_clock_in_recovery_batch(hass, position):
     assert cp._metrics[(1, Session.meter_start)].value == 101
     assert cp._metrics[(1, REGISTER)].value == 102
     assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+@pytest.mark.parametrize("start", [0, 120000])
+@pytest.mark.parametrize("location", ["Outlet", None])
+async def test_independent_meter_change(hass, start, location):
+    """Only apply a lifetime floor at the meter that supplied it."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120, location="Inlet")])
+    cp.on_start_transaction(1, "A", start)
+    extra = {"location": location} if location else {}
+    for value, expected in [(105, 105), (106, 106), (1, 106)]:
+        _report(cp, [_sample(value, **extra)])
+        assert cp._metrics[(1, REGISTER)].value == expected
+    await hass.async_block_till_done()
+
+
+async def test_boot_forgets_phase_layout(hass):
+    """A charger can return with a single-phase meter after reboot."""
+    cp = _mk_cp201(hass)
+    cp.post_connect_success = True
+    cp._set_meter_values("Started", [_timed(1, _phases(35000))], 1, 1)
+    cp.on_boot_notification({"vendor_name": "test", "model": "test"}, "PowerUp")
+    cp._set_meter_values(
+        "Started", [_timed(2, [{"value": 100000, "phase": "L1"}])], 1, 1
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+
+
+async def test_late_clock_cannot_undo_periodic_total(hass):
+    """A clock sample can postdate the start yet trail an applied register."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [_timed(1, [{"value": 100000, "context": "Transaction.Begin"}])],
+        1,
+        1,
+    )
+    cp._set_meter_values("Updated", [_timed(3, [{"value": 110000}])], 1, 1)
+    cp._set_meter_values(
+        "Updated", [_timed(2, [{"value": 105000, "context": "Sample.Clock"}])], 1, 1
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 110
+    assert cp._metrics[(1, Session.session_energy)].value == 10
+
+
+async def test_new_end_without_start_uses_own_meter(hass):
+    """A completed Inlet transaction cannot hide a new Outlet total."""
+    cp = _mk_cp201(hass)
+    for seq, (kind, tx, location, value) in enumerate(
+        [
+            ("Started", "A", "Inlet", 100000),
+            ("Ended", "A", "Inlet", 101000),
+            ("Ended", "B", "Outlet", 120000),
+        ]
+    ):
+        cp.on_transaction_event(
+            kind,
+            f"2026-01-01T00:00:0{seq}Z",
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": tx},
+            evse={"id": 1, "connector_id": 1},
+            meter_value=[{"sampled_value": [{"value": value, "location": location}]}],
+        )
+        assert cp._metrics[(1, REGISTER)].value == value / 1000
+    await hass.async_block_till_done()

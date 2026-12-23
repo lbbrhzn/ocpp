@@ -242,6 +242,7 @@ class ChargePoint(cp):
             dict[int, tuple[_BootMeter, float, str | None, dict]] | None
         ) = None
         self._mixed_start: set[int] = set()
+        self._start_location: dict[int, str] = {}
         self._stopped_energy: dict[int, float] = {}
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
@@ -557,6 +558,7 @@ class ChargePoint(cp):
         self._meter_origin.pop(connector_id, None)
         self._multiphase_locations.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
+        self._start_location.pop(connector_id, None)
         meter = self._retire_boot_meter(connector_id)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
@@ -1044,10 +1046,18 @@ class ChargePoint(cp):
             # An unattributed session total cannot replace a cumulative
             # register. Independent cumulative readings remain publishable.
             start = self._session_meter_start(port)
-            if start == 0 or port in self._session_energy_sources:
-                previous = self._metrics[(port, DEFAULT_MEASURAND)]
-                if previous.unit == HA_ENERGY_UNIT and isinstance(
-                    previous.value, (float, int)
+            location = attributes.get(om.location) or "Outlet"
+            previous = self._metrics[(port, DEFAULT_MEASURAND)]
+            if (
+                start == 0
+                or port in self._session_energy_sources
+                or location != self._start_location.get(port, "Outlet")
+            ):
+                start = None
+                if (
+                    (previous.extra_attr.get(om.location) or "Outlet") == location
+                    and previous.unit == HA_ENERGY_UNIT
+                    and isinstance(previous.value, (float, int))
                 ):
                     start = previous.value
             if start is not None and value < start - SESSION_ENERGY_DETECT_TOLERANCE:
@@ -1110,6 +1120,11 @@ class ChargePoint(cp):
             self._select_live_phases(
                 port, meter, attributes.get(om.location) or "Outlet"
             )
+        if measurand == DEFAULT_MEASURAND and om.context in attributes:
+            attributes = {
+                **attributes,
+                om.location: attributes.get(om.location) or "Outlet",
+            }
         super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
 
     def _visible_location(self, port, meter):
@@ -3830,6 +3845,12 @@ class ChargePoint(cp):
             self._retire_boot_meter(connector_id)
             if stamp := self._register_time(kwargs.get("timestamp")):
                 self._meter_origin[connector_id] = stamp
+            self._start_location[connector_id] = (
+                self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.get(
+                    om.location
+                )
+                or "Outlet"
+            )
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)

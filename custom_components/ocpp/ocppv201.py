@@ -1323,6 +1323,7 @@ class ChargePoint(cp):
         # values. Keep the id available for a remote stop, but do not attach
         # the preceding generation's timer, token or meter baseline to the next
         # online event carrying that same id.
+        self._multiphase_locations.clear()
         self._meter_location.clear()
         self._meter_origin.clear()
         self._tx_start_time.clear()
@@ -1654,8 +1655,27 @@ class ChargePoint(cp):
                 and item.context == ReadingContextEnumType.sample_clock.value
             )
 
+        # Only a cumulative reading in this session establishes a floor.
+        # The previous transaction's lifetime total may belong to another meter.
+        floor = None
+        if (
+            not new_baseline
+            and port not in self._session_energy_sources
+            and (self._metrics[(port, csess.session_energy)].value or 0) > 0
+        ):
+            floor = self._metrics[
+                (port, MeasurandEnumType.energy_active_import_register.value)
+            ].value
         for bucket, report in zip(buckets, reports, strict=True):
-            if not any(map(aligned, bucket)):
+            totals = self._import_register_totals(bucket, multiphase=locations)
+            index = self._best_energy_index(totals)
+            if index is None:
+                continue
+            item = totals[index]
+            value = cp.get_energy_kwh(item)
+            if not aligned(item):
+                if value > start:
+                    floor = value
                 continue
             try:
                 delta = (
@@ -1664,20 +1684,14 @@ class ChargePoint(cp):
                 ).total_seconds()
             except (KeyError, ValueError, TypeError):
                 delta = None
-            if (delta is None and not new_baseline) or (
-                delta is not None and delta > 0
-            ):
-                continue
-            clocks = [
-                item
-                for item in self._import_register_totals(bucket, multiphase=locations)
-                if aligned(item)
-            ]
-            if clocks and (
-                (delta is not None and delta < 0)
-                or all(cp.get_energy_kwh(item) < start for item in clocks)
+            if (
+                (floor is not None and value < floor)
+                or (delta is not None and delta < 0)
+                or (value < start and (delta == 0 or (delta is None and new_baseline)))
             ):
                 bucket[:] = [item for item in bucket if not aligned(item)]
+            elif value > start:
+                floor = value
 
     def _set_meter_values(
         self,
@@ -2014,11 +2028,9 @@ class ChargePoint(cp):
             if not is_ended:
                 self._metrics[(global_idx, csess.transaction_id)].value = tx_id
 
-        # Ended leaves the completed session visible. A new online Updated
-        # can arrive without Started and must establish its own baseline.
-        if foreign_online or (
-            not current_tx_id and not offline and not is_started and not is_ended
-        ):
+        # The first online event after a completed session may be Updated
+        # or Ended. Neither can inherit the completed session's meter.
+        if foreign_online or (not current_tx_id and not offline and not is_started):
             self._metrics[(global_idx, csess.meter_start)].value = None
             self._session_energy_sources.discard(global_idx)
             self._metrics[(global_idx, csess.session_energy)].value = None
