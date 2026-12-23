@@ -1729,7 +1729,7 @@ class ChargePoint(cp):
                 start is not None
                 and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
-                meter.mixed_start = (
+                meter.mixed_start = meter.mixed_start or (
                     not meter.direct
                     and reading.location == "Outlet"
                     and start != 0
@@ -1802,6 +1802,13 @@ class ChargePoint(cp):
         attrs = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
         for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
             attrs.pop(phase, None)
+
+    def _new_boot_meter(self, port):
+        """Keep an unresolved meter choice across a clock change."""
+        return _BootMeter(
+            direct=port in self._session_energy_sources,
+            mixed_start=port in self._mixed_start,
+        )
 
     def _accept_new_clock(self):
         """Apply the latest post-boot total if the trigger was not accepted."""
@@ -3535,8 +3542,8 @@ class ChargePoint(cp):
             if self._pending_totals is not None:
                 # A connector can first report while the trigger is pending.
                 if connector_id not in self._boot_registers:
-                    self._boot_registers[connector_id] = _BootMeter(
-                        direct=connector_id in self._session_energy_sources
+                    self._boot_registers[connector_id] = self._new_boot_meter(
+                        connector_id
                     )
                 self._boot_registers[connector_id].multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
@@ -3781,8 +3788,7 @@ class ChargePoint(cp):
             self._pending_totals = {}
             self._boot_sequence = 0
             self._boot_registers = {
-                port: _BootMeter(direct=port in self._session_energy_sources)
-                for port in self._last_register
+                port: self._new_boot_meter(port) for port in self._last_register
             }
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
