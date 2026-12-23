@@ -24,6 +24,16 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
+If a session ends during a boot request, a valid closing register takes precedence over a provisional reading. If the closing register is below the starting value, Home Assistant can use the last matching cumulative reading to calculate session energy, even across a reconnect. A delayed reading below the starting value cannot establish session-relative reporting on a discarded clock.
+
+When a charger sends a low Outlet reading together with a cumulative Inlet reading, a later cumulative Outlet reading (periodic or clock-aligned) can resume the calculation from the session start. A complete clock-aligned Outlet phase group can resolve the reporting mode even during clock recovery. This alone does not confirm that charging is still active after an ambiguous stop. Individual phases of a known multiphase meter are kept as details until a total is available.
+
+Home Assistant compares clock-aligned readings with the charger’s reported start time when available. On OCPP 1.6, an unassigned periodic reading below the starting register is excluded from the lifetime total during charging. With a zero start, this check uses the last known lifetime total. On OCPP 2.0.1, the starting reading and the live total must refer to the same meter.
+
+During an OCPP 1.6 transaction, Home Assistant compares independent periodic readings with the last known total at the same meter location. Inlet and Outlet readings can use different scales. If a complete Outlet phase total is stale, a valid independent Inlet reading in the same report can still update the lifetime sensor. A spontaneous charger reboot starts fresh meter comparisons. An accepted boot request retains the limits established by the published totals.
+
+On OCPP 2.0.1, the first live import after a reboot establishes the meter location. Queued offline updates cannot establish that baseline. Once a cumulative reading has advanced, a lower clock-aligned value alone does not switch the session to direct reporting, even with a newer timestamp.
+
 ## Removing a charge point
 
 If you decommission a charger — or it was added by mistake — you can remove its device from Home Assistant: **Settings → Devices**, select the charger's device, open the menu (⋮) and choose **Delete**.

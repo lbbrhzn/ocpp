@@ -41,6 +41,7 @@ from ocpp.v201.enums import (
 )
 
 from .chargepoint import (
+    SESSION_ENERGY_DETECT_TOLERANCE,
     SetVariableResult,
     MeasurandValue,
 )
@@ -133,6 +134,10 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._meter_location: dict[int, str] = {}
+        self._awaiting_live_meter: set[int] = set()
+        self._meter_origin: dict[int, str] = {}
+        self._cumulative_floor: dict[int, float] = {}
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
         self._global_to_evse: dict[int, tuple[int, int]] = {}
@@ -1307,6 +1312,7 @@ class ChargePoint(cp):
         # a boot. Ordering history from the preceding charger generation must
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
+        self._session_energy_sources.clear()
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
             transaction = self._metrics.get((connector_id, csess.transaction_id))
@@ -1320,6 +1326,11 @@ class ChargePoint(cp):
         # values. Keep the id available for a remote stop, but do not attach
         # the preceding generation's timer, token or meter baseline to the next
         # online event carrying that same id.
+        self._multiphase_locations.clear()
+        self._meter_location.clear()
+        self._awaiting_live_meter = connector_ids.copy()
+        self._meter_origin.clear()
+        self._cumulative_floor.clear()
         self._tx_start_time.clear()
         for connector_id in connector_ids:
             for measurand in {
@@ -1638,6 +1649,57 @@ class ChargePoint(cp):
             self.fire_authorization_event(token, status)
         return call_result.Authorize(id_token_info={"status": status})
 
+    def _filter_clock_history(self, buckets, reports, port, locations, new_baseline):
+        """Compare aligned totals with the meter's own clock across events."""
+        origin = self._meter_origin.get(port)
+        start = self._metrics[(port, csess.meter_start)].value
+
+        def aligned(item):
+            return (
+                item.measurand == MeasurandEnumType.energy_active_import_register.value
+                and item.context == ReadingContextEnumType.sample_clock.value
+            )
+
+        # Only a cumulative reading in this session establishes a floor.
+        # The previous transaction's lifetime total may belong to another meter.
+        # Session energy is rounded for display and can hide sub-Wh progress.
+        direct = port in self._session_energy_sources
+        floor = None if direct else self._cumulative_floor.get(port)
+        for bucket, report in zip(buckets, reports, strict=True):
+            totals = self._import_register_totals(bucket, multiphase=locations)
+            index = self._best_energy_index(totals)
+            if index is None:
+                continue
+            item = totals[index]
+            value = cp.get_energy_kwh(item)
+            if not aligned(item):
+                if value < start - SESSION_ENERGY_DETECT_TOLERANCE:
+                    direct = True
+                # Even in direct mode, guard against an older clock reading
+                # in this event without carrying the old cumulative baseline.
+                if direct or value > start:
+                    floor = value
+                continue
+            try:
+                delta = (
+                    datetime.fromisoformat(report["timestamp"])
+                    - datetime.fromisoformat(origin)
+                ).total_seconds()
+            except (KeyError, ValueError, TypeError):
+                delta = None
+            if (
+                (floor is not None and value < floor)
+                or (delta is not None and delta < 0)
+                or (value < start and (delta == 0 or (delta is None and new_baseline)))
+            ):
+                bucket[:] = [item for item in bucket if not aligned(item)]
+            elif direct or value > start:
+                floor = value
+        if not direct and floor is not None:
+            self._cumulative_floor[port] = floor
+        else:
+            self._cumulative_floor.pop(port, None)
+
     def _set_meter_values(
         self,
         tx_event_type: str,
@@ -1646,6 +1708,7 @@ class ChargePoint(cp):
         connector_id: int,
         *,
         applies_to_current_transaction: bool = True,
+        offline: bool = False,
     ):
         if not applies_to_current_transaction:
             # Metrics are current-state storage, not an event archive.  A
@@ -1653,6 +1716,15 @@ class ChargePoint(cp):
             # (or any flow/session metric) back after transaction B has begun.
             return
         global_idx: int = self._pair_to_global(evse_id, connector_id)
+        start = self._metrics[(global_idx, csess.meter_start)]
+        # A retained transaction id permits a remote stop after boot,
+        # but queued imports cannot choose the live meter or phase layout.
+        defer_imports = (
+            offline
+            and global_idx in self._awaiting_live_meter
+            and start.value is None
+            and tx_event_type == TransactionEventEnumType.updated.value
+        )
         converted_values: list[list[MeasurandValue]] = []
         for meter_value in meter_values:
             measurands: list[MeasurandValue] = []
@@ -1660,6 +1732,12 @@ class ChargePoint(cp):
                 measurand: str = sampled_value.get(
                     "measurand", MeasurandEnumType.energy_active_import_register.value
                 )
+                if (
+                    defer_imports
+                    and measurand
+                    == MeasurandEnumType.energy_active_import_register.value
+                ):
+                    continue
                 value: float = sampled_value["value"]
                 context: str = sampled_value.get("context", None)
                 phase: str = sampled_value.get("phase", None)
@@ -1674,26 +1752,78 @@ class ChargePoint(cp):
                 )
             converted_values.append(measurands)
 
-        if applies_to_current_transaction and (
-            (tx_event_type == TransactionEventEnumType.started.value)
-            or (
-                (tx_event_type == TransactionEventEnumType.updated.value)
-                and (self._metrics[(global_idx, csess.meter_start)].value is None)
-            )
+        if tx_event_type == TransactionEventEnumType.started.value:
+            self._session_energy_sources.discard(global_idx)
+            # Partial phase evidence must not inherit a previous session.
+            start.value = None
+            self._metrics[(global_idx, csess.session_energy)].value = None
+        # Inspect the whole event before an isolated early phase can
+        # switch a cumulative session to direct reporting.
+        locations = self._multiphase_locations.setdefault(global_idx, set())
+        locations.update(
+            item.location or "Outlet"
+            for bucket in converted_values
+            for item in bucket
+            if item.measurand == MeasurandEnumType.energy_active_import_register.value
+            and item.phase in ("L2", "L3", "L2-N", "L3-N")
+            and isinstance(item.location or "Outlet", str)
+        )
+        new_baseline = start.value is None
+        if new_baseline:
+            self._meter_origin.pop(global_idx, None)
+            self._cumulative_floor.pop(global_idx, None)
+            self._meter_location.pop(global_idx, None)
+        if new_baseline and tx_event_type in (
+            TransactionEventEnumType.started.value,
+            TransactionEventEnumType.updated.value,
         ):
-            energy_measurand = MeasurandEnumType.energy_active_import_register.value
-            for meter_value in converted_values:
-                for measurand_item in meter_value:
-                    if measurand_item.measurand == energy_measurand:
-                        energy_value = cp.get_energy_kwh(measurand_item)
-                        energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].value = energy_value
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].unit = energy_unit
+            candidates = [
+                (position, item)
+                for position, bucket in enumerate(converted_values)
+                for item in self._import_register_totals(
+                    bucket, baseline=True, multiphase=locations
+                )
+            ]
+            # A Begin at another meter cannot anchor the live register.
+            live = self._best_energy_index([item for _, item in candidates])
+            if live is not None:
+                reading = candidates[live][1]
+                if reading.context != ReadingContextEnumType.sample_clock.value:
+                    location = reading.location or "Outlet"
+                    candidates = [
+                        pair
+                        for pair in candidates
+                        if (pair[1].location or "Outlet") == location
+                    ]
+            index = self._best_energy_index(
+                [item for _, item in candidates], baseline=True
+            )
+            if index is not None:
+                origin, initial = candidates[index]
+                self._meter_location[global_idx] = initial.location or "Outlet"
+                start.value = cp.get_energy_kwh(initial)
+                start.unit = HA_ENERGY_UNIT
+                stamp = meter_values[origin].get("timestamp")
+                if isinstance(stamp, str):
+                    self._meter_origin[global_idx] = stamp
 
+        # Meter values from another location cannot share this baseline.
+        if location := self._meter_location.get(global_idx):
+            for bucket in converted_values:
+                bucket[:] = [
+                    item
+                    for item in bucket
+                    if item.measurand
+                    != MeasurandEnumType.energy_active_import_register.value
+                    or (item.location or "Outlet") == location
+                ]
+
+            if new_baseline or global_idx in self._meter_origin:
+                self._filter_clock_history(
+                    converted_values, meter_values, global_idx, locations, new_baseline
+                )
+
+        # Session detection belongs to the current transaction on this connector.
         self.process_measurands(
             converted_values, applies_to_current_transaction, global_idx
         )
@@ -1918,11 +2048,16 @@ class ChargePoint(cp):
             self._tx_last_seen.pop(global_idx, None)
             self._metrics[(global_idx, csess.transaction_id)].value = ""
             self._metrics[(global_idx, cstat.id_tag)].value = ""
-            self._metrics[(global_idx, csess.meter_start)].value = None
-            self._metrics[(global_idx, csess.session_energy)].value = None
-            self._metrics[(global_idx, csess.session_time)].value = None
             if not is_ended:
                 self._metrics[(global_idx, csess.transaction_id)].value = tx_id
+
+        # The first online event after a completed session may be Updated
+        # or Ended. Neither can inherit the completed session's meter.
+        if foreign_online or (not current_tx_id and not offline and not is_started):
+            self._metrics[(global_idx, csess.meter_start)].value = None
+            self._session_energy_sources.discard(global_idx)
+            self._metrics[(global_idx, csess.session_energy)].value = None
+            self._metrics[(global_idx, csess.session_time)].value = None
 
         meter_values: list[dict] = kwargs.get("meter_value", [])
         self._set_meter_values(
@@ -1931,7 +2066,16 @@ class ChargePoint(cp):
             evse_id,
             evse_conn_id,
             applies_to_current_transaction=applies_to_current_transaction,
+            offline=offline,
         )
+
+        if applies_to_current_transaction and (
+            is_started
+            or is_ended
+            or foreign_online
+            or global_idx in self._meter_location
+        ):
+            self._awaiting_live_meter.discard(global_idx)
 
         if applies_to_current_transaction and "charging_state" in transaction_info:
             state = transaction_info["charging_state"]
