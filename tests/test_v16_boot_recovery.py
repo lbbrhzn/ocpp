@@ -1446,3 +1446,21 @@ async def test_mixed_clock_candidate_matches_publication(hass):
     cp.on_meter_values(1, [_reading(59, 107)], transaction_id=tx)
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 8
+
+
+@pytest.mark.parametrize("fractional_wh", [True, False])
+async def test_mixed_clock_exact_periodic_match(hass, fractional_wh):
+    """An identical periodic total can catch up despite conversion or L1 rounding."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    raw = "105000.07" if fractional_wh else "106000"
+    group = _reading(57, raw, context="Sample.Clock", unit="Wh")
+    if not fractional_wh:
+        group["sampled_value"] += _reading(
+            57, "106.000000000000001", phase="L1", context="Sample.Clock"
+        )["sampled_value"]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(58, raw, unit="Wh")], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
