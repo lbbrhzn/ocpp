@@ -334,7 +334,7 @@ class ChargePoint(cp):
         self._schedule_connections = {}
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
-        self._charger_reports_session_energy = False
+        self._session_energy_sources: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -1704,6 +1704,10 @@ class ChargePoint(cp):
             return measurand_value.value / 1000
         return measurand_value.value
 
+    def _energy_source(self, connector_id: int) -> int:
+        """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
+        return connector_id if self._ocpp_version == OcppVersion.V16 else 0
+
     def process_measurands(
         self,
         meter_values: list[list[MeasurandValue]],
@@ -1817,7 +1821,7 @@ class ChargePoint(cp):
 
                 if self._metrics[(connector_id, csess.meter_start)].value == 0:
                     # Charger reports Energy.Active.Import.Register directly as Session energy for transactions.
-                    self._charger_reports_session_energy = True
+                    self._session_energy_sources.add(self._energy_source(connector_id))
 
                 if phase is None:
                     is_eair = measurand == DEFAULT_MEASURAND
@@ -1845,6 +1849,7 @@ class ChargePoint(cp):
                     if is_eair and idx != best_eair_idx:
                         continue
 
+                    source = self._energy_source(target_cid)
                     # A transaction-bound EAIR sample below meter_start cannot
                     # be a lifetime register reading: the charger is reporting
                     # SESSION energy in MeterValues while StartTransaction
@@ -1856,7 +1861,7 @@ class ChargePoint(cp):
                     if (
                         is_eair
                         and is_transaction
-                        and not self._charger_reports_session_energy
+                        and source not in self._session_energy_sources
                     ):
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
                         if (
@@ -1867,8 +1872,8 @@ class ChargePoint(cp):
                         ):
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
-                                "%s %s is below meter_start %s %s. Treating this "
-                                "charger as reporting session energy directly.",
+                                "%s %s is below meter_start %s %s. Treating the "
+                                "reading as session energy for this connector.",
                                 csess.session_energy,
                                 target_cid,
                                 value,
@@ -1876,7 +1881,7 @@ class ChargePoint(cp):
                                 ms_metric.value,
                                 ms_metric.unit,
                             )
-                            self._charger_reports_session_energy = True
+                            self._session_energy_sources.add(source)
 
                     # Determine whether to skip writing EAIR to the main metric:
                     # - Skip only if this is an EAIR reading,
@@ -1889,7 +1894,7 @@ class ChargePoint(cp):
                     # it is safe to write the metric normally.
                     skip_eair = (
                         is_eair
-                        and self._charger_reports_session_energy
+                        and source in self._session_energy_sources
                         and is_transaction
                     )
 
@@ -1907,7 +1912,7 @@ class ChargePoint(cp):
 
                     # Session handling, only for EAIR during a transaction (per-connector)
                     if is_transaction and is_eair:
-                        if self._charger_reports_session_energy:
+                        if source in self._session_energy_sources:
                             # Charger reports session energy directly; ignore Transaction.Begin.
                             if context != ReadingContext.transaction_begin.value:
                                 self._metrics[

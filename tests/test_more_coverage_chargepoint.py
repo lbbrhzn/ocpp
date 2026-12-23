@@ -549,7 +549,7 @@ async def test_session_and_lifetime_eair_distinction(hass):
     srv._ocpp_version = "1.6"
 
     # Simulate charger that reports session energy directly (meter_start == 0).
-    srv._charger_reports_session_energy = True
+    srv._session_energy_sources.add(1)
 
     # 1) In-transaction EAIR reading (5000 Wh -> 5.0 kWh).
     tx_samples = [[MeasurandValue(None, 5000.0, None, None, None, None)]]
@@ -587,7 +587,6 @@ async def test_session_and_lifetime_eair_distinction(hass):
         fake_settings,
     )
     srv2._ocpp_version = "1.6"
-    srv2._charger_reports_session_energy = False
 
     # 1) In-transaction EAIR reading (5000 Wh -> 5.0 kWh) should write lifetime EAIR metric.
     tx_samples2 = [[MeasurandValue(None, 5000.0, None, None, None, None)]]
@@ -617,7 +616,6 @@ async def test_session_and_lifetime_eair_distinction(hass):
         fake_settings,
     )
     srv3._ocpp_version = "1.6"
-    srv3._charger_reports_session_energy = False
 
     # 1) Set baseline meter_start (Car plugged in at 10.0 kWh)
     # The correct string key is "Energy.Meter.Start"
