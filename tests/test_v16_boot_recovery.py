@@ -1215,3 +1215,36 @@ async def test_mixed_periodic_outlet_phase(hass, reverse, boot):
     else:
         await report()
     assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("second", [0, 1, 2])
+@pytest.mark.parametrize("with_inlet", [False, True])
+async def test_boot_outlet_phase_after_clock_resolution(hass, second, with_inlet):
+    """The first periodic phase may arrive after a clock established the mode."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        group = _reading(1, 103, context="Sample.Clock")
+        group["sampled_value"] += _reading(1, 120, location="Inlet")["sampled_value"]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    phase = _reading(second, 104 if second > 1 else 0.2, phase="L1")
+    if with_inlet:
+        phase["sampled_value"] += _reading(second, 121, location="Inlet")[
+            "sampled_value"
+        ]
+    cp.on_meter_values(1, [phase], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == (4 if second > 1 else 3)
+
+
+async def test_mixed_invalid_outlet_clock(hass):
+    """Do not publish an invalid clock value as zero alongside a valid Inlet."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    group = _reading(57, "invalid", context="Sample.Clock")
+    group["sampled_value"] += _reading(57, 120, location="Inlet")["sampled_value"]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.2
