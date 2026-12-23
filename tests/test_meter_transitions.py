@@ -470,3 +470,20 @@ async def test_default_clock_group_requires_valid_legs(hass, bound, last):
         cp.on_meter_values(1, [bucket], **kwargs)
         assert cp._metrics[(1, REGISTER)].value == (108 if second == 57 else 105)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_independent_clock_group_uses_complete_outlet(hass, reverse):
+    """An extra Inlet leg must not disqualify an untagged Outlet total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    bucket = _reading(55, 0)
+    samples = [
+        {"phase": p, "unit": "kWh", "value": "35", "context": "Sample.Clock"}
+        for p in ("L1", "L2", "L3")
+    ]
+    samples.append({**samples[0], "location": "Inlet", "value": "150"})
+    bucket["sampled_value"] = samples[::-1] if reverse else samples
+    cp.on_meter_values(1, [bucket])
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105

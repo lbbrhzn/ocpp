@@ -3668,7 +3668,7 @@ class ChargePoint(cp):
             samples = self._raw_import_samples(bucket.get(om.sampled_value.name, []))
             if track_register:
                 secondary = self._periodic_phase_totals(samples)
-                samples = self._select_clock_location(samples, latest)
+            samples = self._select_clock_location(samples, latest)
             port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
