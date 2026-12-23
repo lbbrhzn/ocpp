@@ -3313,8 +3313,10 @@ class ChargePoint(cp):
         if legs:
             total = self._phase_sum(legs)
         else:
-            # Match the winning scalar or single-phase reading before
-            # recovering its precision from the wire value.
+            # An explicit total takes precedence over an isolated leg.
+            clock = [s for s in clock if s.get(om.phase) is None] or clock
+            # Rank as the parser does (first wins a float tie), but retain
+            # the original decimal reading for the periodic comparison.
             candidates = (
                 self._periodic_total(
                     {**s, om.context: "Sample.Periodic", om.phase: None}
@@ -3323,7 +3325,8 @@ class ChargePoint(cp):
                 if s.get(om.phase) in (None, "L1", "L1-N")
             )
             total = max(
-                (raw for raw in candidates if raw is not None and float(raw) == value),
+                (raw for raw in candidates if raw is not None),
+                key=float,
                 default=Decimal(str(value)),
             )
         if latest is None:
