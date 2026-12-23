@@ -2933,17 +2933,19 @@ class ChargePoint(cp):
         # Telemetry at the same instant as a repeated register is not new
         # activity, even when sent in a separate group or message.
         fresh = previous is None or stamp is None or stamp > previous
-        # Invalid periodic totals must not become zero through the generic
+        # Invalid scalar totals must not become zero through the generic
         # parser or settle an uncertain stop. Leave other telemetry alone.
         samples = [
             sample
             for sample in samples
             if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or sample.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            or sample.get(om.context, "Sample.Periodic")
+            not in ("Sample.Periodic", "Sample.Clock")
             or sample.get(om.phase) is not None
             or (
                 sample.get("format", "Raw") == "Raw"
-                and self._periodic_total(sample) is not None
+                and self._periodic_total({**sample, om.context: "Sample.Periodic"})
+                is not None
             )
         ]
         # Mirror first-L1 normalization before selecting the periodic
@@ -2967,7 +2969,9 @@ class ChargePoint(cp):
                 and (
                     latest is None
                     or (latest.location != "Outlet" and location == "Outlet")
-                    or (mixed_start and latest.highest is None and location == "Outlet")
+                    or (
+                        latest.highest is None and latest.location == location and fresh
+                    )
                 )
                 and location not in multiphase
                 and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
