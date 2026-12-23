@@ -1174,15 +1174,11 @@ class ChargePoint(cp):
                 om.location: attributes.get(om.location) or "Outlet",
             }
             location = attributes[om.location]
-            if (
-                not meter
-                and not is_transaction
-                and (
-                    self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
-                        om.location, "Outlet"
-                    )
-                    != location
+            if not meter and (
+                self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
+                    om.location, "Outlet"
                 )
+                != location
             ):
                 self._clear_register_phases(port)
             if floors is not None and location in (

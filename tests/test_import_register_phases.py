@@ -1319,3 +1319,35 @@ async def test_direct_outlet_keeps_inlet_phase_details(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 3
     assert metric.value == 125
     assert "L1" not in metric.extra_attr
+
+
+async def test_direct_clock_behind_periodic_in_same_event(hass):
+    """An earlier clock sample cannot undo the latest periodic update."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [_timed(1, [{"value": 0}])], 1, 1)
+    cp._set_meter_values(
+        "Updated",
+        [
+            _timed(3, [{"value": 3000}]),
+            _timed(2, [{"value": 2000, "context": "Sample.Clock"}]),
+        ],
+        1,
+        1,
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+async def test_outlet_replaces_populated_inlet_phases(hass):
+    """A selected outlet must replace all previously visible inlet phases."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(40, p, location="Inlet") for p in ("L1", "L2", "L3")])
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    _report(
+        cp, [_sample(110), _sample(35, "L1"), _sample(36, "L2"), _sample(39, "L3")], tx
+    )
+    await hass.async_block_till_done()
+    metric = cp._metrics[(1, REGISTER)]
+    assert metric.value == 110
+    assert [metric.extra_attr[p] for p in ("L1", "L2", "L3")] == [35, 36, 39]

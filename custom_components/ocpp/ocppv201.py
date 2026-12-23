@@ -1675,8 +1675,9 @@ class ChargePoint(cp):
             if not aligned(item):
                 if value < start - SESSION_ENERGY_DETECT_TOLERANCE:
                     direct = True
-                    floor = None
-                elif not direct and value > start:
+                # Even in direct mode, guard against an older clock reading
+                # in this event without carrying the old cumulative baseline.
+                if direct or value > start:
                     floor = value
                 continue
             try:
@@ -1692,9 +1693,9 @@ class ChargePoint(cp):
                 or (value < start and (delta == 0 or (delta is None and new_baseline)))
             ):
                 bucket[:] = [item for item in bucket if not aligned(item)]
-            elif not direct and value > start:
+            elif direct or value > start:
                 floor = value
-        if floor is not None:
+        if not direct and floor is not None:
             self._cumulative_floor[port] = floor
         else:
             self._cumulative_floor.pop(port, None)
