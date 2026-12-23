@@ -1703,7 +1703,7 @@ class ChargePoint(cp):
             # The live parser checks zero starts even for non-energy telemetry.
             meter.direct = True
         reading, followed = self._boot_energy_evidence(selected)
-        if reading is None:
+        if reading is None or (meter.mixed_start and reading.location != "Outlet"):
             return
         if (
             meter.replay_phase_location
@@ -1721,7 +1721,12 @@ class ChargePoint(cp):
         meter.latest = (self._boot_sequence, reading)
         # A low Outlet reading paired with a cumulative Inlet is ambiguous
         # on a provisional clock. A later cumulative Outlet resolves it.
-        if meter.mixed_start and start is not None and reading.value >= start:
+        if (
+            meter.mixed_start
+            and reading.context in ("Sample.Periodic", "Sample.Clock")
+            and start is not None
+            and reading.value >= start
+        ):
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
         if meter.first_direct is None:

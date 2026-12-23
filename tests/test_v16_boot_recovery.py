@@ -1099,3 +1099,37 @@ async def test_boot_preserves_existing_mixed_start(hass):
     await _trigger(hass, cp, report)
     cp.on_meter_values(1, [_reading(57, 103)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("boot", [False, True])
+async def test_inlet_clock_cannot_resolve_a_mixed_outlet(hass, boot):
+    """The Outlet owns both the provisional session and its resolution."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        readings = [
+            _reading(1 if boot else 57, 0.3),
+            _reading(2 if boot else 58, 120, location="Inlet", context="Sample.Clock"),
+        ]
+        cp.on_meter_values(1, readings, transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    assert cp._metrics[(1, Session.session_energy)].value == 0.3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+    cp.on_meter_values(1, [_reading(59, 103)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+async def test_trigger_sample_does_not_resolve_mixed_start(hass):
+    """An on-demand reading does not choose the periodic reporting mode."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(57, 0.4, context="Trigger")], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.4
+    cp.on_meter_values(1, [_reading(58, 103)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
