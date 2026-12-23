@@ -864,3 +864,21 @@ async def test_new_end_without_start_uses_own_meter(hass):
         )
         assert cp._metrics[(1, REGISTER)].value == value / 1000
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("start", [0, 120000])
+async def test_unbound_meter_floors_survive_location_changes(hass, start):
+    """An intervening Inlet report must not erase the Outlet floor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120, location="Inlet")])
+    cp.on_start_transaction(1, "A", start)
+    for location, value, expected in [
+        ("Outlet", 105, 105),
+        ("Inlet", 121, 121),
+        ("Outlet", 1, 121),
+        ("Outlet", 106, 106),
+    ]:
+        _report(cp, [_sample(value, location=location)])
+        assert cp._metrics[(1, REGISTER)].value == expected
+    await hass.async_block_till_done()
