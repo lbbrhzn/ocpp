@@ -2946,15 +2946,6 @@ class ChargePoint(cp):
                 and self._periodic_total(sample) is not None
             )
         ]
-        if mixed_start:
-            # A periodic Inlet must not advance the Outlet watermark or
-            # suppress a simultaneous clock-aligned Outlet reading.
-            samples = [
-                s
-                for s in samples
-                if s.get(om.location, "Outlet") == "Outlet"
-                or self._periodic_total(s) is None
-            ]
         # Mirror first-L1 normalization before selecting the periodic
         # register so that delayed scalar and phase reports share its time.
         promoted = False
@@ -3079,6 +3070,7 @@ class ChargePoint(cp):
             and (stamp is None or new_time)
             and not (latest and latest.rejects(stamp)),
             baseline,
+            mixed_start=mixed_start,
         )
         # Only a promoted phase can be corrected by another phase at the
         # same instant. An unphased register starts a new scalar boundary.
@@ -3194,7 +3186,9 @@ class ChargePoint(cp):
             if port not in self._session_energy_sources:
                 self._mixed_start.add(port)
 
-    def _select_register(self, samples, totals, stamp, latest, fresh, baseline=None):
+    def _select_register(
+        self, samples, totals, stamp, latest, fresh, baseline=None, *, mixed_start=False
+    ):
         """Keep energy selection independent of evidence for a running session."""
         previous = latest.stamp if latest else None
         if not totals:
@@ -3211,13 +3205,17 @@ class ChargePoint(cp):
             )
             return samples, latest, bool(samples) and not recovering
         location = latest.location if latest else totals[0][0]
-        if any(place == "Outlet" for place, _ in totals):
+        if mixed_start or any(place == "Outlet" for place, _ in totals):
             location = "Outlet"
         highest = max((v for place, v in totals if place == location), default=None)
         if highest is None:
             # New Inlet telemetry can prove that charging continues without
             # becoming an Outlet total. Replays are not new evidence.
-            other = self._without_registers(samples)
+            # Keep a simultaneous Outlet clock reading after phase validation.
+            keep = "Outlet" if mixed_start and fresh else None
+            other = self._without_registers(samples, keep)
+            if mixed_start and latest is None:
+                latest = _Register(None, None, None, "Outlet")
             inlet = stamp is not None and any(p == "Inlet" for p, _ in totals)
             return other, latest, fresh and (inlet or bool(other))
         selected = self._without_registers(samples, location)
