@@ -1040,7 +1040,7 @@ async def test_unbound_inlet_fallback_after_outlet_rejection(hass, reverse):
     """Use a valid independent meter if the preferred phase sum is stale."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
-    _report(cp, [_sample(120)])
+    _report(cp, _phases(40000))
     cp.on_start_transaction(1, "A", 120000)
     group = [*_phases(1000), _sample(125, location="Inlet")]
     _report(cp, list(reversed(group)) if reverse else group)
@@ -1071,6 +1071,9 @@ async def test_boot_retained_total_protects_lifetime(hass, held):
         cp.on_meter_values(1, [_timed(2, [_sample(102)])], transaction_id=tx)
         if held:
             assert cp._metrics[(1, REGISTER)].value == 101
+        else:
+            _report(cp, [_sample(101.5)])
+            assert cp._metrics[(1, REGISTER)].value == 102
 
     await _trigger(hass, cp, report, reply="Accepted")
     assert cp._metrics[(1, REGISTER)].value == 102
@@ -1111,7 +1114,8 @@ async def test_superseding_transaction_uses_new_floor(hass, monkeypatch):
     await hass.async_block_till_done()
 
 
-async def test_v201_offline_update_cannot_choose_reboot_meter(hass):
+@pytest.mark.parametrize("boot", [False, True])
+async def test_v201_offline_update_cannot_choose_reboot_meter(hass, boot):
     """The first live update after boot owns the resumed session's baseline."""
     cp = _mk_cp201(hass)
 
@@ -1123,9 +1127,20 @@ async def test_v201_offline_update_cannot_choose_reboot_meter(hass):
             seq,
             {"transaction_id": "A"},
             evse={"id": 1, "connector_id": 1},
-            meter_value=[_timed(seq, [{"value": value, "location": location}])],
+            meter_value=[]
+            if value is None
+            else [_timed(seq, [{"value": value, "location": location}])],
             offline=offline,
         )
+
+    if not boot:
+        event(1, "Outlet", None)
+        event(2, "Outlet", 100000, offline=True)
+        event(3, "Outlet", 101000, offline=True)
+        event(4, "Outlet", 102000)
+        await hass.async_block_till_done()
+        assert cp._metrics[(1, Session.session_energy)].value == 2
+        return
 
     event(1, "Inlet", 100000)
     cp.post_connect_success = True

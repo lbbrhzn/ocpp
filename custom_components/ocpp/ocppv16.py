@@ -1063,15 +1063,19 @@ class ChargePoint(cp):
                 floors[owner] = previous.value
         return self._meter_floors[port]
 
-    @staticmethod
-    def _below_floor(floors, location, value):
+    def _below_floor(self, port, location, value):
         """Apply the same tolerance at candidate selection and publication."""
-        floor = (
-            floors.get(location or "Outlet")
-            if isinstance(location or "Outlet", str)
-            else None
-        )
-        return floor is not None and value < floor - SESSION_ENERGY_DETECT_TOLERANCE
+        location = location or "Outlet"
+        if not isinstance(location, str):
+            return True
+        floors = self._location_floors(port)
+        meter = self._boot_registers.get(port)
+        # Published totals protect the visible metric while the boot request
+        # is pending. Only settlement commits them to the live generation.
+        floor = floors.get(location, 0)
+        if meter:
+            floor = max(floor, meter.retained_floors.get(location, 0))
+        return value < floor - SESSION_ENERGY_DETECT_TOLERANCE
 
     def _independent_totals(self, port, totals):
         """Keep an eligible Inlet when a stale Outlet would mask it."""
@@ -1085,11 +1089,10 @@ class ChargePoint(cp):
         ]
         if len(candidates) < 2:
             return totals
-        floors = self._location_floors(port)
         stale = [
             item
             for item in candidates
-            if self._below_floor(floors, item.location, self.get_energy_kwh(item))
+            if self._below_floor(port, item.location, self.get_energy_kwh(item))
         ]
         # Leave a rejected-only group to the writer so its phase details
         # cannot be mistaken for an independent update.
@@ -1109,7 +1112,7 @@ class ChargePoint(cp):
             if (
                 not is_transaction
                 and attributes.get(om.context) == ReadingContext.sample_periodic.value
-                and self._below_floor(floors, attributes.get(om.location), value)
+                and self._below_floor(port, attributes.get(om.location), value)
             ):
                 return
         pending = self._pending_totals
@@ -1176,6 +1179,17 @@ class ChargePoint(cp):
                 om.location: attributes.get(om.location) or "Outlet",
             }
             location = attributes[om.location]
+            if (
+                not meter
+                and not is_transaction
+                and (
+                    self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
+                        om.location, "Outlet"
+                    )
+                    != location
+                )
+            ):
+                self._clear_register_phases(port)
             if floors is not None and location in (
                 "Outlet",
                 "Inlet",
@@ -4067,7 +4081,6 @@ class ChargePoint(cp):
             self._retire_boot_meter(connector_id)
             if stamp := self._register_time(kwargs.get("timestamp")):
                 self._meter_origin[connector_id] = stamp
-            self._meter_floors.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)

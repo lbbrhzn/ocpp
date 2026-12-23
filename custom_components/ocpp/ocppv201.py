@@ -134,6 +134,7 @@ class ChargePoint(cp):
             charger,
         )
         self._meter_location: dict[int, str] = {}
+        self._awaiting_live_meter: set[int] = set()
         self._meter_origin: dict[int, str] = {}
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
@@ -1325,6 +1326,7 @@ class ChargePoint(cp):
         # online event carrying that same id.
         self._multiphase_locations.clear()
         self._meter_location.clear()
+        self._awaiting_live_meter = connector_ids.copy()
         self._meter_origin.clear()
         self._tx_start_time.clear()
         for connector_id in connector_ids:
@@ -1714,6 +1716,7 @@ class ChargePoint(cp):
         # but queued imports cannot choose the live meter or phase layout.
         defer_imports = (
             offline
+            and global_idx in self._awaiting_live_meter
             and start.value is None
             and tx_event_type == TransactionEventEnumType.updated.value
         )
@@ -2059,6 +2062,14 @@ class ChargePoint(cp):
             applies_to_current_transaction=applies_to_current_transaction,
             offline=offline,
         )
+
+        if applies_to_current_transaction and (
+            is_started
+            or is_ended
+            or foreign_online
+            or global_idx in self._meter_location
+        ):
+            self._awaiting_live_meter.discard(global_idx)
 
         if applies_to_current_transaction and "charging_state" in transaction_info:
             state = transaction_info["charging_state"]
