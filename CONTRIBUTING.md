@@ -90,6 +90,9 @@ The server binds to port `0` so the OS assigns a free port, and `port` reads
 it from the open socket. If the test reloads the config entry, call
 `websocket_port(new_cs)` on the new central system before reconnecting.
 The replacement server may have a different port.
+When using `run_charge_point_test`, await every expected response in the
+scenario. The simulated client stops listening as soon as all scenarios
+finish. The 30-second timeout guards against a stalled test.
 
 ## Pre-commit
 
