@@ -1370,26 +1370,6 @@ class ChargePoint(cp):
                 groups.setdefault(location, []).append(sample)
             elif cls._periodic_total(sample) is not None:
                 explicit.add(location)
-        if groups and "Outlet" not in explicit:
-            clock_outlet = [
-                s
-                for s in samples
-                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and s.get(om.context) == "Sample.Clock"
-                and s.get(om.location, "Outlet") == "Outlet"
-            ]
-            if cls._complete_phases(clock_outlet):
-                # Prefer the outlet before synthesizing a secondary total.
-                samples[:] = [
-                    s
-                    for s in samples
-                    if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-                    or s.get(om.location, "Outlet") == "Outlet"
-                    or s.get(om.context, "Sample.Periodic") != "Sample.Periodic"
-                ]
-                groups = {
-                    loc: group for loc, group in groups.items() if loc == "Outlet"
-                }
         for location, group in groups.items():
             if location not in explicit and (
                 legs := cls._complete_phases(group, "Sample.Periodic")
@@ -1408,6 +1388,36 @@ class ChargePoint(cp):
                     samples.index(group[-1]) + 1,
                     {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)},
                 )
+
+        # Retain the inlet timestamp as activity evidence even when the
+        # complete aligned outlet group owns the energy sensors.
+        locations = {
+            s.get(om.location, "Outlet")
+            for s in samples
+            if isinstance(s.get(om.location, "Outlet"), str)
+            and cls._periodic_total(s) is not None
+        }
+        if (
+            "Inlet" in locations
+            and "Outlet" not in locations
+            and cls._complete_phases(
+                [
+                    s
+                    for s in samples
+                    if s.get(om.context) == "Sample.Clock"
+                    and s.get(om.location, "Outlet") == "Outlet"
+                ]
+            )
+        ):
+            samples[:] = [
+                s
+                for s in samples
+                if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or s.get(om.location, "Outlet") != "Inlet"
+                or s.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            ]
+            return True
+        return False
 
     @classmethod
     def _select_clock_location(cls, samples, previous):
@@ -1488,7 +1498,7 @@ class ChargePoint(cp):
                     clock_phases[detail[om.phase]] = value
         return samples, clock_phases, mixed_details, location
 
-    def _observe_boot_meter(self, meter, samples, timestamp, port):
+    def _observe_boot_meter(self, meter, samples, timestamp, port, inlet):
         """Track an alternative first reading until the boot trigger settles."""
         # Only decoded measurements can establish activity on a new clock.
         samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
@@ -1536,7 +1546,7 @@ class ChargePoint(cp):
                 ]
         periodic_phases = {}
         selected, meter.register, live, _ = self._ordered_registers(
-            samples, timestamp, prior, periodic_phases, meter.multiphase
+            samples, timestamp, prior, periodic_phases, meter.multiphase, inlet
         )
         if meter.register and (periodic_phases or meter.register != prior):
             if meter.replay_phase_location != meter.register.location:
@@ -2790,7 +2800,9 @@ class ChargePoint(cp):
         fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
-    def _ordered_registers(self, samples, timestamp, latest, phases, multiphase):
+    def _ordered_registers(
+        self, samples, timestamp, latest, phases, multiphase, inlet=False
+    ):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
         previous = latest.stamp if latest else None
@@ -2900,7 +2912,11 @@ class ChargePoint(cp):
             current = current._replace(single_phase=True)
         if current and latest and current.location != latest.location:
             phases.clear()
-        if new_time and any(place == "Inlet" for place, _ in totals):
+        if (
+            current
+            and new_time
+            and (inlet or any(place == "Inlet" for place, _ in totals))
+        ):
             current = current._replace(evidence_stamp=stamp)
         mixed = False
         if phase_samples and (
@@ -3268,7 +3284,8 @@ class ChargePoint(cp):
                 bucket.get(om.sampled_value.name, []), port
             )
             if track_register:
-                self._periodic_phase_totals(samples)
+                inlet = self._periodic_phase_totals(samples)
+                samples = self._select_clock_location(samples, latest)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
                     self.process_measurands(meter_values, False, connector_id)
@@ -3285,13 +3302,12 @@ class ChargePoint(cp):
                         )
                         processed = True
                         meter_values = []
-                    samples = self._select_clock_location(samples, latest)
                     self._observe_boot_meter(
-                        meter, samples, bucket.get("timestamp"), connector_id
+                        meter, samples, bucket.get("timestamp"), connector_id, inlet
                     )
                 previous = latest
                 samples, latest, activity, mixed = self._ordered_registers(
-                    samples, bucket.get("timestamp"), latest, phases, multiphase
+                    samples, bucket.get("timestamp"), latest, phases, multiphase, inlet
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
