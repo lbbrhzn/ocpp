@@ -2963,39 +2963,34 @@ class ChargePoint(cp):
         promoted = False
         phase_owner = None
         phase_detail = None
-        if latest is None or latest.location != "Outlet":
-            energy = self._initial_imports(samples)
-            if len(energy) == 1 and energy[0].get(om.phase) in (
-                "L1",
-                "L1-N",
-                "L2",
-                "L2-N",
-                "L3",
-                "L3-N",
-            ):
-                leg = energy[0]
-                scalar = {**leg, om.phase: None}
-                value = self._periodic_total(scalar)
-                if (
-                    value is not None
-                    and leg[om.phase] in ("L1", "L1-N")
-                    and (latest is None or leg.get(om.location, "Outlet") == "Outlet")
-                    and leg.get(om.location, "Outlet") not in multiphase
-                ):
-                    samples[samples.index(leg)] = scalar
-                    phase_detail = (leg[om.phase], float(value))
-                    promoted = True
-                elif (
+        energy = self._initial_imports(samples)
+        if len(energy) == 1 and (detail := self._phase_value(energy[0])) is not None:
+            leg = energy[0]
+            location = leg.get(om.location, "Outlet")
+            clock = leg.get(om.context) == "Sample.Clock"
+            if (
+                leg[om.phase] in ("L1", "L1-N")
+                and (
                     latest is None
-                    and leg.get(om.location, "Outlet") in multiphase
-                    # The boot parser tracks clock details for replay separately.
-                    and not (boot and leg.get(om.context) == "Sample.Clock")
-                ):
-                    # An isolated leg is a detail, never a lifetime total.
-                    samples.remove(leg)
-                    if (detail := self._phase_value(leg)) is not None:
-                        phase_owner = leg.get(om.location, "Outlet")
-                        phases[leg[om.phase]] = detail
+                    or (latest.location != "Outlet" and location == "Outlet")
+                )
+                and location not in multiphase
+                and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+            ):
+                samples[samples.index(leg)] = {**leg, om.phase: None}
+                phase_detail = (leg[om.phase], detail)
+                promoted = True
+            elif (
+                location in multiphase
+                and (latest is None or clock)
+                and not (boot and clock)
+            ):
+                # A lone leg cannot replace a known multiphase total.
+                # During boot the clock parser retains details for replay.
+                samples.remove(leg)
+                if latest is None or (latest.location == location and fresh):
+                    phase_owner = location
+                    phases[leg[om.phase]] = detail
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
         # an inlet time or register as the boundary for an outlet sample.

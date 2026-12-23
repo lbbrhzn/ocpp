@@ -967,6 +967,13 @@ async def test_split_phases_before_first_total(hass, boot, context):
         total["sampled_value"] += _reading(3, 35, phase=leg)["sampled_value"]
     cp.on_meter_values(1, [total], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 5
+    cp.on_meter_values(
+        1, [_reading(4, 36, phase="L1", context="Sample.Clock")], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 105
+    assert metric.extra_attr["L1"] == 36
 
 
 async def test_same_time_decrease_keeps_cumulative_mode(hass):
