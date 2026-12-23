@@ -295,3 +295,35 @@ async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
     cp.on_meter_values(1, reports[::-1] if reverse else reports, transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 6
     assert 1 not in cp._tx_indeterminate
+
+
+@pytest.mark.parametrize("value", ["", "   ", "invalid"])
+@pytest.mark.parametrize("second", [2, 30])
+async def test_invalid_periodic_total_is_not_zero(hass, value, second):
+    """Invalid totals must not reset energy, change meter mode or block a retry."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 2437540).transaction_id
+    cp.on_meter_values(1, [_reading(13, 2437.55)], transaction_id=tx)
+    invalid = _reading(second, value)
+    invalid["sampled_value"].insert(
+        0, {"measurand": "Voltage", "unit": "V", "value": "231"}
+    )
+    cp.on_meter_values(1, [invalid], transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 231
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.01)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == pytest.approx(
+        2437.55
+    )
+    cp.on_meter_values(1, [_reading(20, 2437.56)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.02)
+
+
+async def test_zero_periodic_total_still_starts_direct_session(hass):
+    """An explicit zero is a valid session reading."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 0)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(2, 101)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 101

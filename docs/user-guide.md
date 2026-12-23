@@ -24,7 +24,7 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
-During an active OCPP 1.6 transaction, Home Assistant ignores an older periodic import total if it does not advance the reading for that connector and meter location. This applies when the timestamp includes a time zone and the group contains a single, unphased import register. Other measurements in the group are still processed. A boot notification clears the ordering history.
+During an active OCPP 1.6 transaction, Home Assistant ignores an older periodic import total if it does not advance the reading for that connector and meter location. This applies when the timestamp includes a time zone and the group contains a single, unphased import register. An empty or nonnumeric periodic total in such a group is ignored, while an explicit zero remains valid. Other measurements in the group are still processed. A boot notification clears the ordering history.
 
 ## Removing a charge point
 

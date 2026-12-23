@@ -1983,7 +1983,10 @@ class ChargePoint(cp):
                 sign, digits, exponent = kwh.as_tuple()
                 kwh = Decimal((sign, digits, int(exponent) - 3))
         except (ValueError, TypeError, InvalidOperation):
-            return _Selection.OTHER
+            # The generic parser substitutes zero for empty or malformed
+            # values. Only an actual zero may switch the meter to direct mode.
+            readings.pop(index)
+            return _Selection.DISCARDED
         previous = registers.get(location)
         if previous is not None and previous.transaction_id == transaction_id:
             if stamp < previous.stamp:
