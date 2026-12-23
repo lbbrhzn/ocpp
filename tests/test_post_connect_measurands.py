@@ -43,7 +43,11 @@ from custom_components.ocpp.const import (
 from custom_components.ocpp.chargepoint import MeasurandValue
 from custom_components.ocpp.enums import ConfigurationKey as ckey
 
-from .charge_point_test import create_configuration, remove_configuration
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+)
 from .const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
@@ -614,12 +618,11 @@ async def test_detected_measurand_gets_a_sensor_at_the_next_load(
     and it's forgotten when the charger is removed.
     """
     cp_id = "CP_measurand_sensor"
-    port = 9339
     config_data = copy.deepcopy(MOCK_CONFIG_DATA)
     record = copy.deepcopy(MOCK_CONFIG_CP_APPEND)
     record[CONF_MONITORED_VARIABLES] = DEFAULT_MEASURAND
     config_data[CONF_CPIDS].append({cp_id: record})
-    config_data[CONF_PORT] = port
+    config_data[CONF_PORT] = 0
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=config_data,
@@ -650,7 +653,7 @@ async def test_detected_measurand_gets_a_sensor_at_the_next_load(
 
     try:
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
+            f"ws://127.0.0.1:{websocket_port(cs)}/{cp_id}", subprotocols=["ocpp1.6"]
         ) as ws:
             cp = ChargePointSamplingVoltage(f"{cp_id}_client", ws, no_connectors=2)
             task = asyncio.create_task(cp.start())
@@ -697,7 +700,7 @@ async def test_detected_measurand_gets_a_sensor_at_the_next_load(
         # A measurand saved after the reload stores the stored count too, and
         # the charger is set up with the count it reported
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
+            f"ws://127.0.0.1:{websocket_port(new_cs)}/{cp_id}", subprotocols=["ocpp1.6"]
         ) as ws:
             cp = ChargePointSamplingVoltage(f"{cp_id}_client", ws, no_connectors=2)
             cp.sampled = f"{ENERGY_AND_VOLTAGE},Current.Import"

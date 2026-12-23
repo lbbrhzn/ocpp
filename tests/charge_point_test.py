@@ -63,6 +63,11 @@ async def press_button(hass: HomeAssistant, cpid: str, key: str):
 press_button.__test__ = False
 
 
+def websocket_port(central: CentralSystem) -> int:
+    """Read the live listener again after a config entry reload."""
+    return central._server.sockets[0].getsockname()[1]
+
+
 async def create_configuration(
     hass: HomeAssistant, config_entry: MockConfigEntry
 ) -> CentralSystem:

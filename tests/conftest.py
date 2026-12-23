@@ -14,6 +14,7 @@ from tests.const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .charge_point_test import (
     create_configuration,
     remove_configuration,
+    websocket_port,
 )
 
 from .lifecycle_asserts import assert_no_swallowed_lifecycle_errors
@@ -131,4 +132,4 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
 @pytest.fixture
 def port(setup_config_entry: CentralSystem) -> int:
     """Return the port the OS assigned to the loopback WebSocket server."""
-    return setup_config_entry._server.sockets[0].getsockname()[1]
+    return websocket_port(setup_config_entry)
