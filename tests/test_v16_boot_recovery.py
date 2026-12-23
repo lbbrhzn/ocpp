@@ -1012,3 +1012,15 @@ async def test_historical_direct_reading_cannot_settle_stop(hass):
 
     await _trigger(hass, cp, report, "Accepted")
     assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+async def test_empty_leg_before_first_total(hass):
+    """An empty L1 cannot establish direct reporting on a multiphase meter."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for sample in [_reading(1, 33, phase="L2"), _reading(2, "", phase="L1")]:
+        cp.on_meter_values(1, [sample], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(3, 105)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    assert "L1" not in cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr

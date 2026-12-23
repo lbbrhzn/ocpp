@@ -2934,12 +2934,14 @@ class ChargePoint(cp):
         phase_owner = None
         phase_detail = None
         energy = self._initial_imports(samples)
-        if len(energy) == 1 and (detail := self._phase_value(energy[0])) is not None:
+        if len(energy) == 1 and energy[0].get(om.phase) is not None:
             leg = energy[0]
+            detail = self._phase_value(leg)
             location = leg.get(om.location, "Outlet")
             clock = leg.get(om.context) == "Sample.Clock"
             if (
-                leg[om.phase] in ("L1", "L1-N")
+                detail is not None
+                and leg[om.phase] in ("L1", "L1-N")
                 and (
                     latest is None
                     or (latest.location != "Outlet" and location == "Outlet")
@@ -2958,7 +2960,9 @@ class ChargePoint(cp):
                 # A lone leg cannot replace a known multiphase total.
                 # During boot the clock parser retains details for replay.
                 samples.remove(leg)
-                if latest is None or (latest.location == location and fresh):
+                if detail is not None and (
+                    latest is None or (latest.location == location and fresh)
+                ):
                     phase_owner = location
                     phases[leg[om.phase]] = detail
         # HA has one session energy sensor per connector. Prefer the
