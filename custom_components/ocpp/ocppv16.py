@@ -1702,6 +1702,8 @@ class ChargePoint(cp):
         if start == 0 and selected:
             # The live parser checks zero starts even for non-energy telemetry.
             meter.direct = True
+        if meter.mixed_start:
+            selected = self._without_registers(selected, "Outlet")
         reading, followed = self._boot_energy_evidence(selected)
         if reading is None or (meter.mixed_start and reading.location != "Outlet"):
             return
@@ -3196,24 +3198,31 @@ class ChargePoint(cp):
             for s in raw_group
         ):
             return
-        # Classify the same total that process_measurands will publish.
-        # Only the live parser should commit phase topology.
+        # Normalize before filtering so removing a scalar Inlet cannot
+        # promote a lone Outlet phase. Keep unrelated telemetry.
         totals = self._import_register_totals(
             selected, multiphase=set(self._multiphase_locations.get(port, ()))
         )
+        if mixed:
+            totals = [
+                item for item in totals if (item.location or "Outlet") == "Outlet"
+            ]
         index = self._best_energy_index(totals)
+        if mixed and any(
+            (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and (item.location or "Outlet") != "Outlet"
+            for item in selected
+        ):
+            selected[:] = [
+                item
+                for item in selected
+                if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or (index is not None and (item.location or "Outlet") == "Outlet")
+            ]
         if index is None:
             return
         reading = totals[index]
         if (reading.location or "Outlet") != "Outlet":
-            if mixed:
-                # An Inlet total cannot be interpreted as Outlet session energy.
-                # Keep unrelated telemetry, without promoting a leftover leg.
-                selected[:] = [
-                    item
-                    for item in selected
-                    if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-                ]
             return
         if (reading.context or "Sample.Periodic") not in (
             "Sample.Periodic",

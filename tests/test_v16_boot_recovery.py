@@ -1102,7 +1102,8 @@ async def test_boot_preserves_existing_mixed_start(hass):
 
 
 @pytest.mark.parametrize("boot", [False, True])
-async def test_inlet_clock_cannot_resolve_a_mixed_outlet(hass, boot):
+@pytest.mark.parametrize("context", ["Sample.Clock", "Trigger"])
+async def test_inlet_clock_cannot_resolve_a_mixed_outlet(hass, boot, context):
     """The Outlet owns both the provisional session and its resolution."""
     cp, tx = await _station(hass)
     cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
@@ -1110,7 +1111,7 @@ async def test_inlet_clock_cannot_resolve_a_mixed_outlet(hass, boot):
     async def report():
         readings = [
             _reading(1 if boot else 57, 0.3),
-            _reading(2 if boot else 58, 120, location="Inlet", context="Sample.Clock"),
+            _reading(2 if boot else 58, 120, location="Inlet", context=context),
         ]
         cp.on_meter_values(1, readings, transaction_id=tx)
 
@@ -1133,3 +1134,42 @@ async def test_trigger_sample_does_not_resolve_mixed_start(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 0.4
     cp.on_meter_values(1, [_reading(58, 103)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("boot", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_mixed_start_ranks_only_outlet_clock_totals(hass, boot, reverse):
+    """The larger Inlet register must not hide a valid Outlet at the same time."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        second = 1 if boot else 57
+        group = _reading(second, 103, context="Sample.Clock")
+        group["sampled_value"] += _reading(
+            second, 120, location="Inlet", context="Sample.Clock"
+        )["sampled_value"]
+        if reverse:
+            group["sampled_value"].reverse()
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+async def test_boot_trigger_does_not_confirm_cumulative_outlet(hass):
+    """Only periodic or clock evidence can establish cumulative mode."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(1, 103, context="Trigger")], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+    cp.on_meter_values(1, [_reading(57, 104)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
