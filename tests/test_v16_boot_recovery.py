@@ -1,0 +1,496 @@
+"""Transaction and meter ownership while a boot trigger is pending."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from ocpp.messages import CallResult
+import pytest
+from websockets.protocol import State
+
+from custom_components.ocpp.enums import HAChargerSession as Session
+
+from .test_v16_delayed_register import _reading
+from .test_v16_transaction_identity import _mk_cp, _settle
+
+
+async def _station(hass):
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    peer = cp.on_start_transaction(2, "B", 200000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp.on_meter_values(2, [_reading(55, 201)], transaction_id=peer)
+    return cp, tx
+
+
+async def _trigger(hass, cp, report, reply="Rejected"):
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        await report()
+        cp._response_queue.put_nowait(
+            CallResult(json.loads(message)[1], {"status": reply})
+        )
+
+    cp._connection.send = send
+    assert await cp.trigger_boot_notification() is (reply == "Accepted")
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("stop", [True, False])
+async def test_successor_energy(hass, stop):
+    """An old session's provisional mode cannot convert a delta into a total."""
+    cp, tx = await _station(hass)
+    energy = cp._metrics[(1, Session.session_energy)]
+
+    async def report():
+        mixed = _reading(3, 0.2, location="Outlet")
+        mixed["sampled_value"] += _reading(3, 102, location="Inlet")["sampled_value"]
+        cp.on_meter_values(1, [mixed], transaction_id=tx)
+        if stop:
+            cp.on_stop_transaction(101000, "2026-12-19T17:04:56Z", tx)
+        nxt = cp.on_start_transaction(1, "C", 105000).transaction_id
+        assert nxt != tx
+        cp.on_meter_values(1, [_reading(57, 107)], transaction_id=nxt)
+        assert energy.value == 2
+
+    await _trigger(hass, cp, report)
+    assert energy.value == 2
+    cp.on_meter_values(1, [_reading(58, 108)], transaction_id=cp._active_tx[1])
+    assert energy.value == 3
+
+
+@pytest.mark.parametrize(
+    "activity",
+    ["current", "missing", "later_stop", "no_reconnect", "duplicate", "inlet_repeat"],
+)
+async def test_reconnect_after_unattributed_stop(hass, activity):
+    """Resolve only a matching report following the most recent stop."""
+    cp, tx = await _station(hass)
+    if activity == "inlet_repeat":
+        cp.on_meter_values(1, [_reading(57, 120, location="Inlet")], transaction_id=tx)
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:58Z", 777)
+
+    async def report():
+        if activity == "inlet_repeat":
+            cp.on_meter_values(
+                1, [_reading(57, 120, location="Inlet")], transaction_id=tx
+            )
+        elif activity == "duplicate":
+            cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+        elif activity != "missing":
+            cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
+        if activity == "later_stop":
+            cp.on_stop_transaction(102000, "2026-12-19T17:04:59Z", 778)
+        if activity != "no_reconnect":
+
+            async def no_ws(tasks):
+                for task in tasks:
+                    task.close()
+
+            cp.run = no_ws
+            await cp.reconnect(SimpleNamespace(state=State.CLOSED, close=AsyncMock()))
+
+    await _trigger(hass, cp, report)
+    assert (1 in cp._tx_indeterminate) == (
+        activity in ("missing", "later_stop", "duplicate", "inlet_repeat")
+    )
+    assert 2 in cp._tx_indeterminate
+    assert cp._active_tx[1] == tx
+    if activity != "no_reconnect":
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("complete", [True, False])
+async def test_boot_meter_location(hass, reply, reverse, complete):
+    """Keep independent phase groups separate and prefer a complete outlet."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(
+            1, [_reading(3, 100.2, location="Outlet")], transaction_id=tx
+        )
+        group = _reading(56, 0)
+        if complete:
+            samples = [
+                _reading(56, value, phase=phase, location=location)["sampled_value"][0]
+                for location, value in (("Outlet", 35), ("Inlet", 40))
+                for phase in ("L1", "L2", "L3")
+            ]
+        else:
+            samples = [
+                _reading(56, 80, phase="L2", location="Inlet")["sampled_value"][0],
+                _reading(56, 33, phase="L3", location="Outlet")["sampled_value"][0],
+            ]
+        group["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    if complete:
+        assert register.value == 105
+        assert register.extra_attr["L2"] == 35
+    else:
+        assert register.value == (101 if reply == "Accepted" else 100.2)
+        assert "L2" not in register.extra_attr
+        assert register.extra_attr["L3"] == 33
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_phase_context_order(hass, reply, reverse):
+    """Publish the last detail for each phase, regardless of context."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        if reply:
+            cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+        contexts = ["Sample.Clock", "Sample.Periodic"]
+        if reverse:
+            contexts.reverse()
+        group = _reading(57, 0)
+        group["sampled_value"] = [
+            _reading(
+                57,
+                val,
+                phase="L2",
+                context=ctx,
+                measurand="Energy.Active.Import.Register",
+            )["sampled_value"][0]
+            for val, ctx in zip((32, 36), contexts, strict=True)
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    if reply:
+        await _trigger(hass, cp, report, reply)
+    else:
+        await report()
+        await hass.async_block_till_done()
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.extra_attr["L2"] == 36
+    assert register.value == (102 if reply else 101)
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("case", ["partial_outlet", "explicit_inlet", "later_detail"])
+async def test_boot_group_precedence(hass, reply, reverse, case):
+    """Choose one outlet total independently of phase detail order."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
+        location = "Inlet" if case == "partial_outlet" else "Outlet"
+        group = _reading(56, 0)
+        samples = [
+            _reading(56, 35, phase=p, location=location)["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        if case == "partial_outlet":
+            samples += _reading(56, 33, phase="L2")["sampled_value"]
+        elif case == "explicit_inlet":
+            samples += _reading(56, 120, location="Inlet")["sampled_value"]
+        else:
+            samples += _reading(56, 36, phase="L2", context="Sample.Clock")[
+                "sampled_value"
+            ]
+        group["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    if case == "partial_outlet":
+        assert register.value == (101 if reply == "Accepted" else 100.2)
+        assert register.extra_attr["L2"] == 33
+    else:
+        assert register.value == 105
+        assert register.extra_attr["L2"] == (
+            36 if case == "later_detail" and not reverse else 35
+        )
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+@pytest.mark.parametrize("first", [32, 102])
+async def test_mixed_context_multiphase_evidence(hass, reply, first):
+    """A valid L2 detail prevents later promotion of L1 on the same meter."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 101.5)], transaction_id=tx)
+        mixed = _reading(57, first, phase="L1")
+        mixed["sampled_value"] += _reading(57, 36, phase="L2", context="Sample.Clock")[
+            "sampled_value"
+        ]
+        cp.on_meter_values(1, [mixed], transaction_id=tx)
+        cp.on_meter_values(1, [_reading(58, 102, phase="L1")], transaction_id=tx)
+
+    if reply:
+        await _trigger(hass, cp, report, reply)
+    else:
+        await report()
+        await hass.async_block_till_done()
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 101.5
+    assert register.extra_attr["L2"] == 36
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("case", ["bound_clock", "empty", "inlet"])
+async def test_boot_selected_meter(hass, reply, reverse, case):
+    """Only valid totals may select or replace the meter."""
+    if case == "inlet":
+        cp = _mk_cp(hass, connectors=1)
+        await _settle(hass, cp)
+        cp.notify_ha = AsyncMock()
+        cp.post_connect_success = True
+        tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+        cp.on_meter_values(1, [_reading(55, 101, location="Inlet")], transaction_id=tx)
+    else:
+        cp, tx = await _station(hass)
+
+    async def report():
+        group = _reading(57, 0)
+        if case == "inlet":
+            cp.on_meter_values(
+                1, [_reading(56, 102, location="Inlet")], transaction_id=tx
+            )
+            samples = [
+                _reading(57, v, location=loc, phase="L2")["sampled_value"][0]
+                for loc, v in (("Outlet", 33), ("Inlet", 40))
+            ]
+        elif case == "empty":
+            samples = [
+                _reading(57, 35, phase=p)["sampled_value"][0]
+                for p in ("L1", "L2", "L3")
+            ]
+            samples += _reading(57, "")["sampled_value"]
+        else:
+            samples = [
+                _reading(57, v, phase=p, location=loc, context="Sample.Clock")[
+                    "sampled_value"
+                ][0]
+                for loc, v in (("Outlet", 35), ("Inlet", 40))
+                for p in ("L1", "L2", "L3")
+            ]
+        group["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(
+            1, [group], **({"transaction_id": tx} if case == "bound_clock" else {})
+        )
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == (102 if case == "inlet" else 105)
+    assert register.extra_attr["L2"] == (40 if case == "inlet" else 35)
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("bound", [True, False])
+async def test_boot_isolated_outlet_leg(hass, reply, reverse, bound):
+    """Discarding other legs must never make an isolated L1 authoritative."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        group = _reading(57, 0)
+        if bound:
+            samples = [
+                _reading(
+                    57,
+                    35,
+                    phase=p,
+                    location="Outlet" if p == "L1" else "Inlet",
+                    context="Sample.Clock",
+                )["sampled_value"][0]
+                for p in ("L1", "L2", "L3")
+            ]
+        else:
+            samples = (
+                _reading(57, 105, location="Inlet")["sampled_value"]
+                + _reading(57, 35, phase="L1")["sampled_value"]
+            )
+        group["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(1, [group], **({"transaction_id": tx} if bound else {}))
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == (101 if bound else 105)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    if not bound:
+        assert "L1" not in register.extra_attr
+
+
+async def test_reconnect_after_rejected_history_overflow(hass):
+    """A discarded timestamp remains unusable after its history entry expires."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_reading(3, 103)], transaction_id=tx)
+    reports = [
+        {**_reading(i, 102), "timestamp": f"2026-12-19T17:05:{i:02d}Z"}
+        for i in range(33)
+    ]
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    cp.on_stop_transaction(103000, "2026-12-19T17:05:35Z", 777)
+
+    async def report():
+        cp.on_meter_values(1, reports[:1], transaction_id=tx)
+
+        async def no_ws(tasks):
+            for task in tasks:
+                task.close()
+
+        cp.run = no_ws
+        await cp.reconnect(SimpleNamespace(state=State.CLOSED, close=AsyncMock()))
+
+    await _trigger(hass, cp, report)
+    assert cp._tx_indeterminate == {1, 2}
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_begin_cannot_select_live_meter(hass, reply, reverse):
+    """A historical outlet baseline must not suppress a live inlet total."""
+    cp, _ = await _station(hass)
+
+    async def report():
+        group = _reading(56, 100, context="Transaction.Begin")
+        samples = (
+            group["sampled_value"]
+            + _reading(56, 120, location="Inlet")["sampled_value"]
+            + _reading(56, 40, phase="L2", location="Inlet")["sampled_value"]
+        )
+        group["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 120
+    assert register.extra_attr["L2"] == 40
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_begin_identifies_multiphase_meter_without_publishing_baseline(
+    hass, reply
+):
+    """A later L1 sample is only a phase detail when L2 was seen at start."""
+    cp, _ = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(
+            1, [_reading(56, 32, phase="L2", context="Transaction.Begin")]
+        )
+        cp.on_meter_values(1, [_reading(57, 35, phase="L1")])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 101
+    assert "L2" not in register.extra_attr
+    assert register.extra_attr["L1"] == 35
+
+
+@pytest.mark.parametrize("independent", ["before", "after", None])
+async def test_peer_reclassified_after_provisional_source_stops(hass, independent):
+    """Pending peer totals must use the surviving transaction's baseline."""
+    cp, tx = await _station(hass)
+    peer = cp._active_tx[2]
+    energy = cp._metrics[(2, Session.session_energy)]
+
+    async def report():
+        cp.on_meter_values(1, [_reading(3, 0.2)], transaction_id=tx)
+        if independent == "before":
+            cp.on_meter_values(2, [_reading(3, 201.5)])
+        cp.on_meter_values(2, [_reading(4, 202)], transaction_id=peer)
+        if independent == "after":
+            cp.on_meter_values(2, [_reading(5, 201.5)])
+        cp.on_stop_transaction(101000, "2026-12-19T17:04:56Z", tx)
+
+    await _trigger(hass, cp, report)
+    assert energy.value == 2
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == (
+        201.5 if independent == "after" else 202
+    )
+    cp.on_meter_values(2, [_reading(58, 203)], transaction_id=peer)
+    assert energy.value == 3
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("complete", [True, False])
+async def test_independent_meter_keeps_phase_updates(hass, reply, complete):
+    """A subsequent phase report belongs to the newly selected inlet."""
+    cp, _ = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        group = _reading(57, 41, location="Inlet", phase="L2")
+        if complete:
+            for phase in ("L1", "L3"):
+                group["sampled_value"] += _reading(
+                    57, 41, location="Inlet", phase=phase
+                )["sampled_value"]
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == (123 if complete else 120)
+    assert register.extra_attr["L2"] == 41
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("phase_first", [True, False])
+async def test_inlet_phase_cannot_follow_outlet_total(hass, reply, phase_first):
+    """The selected outlet must not inherit phase details from the inlet."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        phase = _reading(57, 41, location="Inlet", phase="L2")
+        if phase_first:
+            cp.on_meter_values(1, [phase])
+        cp.on_meter_values(1, [_reading(58, 102)], transaction_id=tx)
+        if not phase_first:
+            cp.on_meter_values(1, [phase])
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 102
+    assert "L2" not in register.extra_attr
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_outlet_retains_own_phase_after_independent_inlet(hass, reply):
+    """Select the new location before publishing its phase attributes."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        outlet = _reading(57, 102)
+        outlet["sampled_value"] += _reading(57, 34, phase="L2")["sampled_value"]
+        cp.on_meter_values(1, [outlet], transaction_id=tx)
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 102
+    assert register.extra_attr["L2"] == 34
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_bound_outlet_detail_cannot_displace_independent_inlet(hass, reply):
+    """A phase detail alone cannot select another meter."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        inlet = _reading(56, 120, location="Inlet")
+        inlet["sampled_value"] += _reading(56, 40, phase="L3", location="Inlet")[
+            "sampled_value"
+        ]
+        cp.on_meter_values(1, [inlet])
+        cp.on_meter_values(1, [_reading(57, 34, phase="L2")], transaction_id=tx)
+
+    await _trigger(hass, cp, report, reply)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 120
+    assert register.extra_attr["L3"] == 40
+    assert "L2" not in register.extra_attr
