@@ -2152,7 +2152,7 @@ class ChargePoint(cp):
             )
 
         meter_values: list[list[MeasurandValue]] = []
-        discarded = False
+        has_activity = False
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
@@ -2170,15 +2170,18 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            if transaction_matches and not tx_ended:
-                discarded |= self._select_register(
+            delayed = (
+                transaction_matches
+                and not tx_ended
+                and self._select_register(
                     connector_id, transaction_id, bucket, measurands
                 )
+            )
+            # Preserve voltage and other telemetry from an old bucket, but
+            # that bucket cannot confirm the session is live.
+            if measurands and not delayed:
+                has_activity = True
             meter_values.append(measurands)
-
-        if discarded and not any(meter_values):
-            # A replay on its own cannot confirm a held transaction is live.
-            return call_result.MeterValues()
 
         # Values tagged with any transaction id, or sent while one runs on
         # their connector, may carry session energy even when they are not
@@ -2206,14 +2209,14 @@ class ChargePoint(cp):
                 # The connector's own transaction is over, which is evidence
                 # of how it ended; an unattributed stop is not claimed here.
                 self._resolve_indeterminate(connector_id, running=False, claim=False)
-            elif transaction_matches:
+            elif transaction_matches and has_activity:
                 self._resolve_indeterminate(connector_id, running=True)
 
         # Session time comes from the recorded start, never from the id. The
         # closing values leave the final figure alone. A held connector only
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
-        if tx_has_id and transaction_matches and not tx_ended:
+        if tx_has_id and transaction_matches and not tx_ended and has_activity:
             started_at = self._ensure_session_start(connector_id, transaction_id)
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)

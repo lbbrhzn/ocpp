@@ -181,7 +181,8 @@ async def test_mixed_registers_keep_existing_priority(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
-async def test_stale_total_alone_cannot_confirm_activity(hass):
+@pytest.mark.parametrize("with_voltage", [False, True])
+async def test_stale_bucket_cannot_confirm_activity(hass, with_voltage):
     """A queued energy report cannot settle an unattributed stop."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
@@ -190,7 +191,14 @@ async def test_stale_total_alone_cannot_confirm_activity(hass):
     cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
     assert 1 in cp._tx_indeterminate
-    cp.on_meter_values(1, [_reading(40, 102)], transaction_id=tx)
+    delayed = _reading(40, 102)
+    if with_voltage:
+        delayed["sampled_value"].append(
+            {"measurand": "Voltage", "unit": "V", "value": "231"}
+        )
+    cp.on_meter_values(1, [delayed], transaction_id=tx)
+    if with_voltage:
+        assert cp._metrics[(1, "Voltage")].value == 231
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 5
     cp.on_meter_values(1, [_reading(52, 106)], transaction_id=tx)
