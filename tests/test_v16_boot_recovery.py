@@ -538,3 +538,97 @@ async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet):
     assert register.value == 102
     assert register.extra_attr["L2"] == 34
     assert "L3" not in register.extra_attr
+
+
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_boot_starts_with_visible_inlet(hass, reply):
+    """The first outlet total may carry phase details across the switch."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101, location="Inlet")], transaction_id=tx)
+
+    async def report():
+        outlet = _reading(56, 102)
+        outlet["sampled_value"] += _reading(56, 34, phase="L2")["sampled_value"]
+        cp.on_meter_values(1, [outlet], transaction_id=tx)
+
+    await _trigger(hass, cp, report, reply)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 102
+    assert metric.extra_attr["L2"] == 34
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+@pytest.mark.parametrize("periodic_last", [False, True])
+async def test_complete_clock_and_periodic_phase_order(hass, reply, periodic_last):
+    """A full clock group owns its sum but not a subsequent phase detail."""
+    cp, tx = await _station(hass)
+    name = "Energy.Active.Import.Register"
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+        bucket = _reading(57, 0)
+        clock = [
+            _reading(57, 35, phase=p, context="Sample.Clock", measurand=name)[
+                "sampled_value"
+            ][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        periodic = _reading(
+            57, 36, phase="L2", context="Sample.Periodic", measurand=name
+        )["sampled_value"]
+        bucket["sampled_value"] = (
+            clock + periodic if periodic_last else periodic + clock
+        )
+        cp.on_meter_values(1, [bucket], transaction_id=tx)
+
+    if reply:
+        await _trigger(hass, cp, report, reply)
+    else:
+        await report()
+        await hass.async_block_till_done()
+    metric = cp._metrics[(1, name)]
+    assert metric.extra_attr["L2"] == (36 if periodic_last else 35)
+    assert metric.extra_attr["L1"] == 35
+    assert metric.value == (102 if reply == "Rejected" else 105)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"location": "invalid"}, {"phase": "N"}, {"unit": "A"}, {"format": "SignedData"}],
+)
+async def test_invalid_independent_phase_cannot_replace_register(hass, bad):
+    """Ignore invalid phases while a trigger is pending."""
+    cp, _ = await _station(hass)
+
+    async def report():
+        group = _reading(56, 35, phase="L1")
+        group["sampled_value"] += _reading(56, 35, phase="L2")["sampled_value"]
+        group["sampled_value"] += _reading(56, 35, phase="L3")["sampled_value"]
+        group["sampled_value"][-1].update(bad)
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 101
+    assert "L3" not in metric.extra_attr
+
+
+async def test_independent_explicit_total_precedes_phase_sum(hass):
+    """Keep the supplied total when the same context also has all phases."""
+    cp, _ = await _station(hass)
+
+    async def report():
+        group = _reading(56, 102)
+        for phase in ("L1", "L2", "L3"):
+            group["sampled_value"] += _reading(56, 35, phase=phase)["sampled_value"]
+        cp.on_meter_values(1, [group])
+
+    await _trigger(hass, cp, report)
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 102
+    assert metric.extra_attr["L3"] == 35
