@@ -1622,7 +1622,7 @@ class ChargePoint(cp):
             periodic_phases,
             meter.multiphase,
             secondary,
-            baseline=meter.baseline,
+            baseline=None if meter.direct else meter.baseline,
             boot=True,
         )
         if meter.register and (periodic_phases or meter.register != prior):
@@ -1810,6 +1810,8 @@ class ChargePoint(cp):
                 self._session_energy_sources.add(port)
             if meter.mixed_start:
                 self._mixed_start.add(port)
+            elif meter.latest is not None:
+                self._mixed_start.discard(port)
         for port, meter in self._boot_registers.items():
             if meter.latest is not None:
                 owner = meter.independent_location or meter.latest[1].location
@@ -3135,30 +3137,31 @@ class ChargePoint(cp):
         start = self._session_meter_start(port)
         if not start:
             return
-        outlet = max(
-            (
-                v
-                for s in selected
-                if s.get(om.location, "Outlet") == "Outlet"
-                and (v := self._periodic_total(s)) is not None
-            ),
-            default=None,
-        )
-        if outlet is None:
-            return
-        if port in self._mixed_start:
-            if outlet < Decimal(str(start)):
-                return
-            if pending:
-                self.process_measurands(pending, True, port)
-                pending.clear()
-            self._reset_energy_mode(port)
-        elif float(outlet) < start - SESSION_ENERGY_DETECT_TOLERANCE and any(
+        mixed = port in self._mixed_start
+        if not mixed and not any(
             s.get(om.location) == "Inlet"
             and (v := self._periodic_total(s)) is not None
             and v >= Decimal(str(start))
             for s in raw_group
         ):
+            return
+        # Follow the same priority as the live parser. A clock total can
+        # resolve an ambiguous start, but cannot outrank a periodic total.
+        reading, _ = self._boot_energy_evidence(selected)
+        if (
+            reading is None
+            or reading.location != "Outlet"
+            or reading.context not in ("Sample.Periodic", "Sample.Clock")
+        ):
+            return
+        if mixed:
+            if reading.value < start:
+                return
+            if pending:
+                self.process_measurands(pending, True, port)
+                pending.clear()
+            self._reset_energy_mode(port)
+        elif reading.value < start - SESSION_ENERGY_DETECT_TOLERANCE:
             if pending:
                 self.process_measurands(pending, True, port)
                 pending.clear()
@@ -3532,6 +3535,17 @@ class ChargePoint(cp):
                     self._observe_boot_meter(
                         meter, samples, bucket.get("timestamp"), connector_id, secondary
                     )
+                elif (
+                    meter_values
+                    and latest
+                    and latest.stamp is not None
+                    and latest.stamp == self._register_time(bucket.get("timestamp"))
+                ):
+                    # A correction must see the mode established by earlier
+                    # buckets, just as it would in a separate message.
+                    self.process_measurands(meter_values, True, connector_id)
+                    processed = True
+                    meter_values = []
                 raw_group = samples
                 previous = latest
                 samples, latest, activity, phase_owner = self._ordered_registers(
@@ -3541,7 +3555,11 @@ class ChargePoint(cp):
                     phases,
                     multiphase,
                     secondary,
-                    baseline=self._session_meter_start(connector_id),
+                    baseline=(
+                        None
+                        if connector_id in self._session_energy_sources
+                        else self._session_meter_start(connector_id)
+                    ),
                     boot=meter is not None,
                 )
                 if previous and latest and previous.location != latest.location:
