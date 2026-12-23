@@ -970,3 +970,38 @@ async def test_mixed_clock_phase_sum_at_meter_start(hass, final_wh, expected, bo
         await report()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("boot", [False, True])
+@pytest.mark.parametrize("trigger", [False, True])
+async def test_mixed_clock_leg_is_not_promoted_after_filtering(hass, boot, trigger):
+    """Filtering Inlet must not turn a single phase into a full Outlet total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    mixed = [_sample(0.2), _sample(102, location="Inlet")]
+    cp.on_meter_values(1, [_timed(10, mixed)], transaction_id=tx)
+
+    async def report():
+        samples = [
+            _sample(120, location="Inlet", context="Sample.Clock"),
+            _sample(103, "L1", context="Sample.Clock"),
+        ]
+        if trigger:
+            samples.append(_sample(0.4, context="Trigger"))
+        readings = [
+            _timed(1 if boot else 11, [_sample(0.3)]),
+            _timed(2 if boot else 12, samples),
+        ]
+        cp.on_meter_values(1, readings, transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    assert cp._metrics[(1, Session.session_energy)].value == (0.4 if trigger else 0.3)
+    assert cp._metrics[(1, REGISTER)].value is None
+    cp.on_meter_values(1, [_timed(13, [_sample(105)])], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    await hass.async_block_till_done()

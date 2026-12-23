@@ -1702,9 +1702,9 @@ class ChargePoint(cp):
         if start == 0 and selected:
             # The live parser checks zero starts even for non-energy telemetry.
             meter.direct = True
-        if meter.mixed_start:
-            selected = self._without_registers(selected, "Outlet")
-        reading, followed = self._boot_energy_evidence(selected)
+        reading, followed = self._boot_energy_evidence(
+            selected, meter.multiphase if meter.mixed_start else None
+        )
         if reading is None or (meter.mixed_start and reading.location != "Outlet"):
             return
         if (
@@ -1760,13 +1760,12 @@ class ChargePoint(cp):
         if start is None and reading.value == 0 and followed:
             meter.direct = True
 
-    @classmethod
-    def _boot_energy_evidence(cls, samples):
+    def _boot_energy_evidence(self, samples, mixed_phases=None):
         """Use the live parser's ranking without advancing the periodic watermark."""
         bucket = []
         positions = []
         for position, sample in enumerate(samples):
-            value = cls._periodic_total(
+            value = self._periodic_total(
                 {
                     **sample,
                     om.context: ReadingContext.sample_periodic.value,
@@ -1785,7 +1784,9 @@ class ChargePoint(cp):
                         sample.get(om.location),
                     )
                 )
-        index = cls._best_energy_index(bucket)
+        if mixed_phases is not None:
+            bucket = self._mixed_outlet_totals(bucket, mixed_phases)
+        index = self._best_energy_index(bucket)
         if index is None:
             return None, False
         phase = bucket[index].phase
@@ -1802,7 +1803,7 @@ class ChargePoint(cp):
             "kWh",
             reading.context or "Sample.Periodic",
             reading.location or "Outlet",
-        ), positions[index] < len(samples) - 1
+        ), mixed_phases is None and positions[index] < len(samples) - 1
 
     def _clear_register_phases(self, port):
         """Remove only the phase readings belonging to the previous meter."""
@@ -3185,6 +3186,15 @@ class ChargePoint(cp):
             value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
         )
 
+    def _mixed_outlet_totals(self, bucket, multiphase):
+        """Normalize before removing competing meters that disqualify a lone L1."""
+        return [
+            item
+            for item in self._import_register_totals(bucket, multiphase=set(multiphase))
+            if (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and (item.location or "Outlet") == "Outlet"
+        ]
+
     def _check_mixed_start(self, port, raw_group, selected, pending):
         """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
         start = self._session_meter_start(port)
@@ -3198,32 +3208,26 @@ class ChargePoint(cp):
             for s in raw_group
         ):
             return
-        # Normalize before filtering so removing a scalar Inlet cannot
-        # promote a lone Outlet phase. Keep unrelated telemetry.
-        totals = self._import_register_totals(
-            selected, multiphase=set(self._multiphase_locations.get(port, ()))
+        totals = self._mixed_outlet_totals(
+            selected, self._multiphase_locations.get(port, ())
         )
         if mixed:
-            totals = [
-                item for item in totals if (item.location or "Outlet") == "Outlet"
-            ]
-        index = self._best_energy_index(totals)
-        if mixed and any(
-            (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            and (item.location or "Outlet") != "Outlet"
-            for item in selected
-        ):
+            # Only retain phase details for contexts with a valid Outlet
+            # total. An unrelated Trigger cannot validate a clock phase.
+            contexts = {item.context or "Sample.Periodic" for item in totals}
             selected[:] = [
                 item
                 for item in selected
                 if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-                or (index is not None and (item.location or "Outlet") == "Outlet")
+                or (
+                    (item.location or "Outlet") == "Outlet"
+                    and (item.context or "Sample.Periodic") in contexts
+                )
             ]
+        index = self._best_energy_index(totals)
         if index is None:
             return
         reading = totals[index]
-        if (reading.location or "Outlet") != "Outlet":
-            return
         if (reading.context or "Sample.Periodic") not in (
             "Sample.Periodic",
             "Sample.Clock",
