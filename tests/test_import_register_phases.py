@@ -1229,3 +1229,12 @@ async def test_unattributed_phase_sum_cannot_mask_clock_total(hass):
     await hass.async_block_till_done()
     assert register.value == 102
     assert "L1" not in register.extra_attr
+
+
+async def test_default_periodic_group_without_transaction(hass):
+    """The OCPP defaults are periodic import energy in Wh."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [{"phase": p, "value": "35000"} for p in ("L1", "L2", "L3")])
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
