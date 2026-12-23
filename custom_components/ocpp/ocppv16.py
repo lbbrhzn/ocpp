@@ -173,6 +173,7 @@ class _Register(NamedTuple):
     evidence_stamp: tuple[datetime, str] | None = None
     rejected: tuple[tuple[datetime, str], ...] = ()
     single_phase: bool = False
+    phase_boundary: bool = False
 
     def rejects(self, stamp):
         """Include discarded timestamps compacted into the history boundary."""
@@ -1632,7 +1633,9 @@ class ChargePoint(cp):
                 meter.confirmed_while_held = True
         if meter.register:
             if initial_phase:
-                meter.register = meter.register._replace(single_phase=True)
+                meter.register = meter.register._replace(
+                    single_phase=True, phase_boundary=True
+                )
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
                 meter.first_direct = meter.latest = meter.lifetime = None
@@ -2971,12 +2974,11 @@ class ChargePoint(cp):
                 and value is not None
                 and (
                     value > latest.highest
+                    or (latest.single_phase and value == latest.highest)
                     or (
-                        latest.single_phase
-                        and (
-                            value == latest.highest
-                            or (stamp is not None and stamp == previous)
-                        )
+                        latest.phase_boundary
+                        and stamp is not None
+                        and stamp == previous
                     )
                 )
             ):
@@ -3000,8 +3002,20 @@ class ChargePoint(cp):
         )
         # Only a promoted phase can be corrected by another phase at the
         # same instant. An unphased register starts a new scalar boundary.
-        if current and promoted and activity and current.stamp == stamp:
-            current = current._replace(single_phase=True)
+        if current:
+            if latest and latest.location == current.location and latest.single_phase:
+                current = current._replace(single_phase=True)
+            if promoted and activity:
+                current = current._replace(
+                    single_phase=True, phase_boundary=current.stamp == stamp
+                )
+            elif (
+                not promoted
+                and current.stamp == stamp
+                and any(place == current.location for place, _ in totals)
+            ):
+                # A duplicate scalar still establishes who owns this boundary.
+                current = current._replace(phase_boundary=False)
         if (
             secondary
             and (current is None or current.location != "Outlet")
