@@ -2920,18 +2920,24 @@ class ChargePoint(cp):
             and (latest.single_phase or (promoted and activity))
         ):
             current = current._replace(single_phase=True)
-        if current and latest and current.location != latest.location:
-            phases.clear()
-        if new_time and secondary and current is None:
+        if secondary and selected and (current is None or current.location != "Outlet"):
             # The outlet owns the clock sum, but has no periodic value
             # yet. Keep only the activity boundary from the other meter.
-            current = _Register(None, None, None, "Outlet", evidence_stamp=stamp)
+            current = _Register(
+                None,
+                None,
+                None,
+                "Outlet",
+                evidence_stamp=stamp if new_time else evidence_stamp,
+            )
         elif (
             current
             and new_time
             and (secondary or any(place == "Inlet" for place, _ in totals))
         ):
             current = current._replace(evidence_stamp=stamp)
+        if current and latest and current.location != latest.location:
+            phases.clear()
         mixed = False
         if phase_samples and (
             (stamp is not None and (current.stamp == stamp or (not totals and fresh)))
