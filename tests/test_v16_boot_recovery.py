@@ -494,3 +494,42 @@ async def test_bound_outlet_detail_cannot_displace_independent_inlet(hass, reply
     assert register.value == 120
     assert register.extra_attr["L3"] == 40
     assert "L2" not in register.extra_attr
+
+
+async def test_replay_drops_live_only_outlet_phase(hass):
+    """The discarded clock's phase cannot accompany a replayed total."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        cp.on_meter_values(1, [_reading(57, 34, phase="L2")], transaction_id=tx)
+        cp.on_meter_values(1, [_reading(3, 100.5)], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 100.5
+    assert "L2" not in register.extra_attr
+
+
+async def test_stopped_meter_keeps_pending_outlet_phase(hass):
+    """A pending lifetime write survives stop with its own phases."""
+    cp, tx = await _station(hass)
+    peer = cp._active_tx[2]
+
+    async def report():
+        cp.on_meter_values(2, [_reading(3, 0.2)], transaction_id=peer)
+        inlet = _reading(56, 120, location="Inlet")
+        inlet["sampled_value"] += _reading(56, 40, phase="L3", location="Inlet")[
+            "sampled_value"
+        ]
+        cp.on_meter_values(1, [inlet])
+        outlet = _reading(57, 102)
+        outlet["sampled_value"] += _reading(57, 34, phase="L2")["sampled_value"]
+        cp.on_meter_values(1, [outlet], transaction_id=tx)
+        cp.on_stop_transaction(102000, "2026-12-19T17:04:58Z", tx)
+
+    await _trigger(hass, cp, report, "Accepted")
+    register = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert register.value == 102
+    assert register.extra_attr["L2"] == 34
+    assert "L3" not in register.extra_attr
