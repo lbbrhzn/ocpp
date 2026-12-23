@@ -1138,7 +1138,10 @@ async def test_trigger_sample_does_not_resolve_mixed_start(hass):
 
 @pytest.mark.parametrize("boot", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_mixed_start_ranks_only_outlet_clock_totals(hass, boot, reverse):
+@pytest.mark.parametrize("inlet_context", ["Sample.Clock", "Sample.Periodic"])
+async def test_mixed_start_ranks_only_outlet_clock_totals(
+    hass, boot, reverse, inlet_context
+):
     """The larger Inlet register must not hide a valid Outlet at the same time."""
     cp, tx = await _station(hass)
     cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
@@ -1147,7 +1150,7 @@ async def test_mixed_start_ranks_only_outlet_clock_totals(hass, boot, reverse):
         second = 1 if boot else 57
         group = _reading(second, 103, context="Sample.Clock")
         group["sampled_value"] += _reading(
-            second, 120, location="Inlet", context="Sample.Clock"
+            second, 120, location="Inlet", context=inlet_context
         )["sampled_value"]
         if reverse:
             group["sampled_value"].reverse()
