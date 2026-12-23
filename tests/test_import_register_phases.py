@@ -1212,3 +1212,20 @@ async def test_independent_phase_sum_without_v16_floor(hass):
     cp.process_measurands([phases], False, 1)
     assert cp._metrics[(1, REGISTER)].value == 105
     await hass.async_block_till_done()
+
+
+async def test_unattributed_phase_sum_cannot_mask_clock_total(hass):
+    """Reject session phases before ranking a clock total in the same bucket."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    cp.on_start_transaction(1, "A", 0)
+    phases = [_sample(1, phase) for phase in ("L1", "L2", "L3")]
+    register = cp._metrics[(1, REGISTER)]
+    _report(cp, phases)
+    assert register.value == 101
+    assert "L1" not in register.extra_attr
+    _report(cp, [*phases, _sample(102, context="Sample.Clock")])
+    await hass.async_block_till_done()
+    assert register.value == 102
+    assert "L1" not in register.extra_attr
