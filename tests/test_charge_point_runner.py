@@ -49,11 +49,17 @@ async def test_runner_joins_tasks(monkeypatch, failure):
         finally:
             stopped.add("second")
 
+    completed = asyncio.get_running_loop().create_future()
+    completed.set_result(None)
     socket = MagicMock()
     monkeypatch.setattr(runner, "connect", lambda *args, **kwargs: socket)
     entry = SimpleNamespace(data={runner.CONF_PORT: 0})
     run = runner.run_charge_point_test(
-        entry, "CP", None, lambda ws: SimpleNamespace(start=receive), [first, second]
+        entry,
+        "CP",
+        None,
+        lambda ws: SimpleNamespace(start=receive),
+        [first, second, lambda client: completed],
     )
     async with asyncio.timeout(2):
         if failure:

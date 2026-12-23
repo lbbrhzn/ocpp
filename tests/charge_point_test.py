@@ -107,11 +107,17 @@ async def run_charge_point_test(
         else None,
     ) as ws:
         cp = charge_point(ws)
+
+        async def run_scenario(test: Callable[[ChargePoint], Awaitable]) -> None:
+            await test(cp)
+
         # The receiver listens indefinitely. The deadline is a failure guard,
         # not the signal that a successful scenario has finished.
         async with asyncio.timeout(30), asyncio.TaskGroup() as group:
             receiver = group.create_task(cp.start())
-            scenarios = [group.create_task(test(cp)) for test in parallel_tests]
+            scenarios = [
+                group.create_task(run_scenario(test)) for test in parallel_tests
+            ]
             for scenario in scenarios:
                 await scenario
             receiver.cancel()
