@@ -1462,3 +1462,19 @@ async def test_mixed_clock_exact_periodic_match(hass, fractional_wh):
     assert 1 in cp._tx_indeterminate
     cp.on_meter_values(1, [_reading(58, raw, unit="Wh")], transaction_id=tx)
     assert 1 not in cp._tx_indeterminate
+
+
+async def test_mixed_clock_tied_wh_candidates(hass):
+    """Match the first total when conversion of raw Wh readings produces a tie."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    raw = "105000.00999999999"
+    group = _reading(57, raw, context="Sample.Clock", unit="Wh")
+    group["sampled_value"] += _reading(
+        57, "105000.01", context="Sample.Clock", unit="Wh"
+    )["sampled_value"]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(58, raw, unit="Wh")], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate

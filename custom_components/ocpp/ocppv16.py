@@ -3298,7 +3298,7 @@ class ChargePoint(cp):
             and (item.location or "Outlet") == "Outlet"
         ]
 
-    def _clock_register(self, latest, stamp, value, raw_group):
+    def _clock_register(self, latest, stamp, value, raw_group, *, live=False):
         """Compare subsequent single phases against the resolved Outlet total."""
         # Session detection uses HA floats. Compare subsequent periodic
         # readings with the original decimal register instead.
@@ -3315,20 +3315,23 @@ class ChargePoint(cp):
         else:
             # An explicit total takes precedence over an isolated leg.
             clock = [s for s in clock if s.get(om.phase) is None] or clock
-            # Rank as the parser does (first wins a float tie), but retain
-            # the original decimal reading for the periodic comparison.
-            candidates = (
-                self._periodic_total(
-                    {**s, om.context: "Sample.Periodic", om.phase: None}
+            # Match the first winning sample, not the largest rounded
+            # decimal. Live HA values convert to float before Wh scaling.
+            total = Decimal(str(value))
+            for sample in clock:
+                if sample.get(om.phase) not in (None, "L1", "L1-N"):
+                    continue
+                raw = self._periodic_total(
+                    {**sample, om.context: "Sample.Periodic", om.phase: None}
                 )
-                for s in clock
-                if s.get(om.phase) in (None, "L1", "L1-N")
-            )
-            total = max(
-                (raw for raw in candidates if raw is not None),
-                key=float,
-                default=Decimal(str(value)),
-            )
+                if raw is None:
+                    continue
+                displayed = float(raw)
+                if live and sample.get(om.unit, "Wh") == "Wh":
+                    displayed = float(sample[om.value]) / 1000
+                if displayed == value:
+                    total = raw
+                    break
         if latest is None:
             return _Register(stamp, total, total, "Outlet")
         # A clock-aligned total resolves the mode, but cannot end rollback
@@ -3927,6 +3930,7 @@ class ChargePoint(cp):
                         self._register_time(bucket.get("timestamp")),
                         resolved,
                         raw_group,
+                        live=True,
                     )
             if measurands:
                 meter_values.append(measurands)
