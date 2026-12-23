@@ -1339,3 +1339,21 @@ async def test_mixed_clock_phase_order(hass, detail_last):
     metric = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert metric.value == 105
     assert metric.extra_attr["L2"] == (36 if detail_last else 35)
+
+
+@pytest.mark.parametrize("final_wh, expected", [(33000, 100.003), (33001, 0)])
+@pytest.mark.parametrize("rollback", [True, False])
+async def test_mixed_clock_exact_wh_boundary(hass, final_wh, expected, rollback):
+    """A complete phase sum equal to meterStart is cumulative, even after rollback."""
+    cp, tx = await _station(hass, start=100004)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    if rollback:
+        cp.on_meter_values(1, [_reading(54, 0.3)], transaction_id=tx)
+    group = _reading(58, 0)
+    group["sampled_value"] = [
+        {"phase": f"L{i}", "context": "Sample.Clock", "unit": "Wh", "value": str(value)}
+        for i, value in enumerate((33000, 34003, final_wh), 1)
+    ]
+    cp.on_meter_values(1, [_reading(57, 32, phase="L2"), group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["L2"] == 34.003
