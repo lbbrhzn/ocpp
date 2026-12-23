@@ -1169,6 +1169,37 @@ class ChargePoint(cp):
         )
         return None if value is None else float(value)
 
+    def _live_clock_samples(self, port, samples, phases, latest):
+        """Keep incomplete clock groups out of the generic phase sum."""
+        legs = [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.context) == "Sample.Clock"
+            and s.get(om.phase)
+        ]
+        if not legs:
+            return samples
+        known = self._multiphase_locations.setdefault(port, set())
+        known.update(
+            s.get(om.location, "Outlet")
+            for s in legs
+            if s[om.phase] in ("L2", "L3", "L2-N", "L3-N")
+        )
+        if self._complete_phases(legs):
+            return samples
+        excluded = set()
+        for leg in legs:
+            location = leg.get(om.location, "Outlet")
+            value = self._phase_value(leg)
+            if location in known or value is None or len(legs) > 1:
+                excluded.add(id(leg))
+                if value is not None and location == (
+                    latest.location if latest else "Outlet"
+                ):
+                    phases[leg[om.phase]] = value
+        return [s for s in samples if id(s) not in excluded]
+
     def _boot_phase_samples(self, port, meter, samples, *, live=True, replay=True):
         """Select one coherent phase total and retain details in arrival order."""
         groups = {}
@@ -3747,26 +3778,16 @@ class ChargePoint(cp):
                     )
                     # A separate clock group owns only its own meter details.
                     phases = clock_values
-                elif not meter and multiphase and not self._complete_phases(samples):
-                    # An incomplete clock group cannot replace a known total.
-                    # Keep its details out of the generic phase summation.
-                    retained = []
-                    for sample in samples:
-                        location = sample.get(om.location, "Outlet")
-                        if (
-                            sample.get(om.measurand, DEFAULT_MEASURAND)
-                            == DEFAULT_MEASURAND
-                            and location in multiphase
-                            and sample.get(om.context) == "Sample.Clock"
-                            and (value := self._phase_value(sample)) is not None
-                        ):
-                            if location == (latest.location if latest else "Outlet"):
-                                phases[sample[om.phase]] = value
-                        else:
-                            retained.append(sample)
-                    samples = retained
+            if port not in self._boot_registers:
+                samples = self._live_clock_samples(port, samples, phases, latest)
             for sampled_value in samples:
-                measurand = sampled_value.get(om.measurand, DEFAULT_MEASURAND)
+                measurand = sampled_value.get(om.measurand)
+                if sampled_value.get(om.phase) and (
+                    port in self._boot_registers
+                    or clock_location is not None
+                    or sampled_value.get(om.context) == "Sample.Clock"
+                ):
+                    measurand = sampled_value.get(om.measurand, DEFAULT_MEASURAND)
                 value = sampled_value.get(om.value, None)
                 # Where an empty string is supplied convert to 0
                 try:
