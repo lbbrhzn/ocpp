@@ -491,3 +491,41 @@ async def test_independent_clock_group_uses_complete_outlet(hass, reverse):
     cp.on_meter_values(1, [followup])
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
+
+
+@pytest.mark.parametrize("phase", ["L1", "L2", "L3", "L2-N", "L3-N"])
+async def test_foreign_clock_phase_cannot_replace_register(hass, phase):
+    """Late phase data cannot classify a new transaction's meter."""
+    cp, tx = await _station(hass, connectors=1)
+    cp.on_meter_values(
+        1,
+        [_reading(56, 35, phase=phase, context="Sample.Clock")],
+        transaction_id=tx + 1,
+    )
+    assert cp._metrics[(1, REGISTER)].value == 101
+    cp.on_meter_values(
+        1, [_reading(57, 102, phase="L1", context="Sample.Clock")], transaction_id=tx
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 102
+
+
+async def test_independent_inlet_phase_survives_rejected_boot(hass):
+    """Keep Inlet topology when a boot trigger is rejected."""
+    cp, _ = await _station(hass, connectors=1)
+
+    async def report():
+        bucket = _reading(56, 35, phase="L2", context="Sample.Clock", location="Inlet")
+        bucket["sampled_value"].extend(
+            {"phase": p, "unit": "kWh", "value": "35", "context": "Sample.Clock"}
+            for p in ("L1", "L2", "L3")
+        )
+        cp.on_meter_values(1, [bucket])
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, REGISTER)].value == 105
+    cp.on_meter_values(
+        1, [_reading(57, 36, phase="L1", context="Sample.Clock", location="Inlet")]
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
