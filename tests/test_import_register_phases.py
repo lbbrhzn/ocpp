@@ -1089,6 +1089,9 @@ async def test_spontaneous_boot_independent_meter(hass):
     _report(cp, [_sample(105)], tx)
     cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
     _report(cp, [_sample(20)])
+    assert cp._metrics[(1, REGISTER)].value == 105
+    # A clock-aligned total can establish a lower post-boot reference.
+    _report(cp, [_sample(20, context="Sample.Clock")])
     assert cp._metrics[(1, REGISTER)].value == 20
     _report(cp, [_sample(19)])
     assert cp._metrics[(1, REGISTER)].value == 20
@@ -1180,6 +1183,8 @@ async def test_boot_independent_supersedes_provisional_floor(hass):
     async def report():
         cp.on_meter_values(1, [_timed(2, [_sample(102)])], transaction_id=tx)
         _report(cp, [_sample(101.5)])
+        assert cp._metrics[(1, REGISTER)].value == 102
+        _report(cp, [_sample(101.5, context="Sample.Clock")])
 
     await _trigger(hass, cp, report, reply="Accepted")
     _report(cp, [_sample(101.6)])

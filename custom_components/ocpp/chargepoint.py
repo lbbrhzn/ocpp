@@ -1965,7 +1965,12 @@ class ChargePoint(cp):
             )
 
             def exclude(sample, kwh, context):
-                # Apply the same guard to explicit and derived totals.
+                # The displayed total can belong to a different physical meter.
+                # The 1.6 writer also retains a floor per location.
+                previous = self._metrics[(port, DEFAULT_MEASURAND)]
+                owner = previous.extra_attr.get(om.location)
+                if owner and owner != (sample.location or "Outlet"):
+                    return False
                 return self._unattributed_session_energy(
                     connector_id,
                     kwh,
