@@ -2920,7 +2920,16 @@ class ChargePoint(cp):
             and (latest.single_phase or (promoted and activity))
         ):
             current = current._replace(single_phase=True)
-        if secondary and selected and (current is None or current.location != "Outlet"):
+        if (
+            secondary
+            and (current is None or current.location != "Outlet")
+            and any(
+                s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context) == "Sample.Clock"
+                and s.get(om.location, "Outlet") == "Outlet"
+                for s in selected
+            )
+        ):
             # The outlet owns the clock sum, but has no periodic value
             # yet. Keep only the activity boundary from the other meter.
             current = _Register(
