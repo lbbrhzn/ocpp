@@ -1315,10 +1315,13 @@ class ChargePoint(cp):
             if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
                 phase = sample.get(om.phase)
                 location = sample.get(om.location, "Outlet")
-                if phase and location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
+                if phase and (
+                    not learn_topology
+                    or location not in ("Outlet", "Inlet", "EV", "Body", "Cable")
+                ):
                     continue
                 if sample.get("format", "Raw") != "Raw":
-                    if learn_topology and phase in (
+                    if phase in (
                         "L2",
                         "L3",
                         "L2-N",
@@ -3310,7 +3313,7 @@ class ChargePoint(cp):
             samples = self._raw_import_samples(
                 bucket.get(om.sampled_value.name, []),
                 port,
-                learn_topology=track_register or not transaction_id,
+                learn_topology=transaction_matches or not transaction_id,
             )
             if track_register:
                 secondary = self._periodic_phase_totals(samples)

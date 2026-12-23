@@ -467,7 +467,7 @@ async def test_known_topology(hass):
     assert cp._metrics[(1, Session.meter_start)].value is None
 
 
-@pytest.mark.parametrize("boot", [False, True])
+@pytest.mark.parametrize("boot", [False, True, "ended"])
 async def test_mode_retirement(hass, boot):
     """A new baseline cannot inherit the previous direct reporting mode."""
     cp = _mk_cp201(hass)
@@ -486,10 +486,12 @@ async def test_mode_retirement(hass, boot):
     event("Started", 1, "A", [{"value": 100000}])
     event("Updated", 2, "A", _phases(1000))
     assert cp._metrics[(1, Session.session_energy)].value == 3
-    if boot:
+    if boot == "ended":
+        event("Ended", 3, "A", [])
+    elif boot:
         cp.post_connect_success = True
         cp.on_boot_notification({"vendor_name": "test", "model": "test"}, "PowerUp")
-    event("Updated", 3, "A" if boot else "B", [{"value": 120000}])
+    event("Updated", 4, "A" if boot is True else "B", [{"value": 120000}])
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 120
     assert cp._metrics[(1, Session.session_energy)].value == 0
@@ -544,13 +546,14 @@ async def test_signed_phase_label_preserves_topology(hass, phase):
     assert phase not in metric.extra_attr
 
 
-async def test_foreign_signed_phase(hass):
-    """Late signed evidence from a different transaction cannot change mode."""
+@pytest.mark.parametrize("fmt", ["Raw", "SignedData"])
+async def test_foreign_phase(hass, fmt):
+    """Late evidence from a different transaction cannot change mode."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
     _report(cp, [_sample(101)], tx)
-    _report(cp, [_sample(30, "L2", format="SignedData")], tx + 1)
+    _report(cp, [_sample(30, "L2", format=fmt)], tx + 1)
     cp.on_meter_values(
         1,
         [{"timestamp": "2026-12-19T17:04:58Z", "sampled_value": [_sample(102, "L1")]}],
@@ -558,3 +561,21 @@ async def test_foreign_signed_phase(hass):
     )
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 102
+
+
+async def test_existing_baseline_uses_all_phases_in_update(hass):
+    """Later phases in the same event prevent treating L1 as a total."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [{"sampled_value": [{"value": 100000}]}], 1, 1)
+    cp._set_meter_values(
+        "Updated",
+        [
+            {"sampled_value": [{"phase": "L1", "value": 34000}]},
+            {"sampled_value": _phases(35000)},
+        ],
+        1,
+        1,
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 5

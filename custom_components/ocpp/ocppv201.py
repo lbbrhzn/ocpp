@@ -1681,20 +1681,21 @@ class ChargePoint(cp):
             # Partial phase evidence must not inherit a previous session.
             start.value = None
             self._metrics[(global_idx, csess.session_energy)].value = None
+        # Inspect the whole event before an isolated early phase can
+        # switch a cumulative session to direct reporting.
+        locations = self._multiphase_locations.setdefault(global_idx, set())
+        locations.update(
+            item.location or "Outlet"
+            for bucket in converted_values
+            for item in bucket
+            if item.measurand == MeasurandEnumType.energy_active_import_register.value
+            and item.phase in ("L2", "L3", "L2-N", "L3-N")
+            and isinstance(item.location or "Outlet", str)
+        )
         if start.value is None and tx_event_type in (
             TransactionEventEnumType.started.value,
             TransactionEventEnumType.updated.value,
         ):
-            locations = self._multiphase_locations.setdefault(global_idx, set())
-            locations.update(
-                item.location or "Outlet"
-                for bucket in converted_values
-                for item in bucket
-                if item.measurand
-                == MeasurandEnumType.energy_active_import_register.value
-                and item.phase in ("L2", "L3", "L2-N", "L3-N")
-                and isinstance(item.location or "Outlet", str)
-            )
             candidates = [
                 (position, item)
                 for position, bucket in enumerate(converted_values)
@@ -1974,12 +1975,18 @@ class ChargePoint(cp):
             self._tx_last_seen.pop(global_idx, None)
             self._metrics[(global_idx, csess.transaction_id)].value = ""
             self._metrics[(global_idx, cstat.id_tag)].value = ""
+            if not is_ended:
+                self._metrics[(global_idx, csess.transaction_id)].value = tx_id
+
+        # Ended leaves the completed session visible. A new online Updated
+        # can arrive without Started and must establish its own baseline.
+        if foreign_online or (
+            not current_tx_id and not offline and not is_started and not is_ended
+        ):
             self._metrics[(global_idx, csess.meter_start)].value = None
             self._session_energy_sources.discard(global_idx)
             self._metrics[(global_idx, csess.session_energy)].value = None
             self._metrics[(global_idx, csess.session_time)].value = None
-            if not is_ended:
-                self._metrics[(global_idx, csess.transaction_id)].value = tx_id
 
         meter_values: list[dict] = kwargs.get("meter_value", [])
         self._set_meter_values(
