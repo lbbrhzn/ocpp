@@ -1387,3 +1387,21 @@ async def test_mixed_clock_exact_follow_up(hass, catch_up):
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
         0.004 if catch_up else 0
     )
+
+
+async def test_mixed_clock_advances_rollback_guard(hass):
+    """A later aligned total raises the catch-up threshold without proving activity."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    for second, value in [(57, 105), (58, 107)]:
+        cp.on_meter_values(
+            1, [_reading(second, value, context="Sample.Clock")], transaction_id=tx
+        )
+        assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(59, 106)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(59, 108)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 8
+    assert 1 not in cp._tx_indeterminate

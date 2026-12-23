@@ -1708,7 +1708,10 @@ class ChargePoint(cp):
         ):
             if reading.context == "Sample.Clock":
                 meter.register = self._clock_register(
-                    meter.register, timestamp, reading.value, raw_group
+                    meter.register,
+                    self._register_time(timestamp),
+                    reading.value,
+                    raw_group,
                 )
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
@@ -3183,7 +3186,7 @@ class ChargePoint(cp):
             value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
         )
 
-    def _clock_register(self, latest, timestamp, value, raw_group):
+    def _clock_register(self, latest, stamp, value, raw_group):
         """Compare subsequent single phases against the resolved Outlet total."""
         # Session detection uses HA floats. Compare subsequent periodic
         # readings with the original decimal register instead.
@@ -3196,7 +3199,6 @@ class ChargePoint(cp):
         ]
         legs = self._complete_phases(clock, exact=True)
         total = self._phase_sum(legs) if legs else Decimal(str(value))
-        stamp = self._register_time(timestamp)
         if latest is None:
             return _Register(stamp, total, total, "Outlet")
         # A clock-aligned total resolves the mode, but cannot end rollback
@@ -3273,12 +3275,13 @@ class ChargePoint(cp):
                 samples = self._without_registers(samples, latest.location)
                 normalized, _, _, _ = self._clock_evidence(samples)
                 reading, _ = self._boot_energy_evidence(normalized)
-                if (
-                    reading
-                    and reading.context == "Sample.Clock"
-                    and reading.value < float(latest.highest)
-                ):
-                    return self._without_registers(samples), latest, False
+                if reading and reading.context == "Sample.Clock":
+                    aligned = self._clock_register(
+                        latest, stamp, reading.value, samples
+                    )
+                    if aligned.highest < latest.highest:
+                        return self._without_registers(samples), latest, False
+                    latest = aligned
             return samples, latest, bool(samples) and not recovering
         location = latest.location if latest else totals[0][0]
         if mixed_start or any(place == "Outlet" for place, _ in totals):
@@ -3694,7 +3697,10 @@ class ChargePoint(cp):
                     )
                     if resolved is not None:
                         latest = self._clock_register(
-                            latest, bucket.get("timestamp"), resolved, raw_group
+                            latest,
+                            self._register_time(bucket.get("timestamp")),
+                            resolved,
+                            raw_group,
                         )
 
                 if latest is None:
