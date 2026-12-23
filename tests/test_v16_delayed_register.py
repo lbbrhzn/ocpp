@@ -598,14 +598,19 @@ async def test_phase_attributes_preserve_total(hass, phases):
 
 @pytest.mark.parametrize("first_inlet", [True, False])
 @pytest.mark.parametrize("telemetry", ["none", "same", "separate"])
-async def test_inlet_replay_cannot_release_stop(hass, first_inlet, telemetry):
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_inlet_replay_cannot_release_stop(hass, first_inlet, telemetry, mixed):
     """Retain the Inlet time across a change of meter and grouped telemetry."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
     cp.on_start_transaction(2, "B", 100000)
     inlet = _reading(57, 210, location="Inlet")
-    outlet = _reading(55, 101)
+    outlet = _reading(55, 0.2 if mixed else 101)
+    if mixed:
+        outlet["sampled_value"].extend(
+            _reading(55, 102, location="Inlet")["sampled_value"]
+        )
     voltage = _reading(57, 231, measurand="Voltage", unit="V")
     if telemetry == "same":
         inlet["sampled_value"].extend(voltage["sampled_value"])
@@ -616,7 +621,7 @@ async def test_inlet_replay_cannot_release_stop(hass, first_inlet, telemetry):
     if telemetry == "separate":
         cp.on_meter_values(1, [voltage], transaction_id=tx)
     assert 1 in cp._tx_indeterminate
-    assert cp._metrics[(1, Session.session_energy)].value == 1
+    assert cp._metrics[(1, Session.session_energy)].value == (0.2 if mixed else 1)
     if telemetry != "none":
         assert cp._metrics[(1, "Voltage")].value == 231
     cp.on_meter_values(1, [_reading(59, 211, location="Inlet")], transaction_id=tx)
