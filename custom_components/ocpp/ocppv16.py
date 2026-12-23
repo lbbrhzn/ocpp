@@ -200,7 +200,6 @@ class _BootMeter:
     replay_phase_location: str | None = None
     first_direct: tuple[int, MeasurandValue] | None = None
     latest: tuple[int, MeasurandValue] | None = None
-    reset_mode: bool = False
     multiphase: set[str] = field(default_factory=set)
     phases: dict[str, float] = field(default_factory=dict)
     has_activity: bool = False
@@ -240,7 +239,6 @@ class ChargePoint(cp):
         self._boot_lock = asyncio.Lock()
         self._boot_report_deadline = 0.0
         self._pending_boot_generation: int | None = None
-        self._closing_energy_mode: dict[int, bool] = {}
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -418,23 +416,8 @@ class ChargePoint(cp):
         return value if math.isfinite(value) else None
 
     def _reset_energy_mode(self, connector_id: int) -> None:
-        """Forget how the charger reports energy, to be detected again.
-
-        The mode is detected from MeterValues against a session's meter start,
-        so a detection made for an earlier transaction, or against a meter
-        start since replaced, must not decide how this one is read. The flag is
-        charger-wide, so it is kept while a transaction is still running on
-        another connector: that session may be the one it was detected on.
-        Connector 0 is the main meter and never holds a transaction of its own.
-        """
-        if self._can_reset_energy_mode(connector_id):
-            self._charger_reports_session_energy = False
-
-    def _can_reset_energy_mode(self, connector_id: int) -> bool:
-        """Check whether another live connector needs the shared mode."""
-        return not any(
-            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
-        )
+        """Forget only the mode inferred from this connector's previous baseline."""
+        self._session_energy_sources.discard(connector_id)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
@@ -554,7 +537,6 @@ class ChargePoint(cp):
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
-        self._closing_energy_mode[connector_id] = self._charger_reports_session_energy
         self._active_tx[connector_id] = 0
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
@@ -574,7 +556,10 @@ class ChargePoint(cp):
     def _apply_stop_energy(self, connector_id: int, meter_stop) -> None:
         """Set the session's energy from the meter reading at its stop."""
         ms_key = (connector_id, csess.meter_start)
-        if self._metrics[ms_key].value is None or self._charger_reports_session_energy:
+        if (
+            self._metrics[ms_key].value is None
+            or connector_id in self._session_energy_sources
+        ):
             return
         try:
             session_kwh = int(meter_stop) / 1000.0 - float(self._metrics[ms_key].value)
@@ -988,17 +973,6 @@ class ChargePoint(cp):
             if owner is meter:
                 location = attributes.get(om.location) or "Outlet"
                 attributes.update(meter.deferred_phases.get(location, {}))
-        if meter and meter.direct:
-            self._boot_direct = self._charger_reports_session_energy or any(
-                other.direct for other in self._boot_registers.values()
-            )
-            if not self._boot_direct:
-                # The only reason to treat these peer totals as session
-                # readings disappeared with the provisional source.
-                for peer in self._boot_registers.values():
-                    peer.lifetime = peer.latest
-                    if peer.latest and peer.latest[0] > peer.independent_sequence:
-                        peer.independent_location = None
 
     def _reset_protocol_generation_state(self) -> None:
         """Expire boot requests on reconnect without discarding meter history."""
@@ -1060,7 +1034,7 @@ class ChargePoint(cp):
             if (
                 is_transaction
                 and meter
-                and (self._boot_direct or meter.independent_location)
+                and (meter.direct or meter.independent_location)
             ):
                 # The lifetime sensor outlives StopTransaction. Keep one write
                 # per port and leave phase updates on the live metric.
@@ -1618,10 +1592,8 @@ class ChargePoint(cp):
                 meter.register = meter.register._replace(single_phase=True)
                 meter.phases[initial_phase] = float(meter.register.highest)
             if prior and prior.location != meter.register.location:
-                meter.reset_mode = self._can_reset_energy_mode(port)
-                if meter.reset_mode:
-                    meter.first_direct = meter.latest = meter.lifetime = None
-                    meter.direct = self._boot_direct = False
+                meter.first_direct = meter.latest = meter.lifetime = None
+                meter.direct = False
 
         # A clock sample may establish direct reporting before or after a
         # periodic total. Preserve its order relative to other connectors.
@@ -1632,7 +1604,7 @@ class ChargePoint(cp):
         start = meter.baseline
         if start == 0 and selected:
             # The live parser checks zero starts even for non-energy telemetry.
-            meter.direct = self._boot_direct = True
+            meter.direct = True
         reading, followed = self._boot_energy_evidence(selected)
         if reading is None:
             return
@@ -1656,8 +1628,8 @@ class ChargePoint(cp):
                 and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
                 meter.first_direct = meter.latest
-                meter.direct = self._boot_direct = True
-            elif not self._boot_direct:
+                meter.direct = True
+            elif not meter.direct:
                 meter.lifetime = meter.latest
                 # A mixed group still has live phase details pending. Keep
                 # its independent owner visible until boot settlement.
@@ -1666,7 +1638,7 @@ class ChargePoint(cp):
         # The sample following a newly established zero start activates
         # direct mode, even within the same group of sampled values.
         if start is None and reading.value == 0 and followed:
-            meter.direct = self._boot_direct = True
+            meter.direct = True
 
     @classmethod
     def _boot_energy_evidence(cls, samples):
@@ -1722,7 +1694,6 @@ class ChargePoint(cp):
         """Apply the latest post-boot total if the trigger was not accepted."""
         super()._handle_unsolicited_boot()
         replay = {}
-        protect_peer = False
         for port, meter in self._boot_registers.items():
             self._last_register.pop(port, None)
             self._multiphase_locations[port] = meter.multiphase
@@ -1739,23 +1710,22 @@ class ChargePoint(cp):
             if meter.lifetime and meter.lifetime[0] > meter.independent_sequence:
                 meter.independent_location = None
             self._clear_register_phases(port)
-            if meter.reset_mode and not self._can_reset_energy_mode(port):
-                protect_peer = self._charger_reports_session_energy
             for event in (meter.lifetime, meter.first_direct, meter.latest):
                 if event is not None and event[0] not in replay:
                     replay[event[0]] = (port, event[1], event is not meter.lifetime)
 
         # Only the new clock's accepted readings determine its reporting mode.
         # The live parser may have processed a low value rejected on this clock.
-        if replay:
-            try:
-                for order in sorted(replay):
-                    port, reading, direct = replay[order]
-                    self._charger_reports_session_energy = protect_peer or direct
-                    self.process_measurands([[reading]], True, port)
-            finally:
-                # The port that established direct reporting may have stopped.
-                self._charger_reports_session_energy = protect_peer or self._boot_direct
+        for order in sorted(replay):
+            port, reading, direct = replay[order]
+            if direct:
+                self._session_energy_sources.add(port)
+            else:
+                self._session_energy_sources.discard(port)
+            self.process_measurands([[reading]], True, port)
+        for port, meter in self._boot_registers.items():
+            if meter.direct:
+                self._session_energy_sources.add(port)
         for port, meter in self._boot_registers.items():
             if meter.latest is not None:
                 owner = meter.independent_location or meter.latest[1].location
@@ -3355,10 +3325,11 @@ class ChargePoint(cp):
             }
             multiphase.update(locations)
             if self._boot_registers:
-                # A peer without a previous register can still switch the
-                # shared reporting mode before the trigger response arrives.
+                # A connector can first report while the trigger is pending.
                 if connector_id not in self._boot_registers:
-                    self._boot_registers[connector_id] = _BootMeter()
+                    self._boot_registers[connector_id] = _BootMeter(
+                        direct=connector_id in self._session_energy_sources
+                    )
                 self._boot_registers[connector_id].multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
@@ -3503,21 +3474,7 @@ class ChargePoint(cp):
         ):
             # Discarded samples cannot confirm that a held connector is running.
             return call_result.MeterValues()
-        if tx_ended and transaction_id == self._ended_tx.get(connector_id):
-            # Another connector may have switched meter location since this
-            # stop. Interpret the final report with the mode saved at stop.
-            current_mode = self._charger_reports_session_energy
-            try:
-                self._charger_reports_session_energy = self._closing_energy_mode.get(
-                    connector_id, current_mode
-                )
-                self.process_measurands(meter_values, transaction_matches, connector_id)
-                self._closing_energy_mode[connector_id] = (
-                    self._charger_reports_session_energy
-                )
-            finally:
-                self._charger_reports_session_energy = current_mode
-        elif meter_values:
+        if meter_values:
             self.process_measurands(meter_values, transaction_matches, connector_id)
 
         # The closing values are the last thing a charger sends for a session and
@@ -3570,8 +3527,10 @@ class ChargePoint(cp):
             # One alternate clock per existing session, no raw message queue.
             self._pending_totals = {}
             self._boot_sequence = 0
-            self._boot_direct = self._charger_reports_session_energy
-            self._boot_registers = {port: _BootMeter() for port in self._last_register}
+            self._boot_registers = {
+                port: _BootMeter(direct=port in self._session_energy_sources)
+                for port in self._last_register
+            }
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
 
@@ -3679,7 +3638,6 @@ class ChargePoint(cp):
             self._multiphase_locations.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
             self._retire_boot_meter(connector_id)
-            self._closing_energy_mode.pop(connector_id, None)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)

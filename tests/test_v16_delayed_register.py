@@ -1306,8 +1306,8 @@ async def test_boot_meter_switch(hass, deferred, first_outlet, expected):
 
 
 @pytest.mark.parametrize("peer_change", ["stop", "start"])
-async def test_boot_meter_switch_shared_mode(hass, peer_change):
-    """Protect another connector's mode both at the switch and at replay."""
+async def test_boot_meter_switch_independent_mode(hass, peer_change):
+    """A peer starting or stopping must not prevent resetting the outlet baseline."""
     cp = _mk_cp(hass, connectors=2)
     await _settle(hass, cp)
     cp.notify_ha = AsyncMock()
@@ -1332,7 +1332,7 @@ async def test_boot_meter_switch_shared_mode(hass, peer_change):
     cp._connection.send = send
     assert not await cp.trigger_boot_notification()
     await hass.async_block_till_done()
-    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(1.2)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.2)
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1463,9 +1463,9 @@ async def test_boot_replay_follows_arrival(hass, ports, later, second):
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.5)
     register = cp._metrics[(2, "Energy.Active.Import.Register")]
-    assert register.value == pytest.approx(100.2)
+    assert register.value == pytest.approx(100.3 if later else 100.2)
     assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
-        100.3 if later else 0.2
+        0.3 if later else 0.2
     )
 
 
@@ -1503,9 +1503,9 @@ async def test_boot_replay_preserves_unbuffered_peer_mode(
         assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
         cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
     await hass.async_block_till_done()
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.3)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.3)
     assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
-        100.2
+        100.3
     )
     if not stop_peer:
         cp.on_meter_values(1, [_reading(58, 100.4)], transaction_id=peer)
@@ -1580,8 +1580,10 @@ async def test_boot_zero_baseline_switches_before_peer_total(
     assert not await cp.trigger_boot_notification()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(value)
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(100.2)
-    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(101)
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
+        100.2
+    )
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1679,17 +1681,12 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
     else:
         report()
     await hass.async_block_till_done()
-    direct = source not in ("voltage_first", "phases_last")
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
-        100.2 if direct else 0.2
-    )
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.2)
     cp.on_meter_values(2, [_reading(57, 100.3)], transaction_id=tx)
     await hass.async_block_till_done()
-    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
-        100.3 if direct else 0.3
-    )
+    assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(0.3)
     assert cp._metrics[(2, "Energy.Active.Import.Register")].value == pytest.approx(
-        101 if direct else 100.3
+        100.3
     )
 
 

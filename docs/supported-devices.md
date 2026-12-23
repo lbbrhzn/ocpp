@@ -148,6 +148,10 @@ match transactions and it won't report some meter values such as session time.
 
 ## [EVBox Elvi](https://evbox.com/en/ev-chargers/elvi)
 
+## EVBox Livo (tested: three-phase, 16 A, OCPP 2.0.1 over `wss`)
+
+Connecting, charging, RFID authorization and remote stop work. During a session the charger only reports energy, so Power, Current and Voltage stay `Unknown`. RFID is only checked after enabling `AuthCtrlr.Enabled` on the charger.
+
 ## [Evnex E Series & X Series Charging Stations](https://www.evnex.com/)
 (Ability to configure a custom OCPP server such as HA is being discontinued)
 

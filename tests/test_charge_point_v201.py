@@ -1110,7 +1110,9 @@ async def _run_test(hass: HomeAssistant, cs: CentralSystem, cp: ChargePoint):
     )
     assert boot_res.status == RegistrationStatusEnumType.accepted.value
     assert boot_res.status_info is None
-    datetime.fromisoformat(boot_res.current_time)
+    # OCPP 2.0.1 allows at most three decimals; the EVBox Livo appears to drop
+    # the connection when it receives microseconds.
+    datetime.strptime(boot_res.current_time, "%Y-%m-%dT%H:%M:%SZ")
     # Regression: a station-level StatusNotification (evseId=0/connectorId=0,
     # which the spec permits and which e.g. the FoxESS A-series sends on every
     # boot) must not enter the per-connector bookkeeping. It previously indexed
@@ -1139,8 +1141,9 @@ async def _run_test(hass: HomeAssistant, cs: CentralSystem, cp: ChargePoint):
 
     # Checking only the reply let a metric-less handler pass for the bug's
     # whole life: the sensor's backing metric must hold the same instant
-    # the charger was told.
-    assert cs.get_metric(cpid, cstat.heartbeat) == heartbeat_time
+    # the charger was told (which is sent in whole seconds).
+    recorded = cs.get_metric(cpid, cstat.heartbeat)
+    assert recorded.replace(microsecond=0) == heartbeat_time
 
     await wait_ready(cs.charge_points[cp_id])
 

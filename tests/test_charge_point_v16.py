@@ -821,16 +821,6 @@ async def test_clear_profile_v16(hass, socket_enabled, cp_id, port, setup_config
         await ws.close()
 
 
-async def set_report_session_energyreport(
-    cs: CentralSystem, cp_id: str, should_report: bool
-):
-    """Set report session energy report True/False."""
-    cs.charge_points[cp_id]._charger_reports_session_energy = should_report
-
-
-set_report_session_energyreport.__test__ = False
-
-
 # @pytest.mark.skip(reason="skip")
 @pytest.mark.timeout(20)
 @pytest.mark.parametrize(
@@ -859,7 +849,7 @@ async def test_stop_transaction_paths_v16_b(
         await wait_ready(cs.charge_points[cp_id])
 
         await cp.send_start_transaction(meter_start=0)
-        cs.charge_points[cp_id]._charger_reports_session_energy = True
+        cs.charge_points[cp_id]._session_energy_sources.add(1)
 
         m = cs.charge_points[cp_id]._metrics
         # Pre-set SessionEnergy (should remain unchanged)
@@ -898,7 +888,7 @@ async def test_stop_transaction_paths_v16_c(
     cs: CentralSystem = setup_config_entry
 
     #
-    # SCENARIO C: _charger_reports_session_energy = False -> compute from meter_stop - meter_start
+    # SCENARIO C: deduct meter_start from meter_stop on a cumulative meter.
     #
     async with websockets.connect(
         f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
@@ -910,7 +900,7 @@ async def test_stop_transaction_paths_v16_c(
             await wait_ready(cs.charge_points[cp_id])
 
             await cp.send_start_transaction(12345)
-            await set_report_session_energyreport(cs, cp_id, False)
+            assert 1 not in cs.charge_points[cp_id]._session_energy_sources
             await cp.send_stop_transaction(1)
 
             cpid = cs.charge_points[cp_id].settings.cpid
@@ -4358,7 +4348,7 @@ async def test_eair_quantization_below_meter_start(
                 assert cs.get_metric(
                     cpid, "Energy.Active.Import.Register", connector_id=1
                 ) == pytest.approx(float(value))
-                assert not srv._charger_reports_session_energy
+                assert 1 not in srv._session_energy_sources
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -4495,7 +4485,10 @@ async def test_session_energy_mode_kept_while_another_connector_runs(
                 f"connector 1 lost the mode when connector 2 started: {session(1)}"
             )
             assert await client.call(_eair_sample(2, tx2, 21000)) is not None
-            assert session(2) == pytest.approx(21.0, rel=1e-6)
+            # Connector 2 reports a cumulative 21 kWh against a 20 kWh start.
+            # Connector 1's direct-session mode applies only to connector 1.
+            assert session(2) == pytest.approx(1.0, rel=1e-6)
+            assert session(1) == pytest.approx(5.1, rel=1e-6)
 
         finally:
             task.cancel()
