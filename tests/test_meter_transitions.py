@@ -372,3 +372,24 @@ async def test_first_single_phase_orders_following_totals(
     cp.on_meter_values(1, [_reading(11, 106, phase=phase)], transaction_id=tx)
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == 6
+
+
+@pytest.mark.parametrize("inlet", [True, False])
+async def test_initial_l1_uses_own_meter_and_context(hass, inlet):
+    """Neither an inlet watermark nor a historical baseline owns the outlet."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    first = _reading(10, 106, phase="L1")
+    if inlet:
+        cp.on_meter_values(
+            1, [_reading(11, 105, phase="L1", location="Inlet")], transaction_id=tx
+        )
+    else:
+        first["sampled_value"] += _reading(10, 100, context="Transaction.Begin")[
+            "sampled_value"
+        ]
+    cp.on_meter_values(1, [first, _reading(5, 102)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 106
+    assert cp._metrics[(1, Session.session_energy)].value == 6

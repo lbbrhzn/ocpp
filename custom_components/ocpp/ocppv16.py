@@ -2865,11 +2865,13 @@ class ChargePoint(cp):
         # Mirror first-L1 normalization before selecting the periodic
         # register so that delayed scalar and phase reports share its time.
         promoted = False
-        if latest is None:
+        phase_detail = None
+        if latest is None or latest.location != "Outlet":
             energy = [
                 s
                 for s in samples
                 if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context) != "Transaction.Begin"
             ]
             if len(energy) == 1 and energy[0].get(om.phase) in ("L1", "L1-N"):
                 leg = energy[0]
@@ -2877,10 +2879,11 @@ class ChargePoint(cp):
                 value = self._periodic_total(scalar)
                 if (
                     value is not None
+                    and (latest is None or leg.get(om.location, "Outlet") == "Outlet")
                     and leg.get(om.location, "Outlet") not in multiphase
                 ):
                     samples[samples.index(leg)] = scalar
-                    phases[leg[om.phase]] = float(value)
+                    phase_detail = (leg[om.phase], float(value))
                     promoted = True
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
@@ -2995,6 +2998,8 @@ class ChargePoint(cp):
             current = current._replace(evidence_stamp=stamp)
         if current and latest and current.location != latest.location:
             phases.clear()
+        if phase_detail and activity:
+            phases[phase_detail[0]] = phase_detail[1]
         mixed = False
         if phase_samples and (
             (stamp is not None and (current.stamp == stamp or (not totals and fresh)))
