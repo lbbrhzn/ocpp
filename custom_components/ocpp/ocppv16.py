@@ -1094,12 +1094,19 @@ class ChargePoint(cp):
             self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(deferred)
 
     def _settle_boot_totals(self, accepted):
-        """Release live totals only if the original clock remains authoritative."""
+        """Release held totals unless the new clock will replay their transaction."""
         pending, self._pending_totals = self._pending_totals, None
         if not accepted:
             for meter in self._boot_registers.values():
                 meter.deferred_phases.clear()
-        elif pending:
+            # A stopped transaction has no replay record. Its last live
+            # lifetime write still belongs to the connector.
+            pending = {
+                port: write
+                for port, write in (pending or {}).items()
+                if port not in self._boot_registers
+            }
+        if pending:
             for port, (value, unit, attributes) in pending.items():
                 location = attributes.get(om.location) or "Outlet"
                 if meter := self._boot_registers.get(port):
@@ -1294,8 +1301,8 @@ class ChargePoint(cp):
         )
 
     @classmethod
-    def _boot_clock_sum(cls, samples):
-        """Recognize a complete clock register without combining different meters."""
+    def _complete_phases(cls, samples, context="Sample.Clock"):
+        """Recognize a complete raw register from one context and location."""
         energy = [
             s
             for s in samples
@@ -1308,7 +1315,7 @@ class ChargePoint(cp):
         for sample in energy:
             phase = sample.get(om.phase)
             if (
-                sample.get(om.context) != ReadingContext.sample_clock.value
+                sample.get(om.context, "Sample.Periodic") != context
                 or sample.get("format", "Raw") != "Raw"
                 or sample.get(om.location, "Outlet") != location
                 or not isinstance(phase, str)
@@ -1319,10 +1326,63 @@ class ChargePoint(cp):
             )
             if value is None:
                 return None
-            phases[phase] = float(value)
+            phases[phase] = value if context == "Sample.Periodic" else float(value)
         if phases.keys() not in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}):
             return None
         return phases
+
+    @staticmethod
+    def _raw_import_samples(samples):
+        """Remove opaque readings before conversion loses their format."""
+
+        def group(s):
+            return (s.get(om.location, "Outlet"), s.get(om.context, "Sample.Periodic"))
+
+        # Dropping just the signed leg could turn the remaining raw legs
+        # into a smaller register, including a false single-phase total.
+        signed = [
+            group(s)
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.phase)
+            and s.get("format", "Raw") != "Raw"
+        ]
+        return [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                s.get("format", "Raw") == "Raw"
+                and (not s.get(om.phase) or group(s) not in signed)
+            )
+        ]
+
+    @classmethod
+    def _periodic_phase_totals(cls, samples):
+        """Give complete periodic groups the same ordering as scalar readings."""
+        groups = {}
+        explicit = set()
+        for sample in samples:
+            if (
+                sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or sample.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            ):
+                continue
+            location = sample.get(om.location, "Outlet")
+            if not isinstance(location, str):
+                continue
+            if sample.get(om.phase) is not None:
+                groups.setdefault(location, []).append(sample)
+            elif cls._periodic_total(sample) is not None:
+                explicit.add(location)
+        for location, group in groups.items():
+            if location not in explicit and (
+                legs := cls._complete_phases(group, "Sample.Periodic")
+            ):
+                total = sum(legs.values())
+                samples.append(
+                    {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)}
+                )
 
     @classmethod
     def _select_clock_location(cls, samples, previous):
@@ -1340,9 +1400,9 @@ class ChargePoint(cp):
         if len(groups) < 2:
             return samples
         owner = previous.location if previous else "Outlet"
-        if cls._boot_clock_sum(groups.get("Outlet", [])):
+        if cls._complete_phases(groups.get("Outlet", [])):
             owner = "Outlet"
-        elif not cls._boot_clock_sum(groups.get(owner, [])):
+        elif not cls._complete_phases(groups.get(owner, [])):
             # An incomplete group must not become an isolated L1 when the
             # other location's legs disappear from the sample.
             return samples
@@ -1359,7 +1419,17 @@ class ChargePoint(cp):
         """Track an alternative first reading until the boot trigger settles."""
         # Only decoded measurements can establish activity on a new clock.
         samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
-        clock_phases = self._boot_clock_sum(samples)
+        # A periodic detail is independent of the aligned clock group.
+        clock = [
+            s
+            for s in samples
+            if not (
+                s.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                and s.get(om.phase) is not None
+            )
+        ]
+        mixed_details = len(clock) != len(samples)
+        clock_phases = self._complete_phases(clock)
         if clock_phases:
             # Put the aggregate at the last contributing sample so following
             # telemetry keeps its position relative to the register.
@@ -1367,8 +1437,10 @@ class ChargePoint(cp):
                 i
                 for i, sample in enumerate(samples)
                 if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and sample.get(om.context) == "Sample.Clock"
             )
             location = samples[last].get(om.location, "Outlet")
+            later_details = samples[last + 1 :]
             samples[last] = {
                 **samples[last],
                 om.phase: None,
@@ -1484,6 +1556,12 @@ class ChargePoint(cp):
             if isinstance(location, str):
                 meter.multiphase.add(location)
             meter.phases.update(clock_phases)
+            for detail in later_details:
+                if (
+                    detail.get(om.location, "Outlet") == location
+                    and (value := self._phase_value(detail)) is not None
+                ):
+                    meter.phases[detail[om.phase]] = value
         if start is None:
             meter.baseline = reading.value
         self._boot_sequence += 1
@@ -1497,7 +1575,10 @@ class ChargePoint(cp):
                 meter.direct = self._boot_direct = True
             elif not self._boot_direct:
                 meter.lifetime = meter.latest
-                meter.independent_location = None
+                # A mixed group still has live phase details pending. Keep
+                # its independent owner visible until boot settlement.
+                if not clock_phases or not mixed_details:
+                    meter.independent_location = None
         # The sample following a newly established zero start activates
         # direct mode, even within the same group of sampled values.
         if start is None and reading.value == 0 and followed:
@@ -1571,6 +1652,8 @@ class ChargePoint(cp):
                 self._last_register[port] = register
             if meter.latest is None:
                 continue
+            if meter.lifetime and meter.lifetime[0] > meter.independent_sequence:
+                meter.independent_location = None
             self._clear_register_phases(port)
             if meter.reset_mode and not self._can_reset_energy_mode(port):
                 protect_peer = self._charger_reports_session_energy
@@ -2800,7 +2883,7 @@ class ChargePoint(cp):
                 and s.get(om.context) == "Sample.Clock"
             ]
             if clock:
-                if self._boot_clock_sum(clock) is None:
+                if self._complete_phases(clock) is None:
                     selected = [s for s in selected if s not in clock]
                 else:
                     mixed = clock[0].get(om.location, "Outlet") == current.location
@@ -3142,7 +3225,9 @@ class ChargePoint(cp):
             measurands: list[MeasurandValue] = []
             clock_location = None
             visible = None
-            samples = bucket.get(om.sampled_value.name, [])
+            samples = self._raw_import_samples(bucket.get(om.sampled_value.name, []))
+            if track_register:
+                self._periodic_phase_totals(samples)
             port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
@@ -3187,7 +3272,7 @@ class ChargePoint(cp):
                     )
                 if mixed:
                     clock_location = latest.location
-                elif meter and (clock_values := self._boot_clock_sum(samples)):
+                elif meter and (clock_values := self._complete_phases(samples)):
                     clock_location = next(
                         s.get(om.location, "Outlet")
                         for s in samples

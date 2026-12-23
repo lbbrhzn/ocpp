@@ -512,7 +512,8 @@ async def test_replay_drops_live_only_outlet_phase(hass):
 
 
 @pytest.mark.parametrize("implicit_outlet", [True, False])
-async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet):
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet, reply):
     """A pending lifetime write survives stop with its own phases."""
     cp, tx = await _station(hass)
     peer = cp._active_tx[2]
@@ -533,7 +534,7 @@ async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet):
         cp.on_meter_values(1, [outlet], transaction_id=tx)
         cp.on_stop_transaction(102000, "2026-12-19T17:04:58Z", tx)
 
-    await _trigger(hass, cp, report, "Accepted")
+    await _trigger(hass, cp, report, reply)
     register = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert register.value == 102
     assert register.extra_attr["L2"] == 34
@@ -599,8 +600,11 @@ async def test_complete_clock_and_periodic_phase_order(
     metric = cp._metrics[(1, name)]
     assert metric.extra_attr["L2"] == (36 if periodic_last else 35)
     assert metric.extra_attr["L1"] == 35
-    assert metric.value == (102 if reply == "Rejected" else 105)
-    assert cp._metrics[(1, Session.session_energy)].value == 2
+    assert metric.value == 105
+    # Replay uses the scalar clock total for session energy.
+    assert cp._metrics[(1, Session.session_energy)].value == (
+        5 if reply == "Rejected" else 2
+    )
 
 
 @pytest.mark.parametrize(
