@@ -1490,10 +1490,9 @@ class ChargePoint(cp):
                     sample.get(om.context, "Sample.Periodic"), str
                 ):
                     continue
-                if phase and (
-                    not learn_topology
-                    or location not in ("Outlet", "Inlet", "EV", "Body", "Cable")
-                ):
+                if location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
+                    continue
+                if phase and not learn_topology:
                     continue
                 if phase in (
                     "L2",
@@ -3775,7 +3774,7 @@ class ChargePoint(cp):
                 and sample.get(om.location, "Outlet")
                 in ("Outlet", "Inlet", "EV", "Cable", "Body")
                 and sample.get("format", "Raw") == "Raw"
-                and self._periodic_total({**sample, om.phase: None}) is not None
+                and self._phase_value(sample) is not None
             }
             multiphase.update(locations)
             if self._pending_totals is not None:
@@ -3897,13 +3896,7 @@ class ChargePoint(cp):
                     # A separate clock group owns only its own meter details.
                     phases = clock_values
             for sampled_value in samples:
-                measurand = sampled_value.get(om.measurand, None)
-                if (
-                    measurand is None
-                    and (port in self._boot_registers or clock_location is not None)
-                    and sampled_value.get(om.phase)
-                ):
-                    measurand = DEFAULT_MEASURAND
+                measurand = sampled_value.get(om.measurand, DEFAULT_MEASURAND)
                 value = sampled_value.get(om.value, None)
                 # A malformed phase is missing evidence, not a zero reading.
                 try:

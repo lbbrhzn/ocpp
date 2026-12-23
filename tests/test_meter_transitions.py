@@ -403,3 +403,47 @@ async def test_initial_l1_uses_own_meter_and_context(hass, inlet, boot):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 106
     assert cp._metrics[(1, Session.session_energy)].value == 6
+
+
+async def test_partial_clock_group_keeps_complete_register(hass):
+    """Two legs of a known three-phase meter cannot replace the total."""
+    cp, tx = await _station(hass)
+    for second, phases in [(56, ("L1", "L2", "L3")), (57, ("L1", "L2")), (58, ("L1",))]:
+        bucket = _reading(second, 0)
+        bucket["sampled_value"] = [
+            {
+                "phase": p,
+                "unit": "kWh",
+                "value": "35",
+                "context": "Sample.Clock",
+                "measurand": REGISTER,
+            }
+            for p in phases
+        ]
+        cp.on_meter_values(1, [bucket], transaction_id=tx)
+        assert cp._metrics[(1, REGISTER)].value == 105
+    await hass.async_block_till_done()
+
+
+async def test_default_clock_group_beats_inlet(hass):
+    """Omitted measurands denote import energy on each leg."""
+    cp, tx = await _station(hass)
+    bucket = _reading(56, 108, location="Inlet")
+    bucket["sampled_value"].extend(
+        {"phase": p, "unit": "kWh", "value": "35", "context": "Sample.Clock"}
+        for p in ("L1", "L2", "L3")
+    )
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+
+
+async def test_invalid_scalar_cannot_select_location(hass):
+    """An invalid first location cannot lock out the first valid meter."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(56, 123, location="invalid")], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(57, 102, location="Inlet")], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 102
