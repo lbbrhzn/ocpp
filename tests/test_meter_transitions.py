@@ -252,3 +252,29 @@ async def test_unknown_location_cannot_advance_meter(hass):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 101
     assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_clock_outlet_over_periodic_inlet(hass, reverse):
+    """A secondary periodic group cannot displace an aligned outlet sum."""
+    cp, tx = await _station(hass)
+    bucket = _reading(56, 0)
+    samples = [
+        {
+            "phase": p,
+            "unit": "kWh",
+            "measurand": REGISTER,
+            "value": value,
+            "context": ctx,
+            "location": loc,
+        }
+        for ctx, loc, value in [
+            ("Sample.Clock", "Outlet", "35"),
+            ("Sample.Periodic", "Inlet", "36"),
+        ]
+        for p in ("L1", "L2", "L3")
+    ]
+    bucket["sampled_value"] = samples[::-1] if reverse else samples
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105

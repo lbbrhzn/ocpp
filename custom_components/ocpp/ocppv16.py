@@ -1409,6 +1409,26 @@ class ChargePoint(cp):
                 groups.setdefault(location, []).append(sample)
             elif cls._periodic_total(sample) is not None:
                 explicit.add(location)
+        if groups and "Outlet" not in explicit:
+            clock_outlet = [
+                s
+                for s in samples
+                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context) == "Sample.Clock"
+                and s.get(om.location, "Outlet") == "Outlet"
+            ]
+            if cls._complete_phases(clock_outlet):
+                # Prefer the outlet before synthesizing a secondary total.
+                samples[:] = [
+                    s
+                    for s in samples
+                    if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                    or s.get(om.location, "Outlet") == "Outlet"
+                    or s.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+                ]
+                groups = {
+                    loc: group for loc, group in groups.items() if loc == "Outlet"
+                }
         for location, group in groups.items():
             if location not in explicit and (
                 legs := cls._complete_phases(group, "Sample.Periodic")
@@ -1421,8 +1441,11 @@ class ChargePoint(cp):
                         650, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
                     )
                     total = sum(legs.values())
-                samples.append(
-                    {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)}
+                # Preserve the order relative to other telemetry. A voltage
+                # following a zero baseline can establish direct reporting.
+                samples.insert(
+                    samples.index(group[-1]) + 1,
+                    {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)},
                 )
 
     @classmethod
