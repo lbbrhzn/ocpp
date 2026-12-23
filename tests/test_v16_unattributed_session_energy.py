@@ -342,3 +342,17 @@ async def test_another_meters_restored_total_is_no_reference(
     values["connector_id"] = 2
     cp.on_meter_values(**values)
     assert cp._metrics[(2, DEFAULT_MEASURAND)].value == pytest.approx(11.0)
+
+
+async def test_an_unreadable_connector_count_counts_as_one_connector(
+    hass,
+    frozen_time,  # noqa: F811
+):
+    """A main-meter total is filed under connector 1 then, as on one connector."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.num_connectors = "unknown"
+    values = _untagged(str(LIFETIME_WH))
+    values["connector_id"] = 0
+    cp.on_meter_values(**values)
+    assert _register(cp) == LIFETIME_KWH
