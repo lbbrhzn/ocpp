@@ -80,6 +80,10 @@ pytest --durations=10 --cov-report term-missing --cov=custom_components.ocpp tes
 If any of the tests fail, make the necessary changes to the tests as part of
 your changes to the integration.
 
+When using `run_charge_point_test`, await every expected response in the
+scenario. The simulated client stops listening as soon as all scenarios
+finish. The 30-second timeout guards against a stalled test.
+
 ## Pre-commit
 
 You can use the [pre-commit](https://pre-commit.com/) settings included in the
