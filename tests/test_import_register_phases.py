@@ -764,3 +764,18 @@ async def test_v201_location_and_clock_scope(hass, case):
     assert cp._metrics[(1, Session.meter_start)].value == 100
     assert cp._metrics[(1, Session.session_energy)].value == 1
     assert cp._metrics[(1, REGISTER)].value == 101
+
+
+@pytest.mark.parametrize("bad", ["", "garbage", "NaN"])
+async def test_bad_clock_after_established_register(hass, bad):
+    """Invalid aligned samples cannot set the reporting mode to direct."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for second, sample in enumerate(
+        [_sample(101), _sample(bad, context="Sample.Clock"), _sample(102)], 1
+    ):
+        cp.on_meter_values(1, [_timed(second, [sample])], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 2

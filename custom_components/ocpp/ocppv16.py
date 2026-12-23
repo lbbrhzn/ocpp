@@ -1362,12 +1362,12 @@ class ChargePoint(cp):
 
     def _raw_import_samples(self, samples, port, *, learn_topology):
         """Keep phase labels as topology evidence, never decode signed values."""
-        # Preserve the legacy scalar-only fallback. A malformed scalar in
-        # a phase group must not become a zero that outranks its valid sum.
-        has_phases = any(
-            s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            and s.get(om.phase)
-            for s in samples
+        # Preserve zero initialization only for a lone scalar before any
+        # reading. Otherwise it could outrank phases or change session mode.
+        initializing = (
+            len(samples) == 1
+            and self._session_meter_start(port) is None
+            and self._metrics[(port, DEFAULT_MEASURAND)].value is None
         )
         raw = []
         for sample in samples:
@@ -1394,7 +1394,7 @@ class ChargePoint(cp):
                 if sample.get("format", "Raw") != "Raw":
                     continue
                 if (
-                    has_phases
+                    not initializing
                     and phase is None
                     and self._periodic_total({**sample, om.context: "Sample.Periodic"})
                     is None
