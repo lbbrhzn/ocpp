@@ -1,0 +1,197 @@
+"""Ordering of scalar periodic import energy for active OCPP 1.6 sessions."""
+
+import pytest
+
+from custom_components.ocpp.enums import HAChargerSession as Session
+
+from .test_v16_transaction_identity import _mk_cp, _settle
+
+
+def _reading(second, kwh, **fields):
+    return {
+        "timestamp": f"2026-12-19T17:04:{second:02d}Z",
+        "sampled_value": [{"value": str(kwh), "unit": "kWh", **fields}],
+    }
+
+
+@pytest.mark.parametrize("restored", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+async def test_late_periodic_register(hass, monkeypatch, restored, batched):
+    """A queued register below meterStart must not switch the meter mode."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    if restored:
+        tx = 71
+        saved = {Session.transaction_id: tx, Session.meter_start: 2437.54}
+        monkeypatch.setattr(
+            cp, "get_ha_metric", lambda metric, connector_id: saved.get(metric)
+        )
+    else:
+        tx = cp.on_start_transaction(1, "tag", 2437540).transaction_id
+    first = _reading(
+        13,
+        2437.55,
+        context="Sample.Periodic",
+        measurand="Energy.Active.Import.Register",
+    )
+    delayed = _reading(2, 2437.52)
+    delayed["sampled_value"].append(
+        {"measurand": "Voltage", "unit": "V", "value": "231"}
+    )
+    for batch in [[first, delayed]] if batched else [[first], [delayed]]:
+        cp.on_meter_values(1, batch, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.01)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == pytest.approx(
+        2437.55
+    )
+    assert cp._metrics[(1, "Voltage")].value == 231
+    cp.on_meter_values(1, [_reading(20, 2437.56)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("start", [0, 2437540])
+async def test_real_session_meter(hass, start):
+    """Do not wait for multiple samples before detecting direct session energy."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", start).transaction_id
+    cp.on_meter_values(1, [_reading(1, 0.5)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.5)
+
+
+async def test_register_clock_and_session_scope(hass):
+    """A backward clock, another connector and a new session can all advance."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    other = cp.on_start_transaction(2, "b", 50000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101000, unit="Wh")], transaction_id=tx)
+    cp.on_meter_values(2, [_reading(1, 52)], transaction_id=other)
+    assert cp._metrics[(2, Session.session_energy)].value == 2
+    cp.on_meter_values(1, [_reading(3, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    cp.on_meter_values(1, [_reading(3, 102.5)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2.5
+    cp.on_stop_transaction(102500, "2026-12-19T17:04:04Z", tx)
+    new = cp.on_start_transaction(1, "c", 10000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 13)], transaction_id=new)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("stamp", [None, "bad", "2026-12-19T17:04:13"])
+async def test_no_order_without_offset(hass, stamp):
+    """Do not infer order from an invalid or timezone-naive timestamp."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    early = _reading(13, 105)
+    early["timestamp"] = stamp
+    cp.on_meter_values(1, [early, _reading(2, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_ignore_unrelated_timestamps(hass):
+    """Neither a later voltage nor another transaction establishes order."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(30, 200)], transaction_id=tx + 1)
+    voltage = _reading(29, 231, measurand="Voltage", unit="V")
+    cp.on_meter_values(1, [voltage, _reading(20, 101)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_defaults_offsets_and_final_reading(hass):
+    """Compare instants across offsets, preserve explicit closing registers."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    first = _reading(13, 101000)
+    first["sampled_value"][0].pop("unit")
+    earlier = _reading(14, 99)
+    earlier["timestamp"] = "2026-12-19T18:04:02+01:00"
+    cp.on_meter_values(1, [first, earlier], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    end = _reading(2, 100.5, context="Transaction.End")
+    cp.on_meter_values(1, [end], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.5
+
+
+async def test_equal_queued_value_does_not_move_time_back(hass):
+    """An old duplicate must not open the window for a second queued value."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(
+        1, [_reading(13, 101), _reading(2, 101), _reading(5, 99)], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    cp.on_meter_values(1, [_reading(13, 100.5)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.5
+
+
+@pytest.mark.parametrize(
+    "extra", [{"context": "Sample.Clock"}, {"phase": "L1"}, {"location": "Inlet"}]
+)
+async def test_unrelated_register_does_not_order_outlet(hass, extra):
+    """Neither phases nor a different context or meter can date an Outlet total."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(
+        1, [_reading(25, 110, **extra), _reading(1, 101)], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_missing_transaction_cannot_establish_order(hass):
+    """Independent meter updates have no transaction timestamp."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(50, 150)])
+    cp.on_meter_values(1, [_reading(40, 105)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+async def test_boot_starts_another_clock(hass):
+    """Do not compare readings on opposite sides of a boot notification."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    cp.triggered_boot_notification = True
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    cp.on_meter_values(1, [_reading(40, 102)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_mixed_registers_keep_existing_priority(hass):
+    """A competing clock sample must not inherit the periodic sample's priority."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    group = _reading(35, 105)
+    group["sampled_value"].append({"value": "110000", "context": "Sample.Clock"})
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    cp.on_meter_values(1, [_reading(25, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_stale_total_alone_cannot_confirm_activity(hass):
+    """A queued energy report cannot settle an unattributed stop."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_start_transaction(2, "b", 200000)
+    cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(40, 102)], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+    cp.on_meter_values(1, [_reading(52, 106)], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
