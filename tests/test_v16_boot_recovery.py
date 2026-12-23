@@ -1089,3 +1089,16 @@ async def test_clock_cannot_outrank_periodic_outlet(hass):
         1, [_reading(58, 104, context="Sample.Clock")], transaction_id=tx
     )
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_boot_preserves_existing_mixed_start(hass):
+    """Another low reading after a clock change does not resolve a mixed start."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(1, 0.3)], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    cp.on_meter_values(1, [_reading(57, 103)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
