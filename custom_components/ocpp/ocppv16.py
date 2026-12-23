@@ -1914,8 +1914,8 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
-    def _select_register(self, connector_id, transaction_id, bucket, readings):
-        """Drop only an older, non-advancing periodic total from a live session."""
+    def _select_register(self, registers, transaction_id, bucket, readings):
+        """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
         # promote a phase or a clock sample. Leave mixed groups unchanged.
         if (
@@ -1940,23 +1940,23 @@ class ChargePoint(cp):
             or raw.get("format", "Raw") != "Raw"
         ):
             return False
+        # Session deltas are rounded in Wh. Never publish an overflowing
+        # reading or let its timestamp suppress a later valid retry.
+        if not math.isfinite(self.get_energy_kwh(sample) * 1000):
+            readings.pop(index)
+            return True
         try:
             stamp = datetime.fromisoformat(bucket.get("timestamp"))
             # Use the wire value. Float conversion can make a duplicate in
             # different units look like an advance and move the clock back.
             kwh = Decimal(str(raw.get(om.value)))
-            if (
-                stamp.tzinfo is None
-                or not kwh.is_finite()
-                or not math.isfinite(sample.value)
-            ):
+            if stamp.tzinfo is None or not kwh.is_finite():
                 return False
             if sample.unit != "kWh":
                 sign, digits, exponent = kwh.as_tuple()
                 kwh = Decimal((sign, digits, int(exponent) - 3))
         except (ValueError, TypeError, InvalidOperation):
             return False
-        registers = self._periodic_registers.setdefault(connector_id, {})
         previous = registers.get(location)
         if (
             previous is not None
@@ -2159,6 +2159,8 @@ class ChargePoint(cp):
             )
 
         meter_values: list[list[MeasurandValue]] = []
+        # Stage ordering changes until the whole batch has been processed.
+        registers = self._periodic_registers.get(connector_id, {}).copy()
         has_activity = False
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
@@ -2177,16 +2179,14 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            delayed = (
+            discarded = (
                 transaction_matches
                 and not tx_ended
-                and self._select_register(
-                    connector_id, transaction_id, bucket, measurands
-                )
+                and self._select_register(registers, transaction_id, bucket, measurands)
             )
             # Preserve voltage and other telemetry from an old bucket, but
             # that bucket cannot confirm the session is live.
-            if measurands and not delayed:
+            if measurands and not discarded:
                 has_activity = True
             meter_values.append(measurands)
 
@@ -2202,6 +2202,9 @@ class ChargePoint(cp):
         self.process_measurands(
             meter_values, transaction_matches, connector_id, in_session=in_session
         )
+
+        if registers and transaction_matches and not tx_ended:
+            self._periodic_registers[connector_id] = registers
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise

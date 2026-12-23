@@ -220,3 +220,34 @@ async def test_equivalent_wh_cannot_move_register_time_back(hass, first, duplica
     )
     cp.on_meter_values(1, [_reading(14, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize("value", ["1e306", "1e400"])
+async def test_overflow_does_not_replace_register_or_advance_time(hass, value):
+    """A value that cannot be expressed in Wh must not poison later readings."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 101)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(3, value)], transaction_id=tx)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+    cp.on_meter_values(1, [_reading(2, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_failed_publication_does_not_advance_register_time(hass, monkeypatch):
+    """A failed batch must not suppress a valid retry."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 101)], transaction_id=tx)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("publication failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "process_measurands", fail)
+        with pytest.raises(RuntimeError, match="publication failed"):
+            cp.on_meter_values(1, [_reading(3, 103)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(2, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
