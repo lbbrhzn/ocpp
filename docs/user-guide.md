@@ -26,7 +26,7 @@ On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy i
 
 If a session ends during a boot request, a valid closing register takes precedence over a provisional reading. If the closing register is below the starting value, Home Assistant can use the last matching cumulative reading to calculate session energy, even across a reconnect. A delayed reading below the starting value cannot establish session-relative reporting on a discarded clock.
 
-When a charger sends a low Outlet reading together with a cumulative Inlet reading, a later cumulative Outlet reading can resume the calculation from the session start. Individual phases of a known multiphase meter are kept as details until a total is available.
+When a charger sends a low Outlet reading together with a cumulative Inlet reading, a later cumulative Outlet reading (periodic or clock-aligned) can resume the calculation from the session start. Individual phases of a known multiphase meter are kept as details until a total is available.
 
 Home Assistant compares clock-aligned readings with the charger’s reported start time when available. On OCPP 1.6, an unassigned periodic reading below the starting register is excluded from the lifetime total during charging. With a zero start, this check uses the last known lifetime total. On OCPP 2.0.1, the starting reading and the live total must refer to the same meter.
 

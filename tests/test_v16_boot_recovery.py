@@ -1021,3 +1021,68 @@ async def test_empty_leg_before_first_total(hass):
     cp.on_meter_values(1, [_reading(3, 105)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 5
     assert "L1" not in cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr
+
+
+def _mixed_reading(second):
+    group = _reading(second, 0.2, location="Outlet")
+    group["sampled_value"] += _reading(second, 102, location="Inlet")["sampled_value"]
+    return group
+
+
+@pytest.mark.parametrize("batched", [False, True])
+async def test_clock_outlet_resolves_mixed_start(hass, batched):
+    """The first cumulative Outlet may be a clock sample."""
+    cp, tx = await _station(hass)
+    groups = [_mixed_reading(56), _reading(57, 103, context="Sample.Clock")]
+    for batch in [groups] if batched else [[group] for group in groups]:
+        cp.on_meter_values(1, batch, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+async def test_replay_retires_live_mixed_start(hass):
+    """The corrected clock already established direct mode before the mix."""
+    cp, tx = await _station(hass, 1000)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(1, 0.1), _mixed_reading(56)], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    cp.on_meter_values(1, [_reading(57, 1.2)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1.2
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+
+
+@pytest.mark.parametrize("delivery", ["separate", "batch", "replay"])
+async def test_same_time_direct_correction(hass, delivery):
+    """A direct session can cross meterStart in either direction."""
+    cp, tx = await _station(hass, 1000)
+    first, last = (1, 10) if delivery == "replay" else (56, 57)
+    groups = [_reading(first, 0.1), _reading(last, 1.2), _reading(last, 0.9)]
+
+    async def report():
+        cp.on_meter_values(1, groups, transaction_id=tx)
+
+    if delivery == "replay":
+        await _trigger(hass, cp, report)
+    elif delivery == "batch":
+        await report()
+    else:
+        for group in groups:
+            cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.9
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+
+
+async def test_clock_cannot_outrank_periodic_outlet(hass):
+    """Only the chosen reading can end the mixed reporting mode."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    group = _reading(57, 0.3)
+    group["sampled_value"] += _reading(57, 103, context="Sample.Clock")["sampled_value"]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 0.3
+    cp.on_meter_values(
+        1, [_reading(58, 104, context="Sample.Clock")], transaction_id=tx
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 4
