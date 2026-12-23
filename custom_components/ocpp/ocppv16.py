@@ -387,8 +387,6 @@ class ChargePoint(cp):
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
         self._persisted_meter_start.pop(connector_id, None)
-        if connector_id == 1 and meter_start > 0:
-            self._recovery_reference_kwh = meter_start
         self._reset_energy_mode(connector_id)
 
     def _schedule_tx_store_save(self) -> None:
@@ -2361,14 +2359,20 @@ class ChargePoint(cp):
                 return call_result.StopTransaction(
                     id_tag_info={om.status: AuthorizationStatus.accepted.value}
                 )
-            # A stop can itself be session-relative. Prefer the confirmed
-            # positive start, falling back to the stop for a zero start.
-            if (
-                not self._recovery_reference_kwh
-                and type(meter_stop) is int
-                and 0 < meter_stop <= 2**63 - 1
-            ):
-                self._recovery_reference_kwh = meter_stop / 1000
+            # Either endpoint can be session-relative. Use the higher
+            # confirmed reading only for detection, never as the next start.
+            self._restore_meter_start(1, tx)
+            start = (
+                self._session_meter_start(1)
+                if self._confirmed_meter_start.get(1) == tx
+                else None
+            )
+            stop = (
+                meter_stop / 1000
+                if type(meter_stop) is int and 0 < meter_stop <= 2**63 - 1
+                else None
+            )
+            self._recovery_reference_kwh = max(start or 0, stop or 0) or None
             conn = 1
         else:
             conn = self._resolve_stop_connector(tx)

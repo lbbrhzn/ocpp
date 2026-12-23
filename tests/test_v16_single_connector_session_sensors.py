@@ -656,7 +656,8 @@ async def test_old_sample_between_queued_stops_cannot_reopen_session(
 
 
 @pytest.mark.parametrize(
-    ("start", "stop"), [(0.0, NOW_WH), (START_WH / 1000, NOW_WH), (4076.447, 153)]
+    ("start", "stop"),
+    [(0.0, NOW_WH), (START_WH / 1000, NOW_WH), (4076.447, 153), (0.1, 4100)],
 )
 async def test_relative_successor_keeps_the_lifetime_register(
     hass, hass_storage, frozen_time, start, stop
