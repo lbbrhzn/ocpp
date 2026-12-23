@@ -1730,20 +1730,9 @@ class ChargePoint(cp):
             and start is not None
             and self._reaches_meter_start(reading.value, start)
         ):
-            if reading.context == "Sample.Clock" and (
-                meter.register is None or meter.register.highest is None
-            ):
-                # A subsequent isolated L1 must exceed this cumulative total
-                # before it can stand in for the whole Outlet register.
-                total = Decimal(str(reading.value))
-                meter.register = _Register(
-                    self._register_time(timestamp),
-                    total,
-                    total,
-                    "Outlet",
-                    evidence_stamp=meter.register.evidence_stamp
-                    if meter.register
-                    else None,
+            if reading.context == "Sample.Clock":
+                meter.register = self._clock_register(
+                    meter.register, timestamp, reading.value
                 )
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
@@ -3229,6 +3218,20 @@ class ChargePoint(cp):
             and (item.location or "Outlet") == "Outlet"
         ]
 
+    def _clock_register(self, latest, timestamp, value):
+        """Compare subsequent single phases against the resolved Outlet total."""
+        total = Decimal(str(value))
+        stamp = self._register_time(timestamp)
+        if latest is None:
+            return _Register(stamp, total, total, "Outlet")
+        return latest._replace(
+            stamp=stamp or latest.stamp,
+            original=total,
+            highest=total,
+            phase_boundary=False,
+            single_phase=False,
+        )
+
     def _check_mixed_start(self, port, raw_group, selected, pending):
         """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
         start = self._session_meter_start(port)
@@ -3293,6 +3296,8 @@ class ChargePoint(cp):
                 self.process_measurands(pending, True, port)
                 pending.clear()
             self._reset_energy_mode(port)
+            if reading.context == "Sample.Clock":
+                return value
         elif value < start - SESSION_ENERGY_DETECT_TOLERANCE:
             if pending:
                 self.process_measurands(pending, True, port)
@@ -3788,9 +3793,13 @@ class ChargePoint(cp):
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
             if track_register and activity:
-                self._check_mixed_start(
+                resolved = self._check_mixed_start(
                     connector_id, raw_group, measurands, meter_values
                 )
+                if resolved is not None:
+                    latest = self._clock_register(
+                        latest, bucket.get("timestamp"), resolved
+                    )
             if measurands:
                 meter_values.append(measurands)
                 # Preserve the clock sum, then publish details in sample order.
