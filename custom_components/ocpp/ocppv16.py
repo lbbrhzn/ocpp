@@ -2862,6 +2862,26 @@ class ChargePoint(cp):
                 and self._periodic_total(sample) is not None
             )
         ]
+        # Mirror first-L1 normalization before selecting the periodic
+        # register so that delayed scalar and phase reports share its time.
+        promoted = False
+        if latest is None:
+            energy = [
+                s
+                for s in samples
+                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            ]
+            if len(energy) == 1 and energy[0].get(om.phase) in ("L1", "L1-N"):
+                leg = energy[0]
+                scalar = {**leg, om.phase: None}
+                value = self._periodic_total(scalar)
+                if (
+                    value is not None
+                    and leg.get(om.location, "Outlet") not in multiphase
+                ):
+                    samples[samples.index(leg)] = scalar
+                    phases[leg[om.phase]] = float(value)
+                    promoted = True
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
         # an inlet time or register as the boundary for an outlet sample.
@@ -2891,7 +2911,6 @@ class ChargePoint(cp):
                 samples = [sample for sample in samples if sample not in phase_samples]
         # A single-phase charger can switch from an unphased register to
         # L1 or L1-N (#2213). A lower phase reading is not itself a total.
-        promoted = False
         if (
             phase_samples
             and latest
@@ -2944,11 +2963,9 @@ class ChargePoint(cp):
             and (stamp is None or new_time)
             and not (latest and latest.rejects(stamp)),
         )
-        if (
-            current
-            and latest
-            and current.location == latest.location
-            and (latest.single_phase or (promoted and activity))
+        if current and (
+            (latest and current.location == latest.location and latest.single_phase)
+            or (promoted and activity)
         ):
             current = current._replace(single_phase=True)
         if (

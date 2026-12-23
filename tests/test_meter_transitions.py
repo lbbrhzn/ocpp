@@ -345,3 +345,30 @@ async def test_replay_after_clock_outlet_takeover(hass, location, delayed, volta
     await hass.async_block_till_done()
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, REGISTER)].value == 105
+
+
+@pytest.mark.parametrize("phase", ["L1", "L1-N"])
+@pytest.mark.parametrize("restored", [False, True])
+async def test_first_single_phase_orders_following_totals(
+    hass, phase, restored, monkeypatch
+):
+    """Delayed phase and scalar totals cannot undo the first periodic reading."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = 71 if restored else cp.on_start_transaction(1, "A", 100000).transaction_id
+    if restored:
+        saved = {Session.transaction_id: tx, Session.meter_start: 100}
+        monkeypatch.setattr(
+            cp, "get_ha_metric", lambda metric, connector_id: saved.get(metric)
+        )
+    for second, value, fields in [
+        (10, 105, {"phase": phase}),
+        (5, 102, {"phase": phase}),
+        (6, 103, {}),
+    ]:
+        cp.on_meter_values(1, [_reading(second, value, **fields)], transaction_id=tx)
+        assert cp._metrics[(1, REGISTER)].value == 105
+        assert cp._metrics[(1, Session.session_energy)].value == 5
+    cp.on_meter_values(1, [_reading(11, 106, phase=phase)], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 6
