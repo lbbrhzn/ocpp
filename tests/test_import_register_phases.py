@@ -882,3 +882,24 @@ async def test_unbound_meter_floors_survive_location_changes(hass, start):
         _report(cp, [_sample(value, location=location)])
         assert cp._metrics[(1, REGISTER)].value == expected
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("clock", [False, True])
+async def test_start_floor_survives_interleaved_readings(hass, clock):
+    """Neither an Inlet transaction nor a clock replay can lower the Outlet floor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120)])
+    tx = cp.on_start_transaction(1, "A", 120000).transaction_id
+    if clock:
+        _report(cp, [_sample(90, context="Sample.Clock")])
+    else:
+        _report(cp, [_sample(125, location="Inlet")], tx)
+    metric = cp._metrics[(1, REGISTER)]
+    previous = metric.value
+    assert previous == (90 if clock else 125)
+    _report(cp, [_sample(91 if clock else 1)])
+    assert metric.value == previous
+    assert metric.extra_attr["location"] == ("Outlet" if clock else "Inlet")
+    assert metric.unit == "kWh"
+    await hass.async_block_till_done()

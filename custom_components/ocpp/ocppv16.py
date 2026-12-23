@@ -1042,16 +1042,13 @@ class ChargePoint(cp):
 
     def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
         """Hold only lifetime writes that could be session energy on the new clock."""
+        floors = None
         if (
-            not is_transaction
-            and measurand == DEFAULT_MEASURAND
+            measurand == DEFAULT_MEASURAND
             and self._active_tx.get(port)
-            and attributes.get(om.context) == ReadingContext.sample_periodic.value
             and unit == HA_ENERGY_UNIT
         ):
-            # An unattributed session total cannot replace a cumulative
-            # register. Independent cumulative readings remain publishable.
-            location = attributes.get(om.location) or "Outlet"
+            # Seed the original meter before any other location can publish.
             floors = self._meter_floors.setdefault(port, {})
             if not floors:
                 previous = self._metrics[(port, DEFAULT_MEASURAND)]
@@ -1063,8 +1060,13 @@ class ChargePoint(cp):
                     previous.value, (float, int)
                 ):
                     floors[owner] = previous.value
-            floor = floors.get(location)
-            if floor is not None and value < floor - SESSION_ENERGY_DETECT_TOLERANCE:
+            floor = floors.get(attributes.get(om.location) or "Outlet")
+            if (
+                not is_transaction
+                and attributes.get(om.context) == ReadingContext.sample_periodic.value
+                and floor is not None
+                and value < floor - SESSION_ENERGY_DETECT_TOLERANCE
+            ):
                 return
         pending = self._pending_totals
         meter = (
@@ -1131,12 +1133,12 @@ class ChargePoint(cp):
             }
             location = attributes[om.location]
             if (
-                self._active_tx.get(port)
+                floors is not None
                 and not (is_transaction and meter)
-                and unit == HA_ENERGY_UNIT
                 and location in ("Outlet", "Inlet", "EV", "Body", "Cable")
             ):
-                self._meter_floors.setdefault(port, {})[location] = value
+                # A clock replay cannot lower the periodic guard.
+                floors[location] = max(floors.get(location, value), value)
         super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
 
     def _visible_location(self, port, meter):
