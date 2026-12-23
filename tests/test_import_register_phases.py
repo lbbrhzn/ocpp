@@ -974,7 +974,10 @@ async def test_mixed_clock_phase_sum_at_meter_start(hass, final_wh, expected, bo
 
 @pytest.mark.parametrize("boot", [False, True])
 @pytest.mark.parametrize("trigger", [False, True])
-async def test_mixed_clock_leg_is_not_promoted_after_filtering(hass, boot, trigger):
+@pytest.mark.parametrize("context", ["Sample.Clock", "Sample.Periodic"])
+async def test_mixed_clock_leg_is_not_promoted_after_filtering(
+    hass, boot, trigger, context
+):
     """Filtering Inlet must not turn a single phase into a full Outlet total."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -985,7 +988,7 @@ async def test_mixed_clock_leg_is_not_promoted_after_filtering(hass, boot, trigg
 
     async def report():
         samples = [
-            _sample(120, location="Inlet", context="Sample.Clock"),
+            _sample(120, location="Inlet", context=context),
             _sample(103, "L1", context="Sample.Clock"),
         ]
         if trigger:
