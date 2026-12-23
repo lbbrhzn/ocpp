@@ -978,6 +978,11 @@ class ChargePoint(cp):
     def _retire_boot_meter(self, port):
         """Discard provisional mode evidence with the transaction that supplied it."""
         meter = self._boot_registers.pop(port, None)
+        if meter and self._pending_totals and port in self._pending_totals:
+            # The lifetime write outlives the transaction that supplied it.
+            _, _, attributes = self._pending_totals[port]
+            location = attributes.get(om.location) or "Outlet"
+            attributes.update(meter.deferred_phases.get(location, {}))
         if meter and meter.direct:
             self._boot_direct = self._charger_reports_session_energy or any(
                 other.direct for other in self._boot_registers.values()
@@ -1078,12 +1083,21 @@ class ChargePoint(cp):
     def _settle_boot_totals(self, accepted):
         """Release live totals only if the original clock remains authoritative."""
         pending, self._pending_totals = self._pending_totals, None
-        if accepted and pending:
+        if not accepted:
+            for meter in self._boot_registers.values():
+                meter.deferred_phases.clear()
+        elif pending:
             for port, (value, unit, attributes) in pending.items():
+                location = attributes.get(om.location) or "Outlet"
                 if meter := self._boot_registers.get(port):
-                    self._select_live_phases(
-                        port, meter, attributes.get(om.location) or "Outlet"
+                    self._select_live_phases(port, meter, location)
+                elif (
+                    self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
+                        om.location, "Outlet"
                     )
+                    != location
+                ):
+                    self._clear_register_phases(port)
                 super()._write_metric(
                     port, DEFAULT_MEASURAND, value, unit, attributes, True
                 )
