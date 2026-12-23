@@ -14,6 +14,8 @@ async def test_runner_joins_tasks(monkeypatch, failure):
     """Stop promptly and join the receiver and sibling on success or error."""
     started = asyncio.Event()
     ready = asyncio.Event()
+    first_done = asyncio.Event()
+    reply = asyncio.Event()
     stopped = set()
 
     async def receive():
@@ -22,6 +24,10 @@ async def test_runner_joins_tasks(monkeypatch, failure):
             await ready.wait()
             if failure == "receiver":
                 raise ValueError("receiver")
+            await first_done.wait()
+            # Give the runner a chance to resume after the first scenario.
+            await asyncio.sleep(0)
+            reply.set()
             await asyncio.Event().wait()
         finally:
             stopped.add("receiver")
@@ -31,13 +37,15 @@ async def test_runner_joins_tasks(monkeypatch, failure):
         await ready.wait()
         if failure == "scenario":
             raise ValueError("scenario")
+        first_done.set()
 
     async def second(client):
         try:
             ready.set()
             if failure:
                 await asyncio.Event().wait()
-            await started.wait()
+            await reply.wait()
+            assert "receiver" not in stopped
         finally:
             stopped.add("second")
 
