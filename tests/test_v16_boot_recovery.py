@@ -511,7 +511,8 @@ async def test_replay_drops_live_only_outlet_phase(hass):
     assert "L2" not in register.extra_attr
 
 
-async def test_stopped_meter_keeps_pending_outlet_phase(hass):
+@pytest.mark.parametrize("implicit_outlet", [True, False])
+async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet):
     """A pending lifetime write survives stop with its own phases."""
     cp, tx = await _station(hass)
     peer = cp._active_tx[2]
@@ -523,6 +524,10 @@ async def test_stopped_meter_keeps_pending_outlet_phase(hass):
             "sampled_value"
         ]
         cp.on_meter_values(1, [inlet])
+        if implicit_outlet:
+            implicit = _reading(56, 101.5)
+            implicit["sampled_value"][0].pop("location", None)
+            cp.on_meter_values(1, [implicit])
         outlet = _reading(57, 102)
         outlet["sampled_value"] += _reading(57, 34, phase="L2")["sampled_value"]
         cp.on_meter_values(1, [outlet], transaction_id=tx)

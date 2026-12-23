@@ -1043,6 +1043,7 @@ class ChargePoint(cp):
                 ):
                     return
                 meter.independent_location = attributes.get(om.location) or "Outlet"
+                attributes = {**attributes, om.location: meter.independent_location}
                 meter.independent_sequence = self._boot_sequence
             if (
                 is_transaction
