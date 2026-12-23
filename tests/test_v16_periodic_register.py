@@ -203,3 +203,20 @@ async def test_stale_bucket_cannot_confirm_activity(hass, with_voltage):
     assert cp._metrics[(1, Session.session_energy)].value == 5
     cp.on_meter_values(1, [_reading(52, 106)], transaction_id=tx)
     assert 1 not in cp._tx_indeterminate
+
+
+@pytest.mark.parametrize(
+    "first, duplicate", [("100.0003", "100000.3"), ("101", "101000")]
+)
+async def test_equivalent_wh_cannot_move_register_time_back(hass, first, duplicate):
+    """The same reading in Wh must not admit a later replay below meter start."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    cp.on_meter_values(
+        1,
+        [_reading(13, first), _reading(2, duplicate, unit="Wh"), _reading(5, 99)],
+        transaction_id=tx,
+    )
+    cp.on_meter_values(1, [_reading(14, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2

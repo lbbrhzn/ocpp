@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal, InvalidOperation
 import hashlib
 import logging
 import math
@@ -165,7 +166,7 @@ class _Register:
 
     transaction_id: int
     stamp: datetime
-    kwh: float
+    kwh: Decimal
 
 
 class ChargePoint(cp):
@@ -1941,14 +1942,20 @@ class ChargePoint(cp):
             return False
         try:
             stamp = datetime.fromisoformat(bucket.get("timestamp"))
-            # The normal decoder substitutes zero for invalid input. Never
-            # use that fallback to date a register.
-            value = float(raw.get(om.value))
-        except (ValueError, TypeError, OverflowError):
+            # Use the wire value. Float conversion can make a duplicate in
+            # different units look like an advance and move the clock back.
+            kwh = Decimal(str(raw.get(om.value)))
+            if (
+                stamp.tzinfo is None
+                or not kwh.is_finite()
+                or not math.isfinite(sample.value)
+            ):
+                return False
+            if sample.unit != "kWh":
+                sign, digits, exponent = kwh.as_tuple()
+                kwh = Decimal((sign, digits, int(exponent) - 3))
+        except (ValueError, TypeError, InvalidOperation):
             return False
-        if stamp.tzinfo is None or not math.isfinite(value):
-            return False
-        kwh = self.get_energy_kwh(sample)
         registers = self._periodic_registers.setdefault(connector_id, {})
         previous = registers.get(location)
         if (
