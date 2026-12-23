@@ -2089,19 +2089,30 @@ class ChargePoint(cp):
                 active_tx,
             )
 
+        def is_register(sample):
+            return (sample.get(om.measurand) or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+
+        reports_phases = any(
+            sample.get(om.phase) and is_register(sample)
+            for bucket in meter_value
+            for sample in bucket.get(om.sampled_value.name, [])
+        )
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
-                # Where an empty string is supplied convert to 0
+                phase = sampled_value.get(om.phase, None)
+                # Where an empty string is supplied convert to 0, except for an
+                # energy register reported by phase: 0 would reset the total or
+                # complete a phase sum.
                 try:
                     value = float(value)
                 except (ValueError, TypeError):
-                    value = 0.0
+                    invalid = reports_phases and is_register(sampled_value)
+                    value = float("nan") if invalid else 0.0
                 unit = sampled_value.get(om.unit, None)
-                phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
                 context = sampled_value.get(om.context, None)
                 measurands.append(
