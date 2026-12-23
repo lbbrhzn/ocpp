@@ -563,7 +563,10 @@ async def test_boot_starts_with_visible_inlet(hass, reply):
 
 @pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
 @pytest.mark.parametrize("periodic_last", [False, True])
-async def test_complete_clock_and_periodic_phase_order(hass, reply, periodic_last):
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_complete_clock_and_periodic_phase_order(
+    hass, reply, periodic_last, explicit
+):
     """A full clock group owns its sum but not a subsequent phase detail."""
     cp, tx = await _station(hass)
     name = "Energy.Active.Import.Register"
@@ -583,6 +586,9 @@ async def test_complete_clock_and_periodic_phase_order(hass, reply, periodic_las
         bucket["sampled_value"] = (
             clock + periodic if periodic_last else periodic + clock
         )
+        if not explicit:
+            for sample in bucket["sampled_value"]:
+                del sample["measurand"]
         cp.on_meter_values(1, [bucket], transaction_id=tx)
 
     if reply:
@@ -632,3 +638,26 @@ async def test_independent_explicit_total_precedes_phase_sum(hass):
     metric = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert metric.value == 102
     assert metric.extra_attr["L3"] == 35
+
+
+async def test_mixed_outlet_details_survive_pending_inlet_switch(hass):
+    """The deferred clock total owns its sample-ordered outlet details."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        group = _reading(57, 0)
+        group["sampled_value"] = [
+            _reading(57, 35, phase=p, context="Sample.Clock")["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ] + _reading(57, 36, phase="L2")["sampled_value"]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        pending = cp._metrics[(1, "Energy.Active.Import.Register")]
+        assert pending.value == 120
+        assert "L2" not in pending.extra_attr
+
+    await _trigger(hass, cp, report, "Accepted")
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 105
+    assert metric.extra_attr["L2"] == 36
+    assert metric.extra_attr["L1"] == 35
