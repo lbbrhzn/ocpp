@@ -207,6 +207,10 @@ class _BootMeter:
     confirmed_while_held: bool = False
     direct: bool = False
     mixed_start: bool = False
+    direct_before_boot: bool = field(init=False)
+
+    def __post_init__(self):
+        self.direct_before_boot = self.direct
 
 
 class ChargePoint(cp):
@@ -237,6 +241,7 @@ class ChargePoint(cp):
         self._pending_totals: (
             dict[int, tuple[_BootMeter, float, str | None, dict]] | None
         ) = None
+        self._mixed_start: set[int] = set()
         self._stopped_energy: dict[int, float] = {}
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
@@ -420,6 +425,7 @@ class ChargePoint(cp):
 
     def _reset_energy_mode(self, connector_id: int) -> None:
         """Forget only the mode inferred from this connector's previous baseline."""
+        self._mixed_start.discard(connector_id)
         self._session_energy_sources.discard(connector_id)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
@@ -561,9 +567,13 @@ class ChargePoint(cp):
     def _apply_stop_energy(self, connector_id: int, meter_stop, meter=None) -> None:
         """Set the session's energy from the meter reading at its stop."""
         ms_key = (connector_id, csess.meter_start)
-        if (
-            self._metrics[ms_key].value is None
-            or connector_id in self._session_energy_sources
+        if self._metrics[ms_key].value is None or (
+            connector_id in self._session_energy_sources
+            and (
+                meter is None
+                or meter.direct_before_boot
+                or not self._metrics[ms_key].value
+            )
         ):
             return
         try:
@@ -575,8 +585,7 @@ class ChargePoint(cp):
         # so keep the session value already derived instead of publishing a
         # negative or the raw register.
         if session_kwh < 0:
-            # A rejected trigger can validate a corrected clock after the
-            # transaction has closed. Keep only the fallback, never its mode.
+            # Keep the last attributable observation, never its mode.
             if meter and meter.latest and meter.baseline is not None:
                 value = meter.latest[1].value
                 self._stopped_energy[connector_id] = (
@@ -1099,7 +1108,9 @@ class ChargePoint(cp):
 
     def _settle_boot_totals(self, accepted):
         """Release held totals unless the new clock will replay their transaction."""
-        if self._stopped_energy and not accepted:
+        # A retired transaction cannot replay its final observation. The
+        # trigger reply says nothing about which boot supplied that evidence.
+        if self._stopped_energy:
             for port, value in self._stopped_energy.items():
                 self._metrics[(port, csess.session_energy)].value = value
             self.hass.async_create_task(self.update(self.settings.cpid))
@@ -1597,7 +1608,13 @@ class ChargePoint(cp):
                 ]
         periodic_phases = {}
         selected, meter.register, live, _ = self._ordered_registers(
-            samples, timestamp, prior, periodic_phases, meter.multiphase, secondary
+            samples,
+            timestamp,
+            prior,
+            periodic_phases,
+            meter.multiphase,
+            secondary,
+            baseline=meter.baseline,
         )
         if meter.register and (periodic_phases or meter.register != prior):
             if meter.replay_phase_location != meter.register.location:
@@ -1782,6 +1799,8 @@ class ChargePoint(cp):
         for port, meter in self._boot_registers.items():
             if meter.direct:
                 self._session_energy_sources.add(port)
+            if meter.mixed_start:
+                self._mixed_start.add(port)
         for port, meter in self._boot_registers.items():
             if meter.latest is not None:
                 owner = meter.independent_location or meter.latest[1].location
@@ -1839,7 +1858,10 @@ class ChargePoint(cp):
                     )
                 return accepted
             finally:
-                self._settle_boot_totals(accepted)
+                if accepted:
+                    self._finish_boot_window()
+                else:
+                    self._settle_boot_totals(False)
                 del self._send_checks[task]
                 pending = self._pending_boot_generation
                 self._pending_boot_generation = None
@@ -2867,7 +2889,15 @@ class ChargePoint(cp):
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
     def _ordered_registers(
-        self, samples, timestamp, latest, phases, multiphase, secondary=False
+        self,
+        samples,
+        timestamp,
+        latest,
+        phases,
+        multiphase,
+        secondary=False,
+        *,
+        baseline=None,
     ):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
@@ -2906,6 +2936,12 @@ class ChargePoint(cp):
                     samples[samples.index(leg)] = scalar
                     phase_detail = (leg[om.phase], float(value))
                     promoted = True
+                elif latest is None and leg.get(om.location, "Outlet") in multiphase:
+                    # Do not let the generic single-phase fallback promote a
+                    # leg after another phase has already identified this meter.
+                    samples.remove(leg)
+                    if value is not None:
+                        phases[leg[om.phase]] = float(value)
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
         # an inlet time or register as the boundary for an outlet sample.
@@ -2992,6 +3028,7 @@ class ChargePoint(cp):
             fresh
             and (stamp is None or new_time)
             and not (latest and latest.rejects(stamp)),
+            baseline,
         )
         # Only a promoted phase can be corrected by another phase at the
         # same instant. An unphased register starts a new scalar boundary.
@@ -3071,7 +3108,42 @@ class ChargePoint(cp):
                         phases[sample[om.phase]] = value
         return selected, current, activity, mixed
 
-    def _select_register(self, samples, totals, stamp, latest, fresh):
+    def _check_mixed_start(self, port, raw_group, selected, pending):
+        """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
+        start = self._session_meter_start(port)
+        if not start:
+            return
+        outlet = max(
+            (
+                v
+                for s in selected
+                if s.get(om.location, "Outlet") == "Outlet"
+                and (v := self._periodic_total(s)) is not None
+            ),
+            default=None,
+        )
+        if outlet is None:
+            return
+        if port in self._mixed_start:
+            if outlet < Decimal(str(start)):
+                return
+            if pending:
+                self.process_measurands(pending, True, port)
+                pending.clear()
+            self._reset_energy_mode(port)
+        elif float(outlet) < start - SESSION_ENERGY_DETECT_TOLERANCE and any(
+            s.get(om.location) == "Inlet"
+            and (v := self._periodic_total(s)) is not None
+            and v >= Decimal(str(start))
+            for s in raw_group
+        ):
+            if pending:
+                self.process_measurands(pending, True, port)
+                pending.clear()
+            if port not in self._session_energy_sources:
+                self._mixed_start.add(port)
+
+    def _select_register(self, samples, totals, stamp, latest, fresh, baseline=None):
         """Keep energy selection independent of evidence for a running session."""
         previous = latest.stamp if latest else None
         if not totals:
@@ -3127,7 +3199,16 @@ class ChargePoint(cp):
                         rejected = tuple(t for t in rejected if t != oldest)
                     latest = latest._replace(rejected=rejected)
                 return self._without_registers(samples), latest, False
-            if stamp == previous and highest in (latest.original, latest.highest):
+            if stamp == previous and (
+                highest in (latest.original, latest.highest)
+                # Allow same-time corrections within the same reporting mode.
+                or (
+                    not latest.phase_boundary
+                    and baseline is not None
+                    and float(highest) < baseline - SESSION_ENERGY_DETECT_TOLERANCE
+                    and latest.highest >= Decimal(str(baseline))
+                )
+            ):
                 return self._without_registers(samples), latest, False
             if previous is not None and stamp < previous:
                 # Compare decimal energy across units without a tolerance
@@ -3393,7 +3474,7 @@ class ChargePoint(cp):
                 and self._periodic_total({**sample, om.phase: None}) is not None
             }
             multiphase.update(locations)
-            if self._boot_registers:
+            if self._pending_totals is not None:
                 # A connector can first report while the trigger is pending.
                 if connector_id not in self._boot_registers:
                     self._boot_registers[connector_id] = _BootMeter(
@@ -3429,6 +3510,7 @@ class ChargePoint(cp):
                     self._observe_boot_meter(
                         meter, samples, bucket.get("timestamp"), connector_id, secondary
                     )
+                raw_group = samples
                 previous = latest
                 samples, latest, activity, mixed = self._ordered_registers(
                     samples,
@@ -3437,6 +3519,7 @@ class ChargePoint(cp):
                     phases,
                     multiphase,
                     secondary,
+                    baseline=self._session_meter_start(connector_id),
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
@@ -3450,6 +3533,10 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
+                    self._check_mixed_start(
+                        connector_id, raw_group, samples, meter_values
+                    )
+
                 if latest is None:
                     # No periodic watermark yet: never send a mixed group
                     # to the generic phase parser as a single register.

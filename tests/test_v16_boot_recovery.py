@@ -767,7 +767,7 @@ async def test_mixed_boot_delta(hass, start, inlet, expected):
 
 @pytest.mark.parametrize(
     "reply,stop,expected",
-    [("Rejected", 0, 0.2), ("Accepted", 0, 1), ("Rejected", 104000, 4)],
+    [("Rejected", 0, 0.2), ("Accepted", 0, 0.2), ("Rejected", 104000, 4)],
 )
 async def test_boot_stop_fallback(hass, reply, stop, expected):
     """Use a provisional delta only when the stop cannot settle the session."""
@@ -781,23 +781,26 @@ async def test_boot_stop_fallback(hass, reply, stop, expected):
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
 
 
-async def test_second_boot_activity(hass):
+@pytest.mark.parametrize("second_boot", [False, True])
+async def test_second_boot_activity(hass, second_boot):
     """Another boot retains activity without accepting the provisional clock."""
     cp, tx = await _station(hass)
     cp.on_stop_transaction(101000, "2026-12-19T17:04:58Z", 777)
 
     async def report():
         cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
-        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        if second_boot:
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
 
-    await _trigger(hass, cp, report)
+    await _trigger(hass, cp, report, "Rejected" if second_boot else "Accepted")
     assert 1 not in cp._tx_indeterminate
     assert 2 in cp._tx_indeterminate
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
 
 
 @pytest.mark.parametrize(
-    "next_event", ["timeout", "closing", "successor", "power", "restored"]
+    "next_event",
+    ["timeout", "closing", "successor", "power", "restored", "reconnect", "boot"],
 )
 async def test_stopped_fallback_ownership(hass, next_event):
     """A timeout settles the fallback unless a close or successor took over."""
@@ -807,6 +810,10 @@ async def test_stopped_fallback_ownership(hass, next_event):
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
         cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
         cp.on_stop_transaction(0, "2026-12-19T17:04:58Z", tx)
+        if next_event == "reconnect":
+            cp._reset_protocol_generation_state()
+        if next_event == "boot":
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
         if next_event == "power":
             cp.on_meter_values(
                 1,
@@ -837,7 +844,7 @@ async def test_stopped_fallback_ownership(hass, next_event):
         await cp.trigger_boot_notification()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
-        0.2 if next_event in ("timeout", "power") else 4
+        0.2 if next_event in ("timeout", "power", "boot", "reconnect") else 4
     )
 
 
@@ -893,3 +900,62 @@ async def test_single_phase_after_scalar(hass, phase, second, value):
     cp.on_meter_values(1, [_reading(second, value, phase=phase)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == (6 if second == 3 else 5)
     assert (1 in cp._tx_indeterminate) == (second == 10)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+async def test_stop_overrides_tentative_mode(hass, previous):
+    """A provisional low reading cannot overrule an authoritative stop."""
+    cp, tx = await _station(hass)
+    if not previous:
+        cp.on_stop_transaction(101000, "2026-12-19T17:04:56Z", tx)
+        tx = cp.on_start_transaction(1, "C", 100000).transaction_id
+
+    async def report():
+        cp.on_meter_values(1, [_reading(57, 0.5)], transaction_id=tx)
+        cp.on_stop_transaction(104000, "2026-12-19T17:04:58Z", tx)
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("boot", [False, True])
+async def test_mixed_location_then_cumulative_outlet(hass, boot):
+    """Outlet preference alone does not establish a session-relative meter."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        mixed = _reading(3 if boot else 56, 0.2, location="Outlet")
+        mixed["sampled_value"] += _reading(3 if boot else 56, 102, location="Inlet")[
+            "sampled_value"
+        ]
+        cp.on_meter_values(1, [mixed], transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    cp.on_meter_values(1, [_reading(57, 103)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+async def test_split_phases_before_first_total(hass):
+    """A separate L1 is not the whole meter after L2 has been observed."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for sample in [_reading(1, 33, phase="L2"), _reading(2, 34, phase="L1")]:
+        cp.on_meter_values(1, [sample], transaction_id=tx)
+    total = _reading(3, 35, phase="L1")
+    for leg in ["L2", "L3"]:
+        total["sampled_value"] += _reading(3, 35, phase=leg)["sampled_value"]
+    cp.on_meter_values(1, [total], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+async def test_same_time_decrease_keeps_cumulative_mode(hass):
+    """Conflicting scalar reports at one instant cannot change meter mode."""
+    cp, tx = await _station(hass)
+    for reading in [_reading(56, 105), _reading(56, 99), _reading(57, 106)]:
+        cp.on_meter_values(1, [reading], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 6
