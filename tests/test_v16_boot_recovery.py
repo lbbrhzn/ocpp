@@ -1389,17 +1389,39 @@ async def test_mixed_clock_exact_follow_up(hass, catch_up):
     )
 
 
-async def test_mixed_clock_advances_rollback_guard(hass):
+@pytest.mark.parametrize("layout", ["scalar", "precise", "phases"])
+async def test_mixed_clock_advances_rollback_guard(hass, layout):
     """A later aligned total raises the catch-up threshold without proving activity."""
     cp, tx = await _station(hass)
     cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
     cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
-    for second, value in [(57, 105), (58, 107)]:
-        cp.on_meter_values(
-            1, [_reading(second, value, context="Sample.Clock")], transaction_id=tx
-        )
-        assert 1 in cp._tx_indeterminate
-    cp.on_meter_values(1, [_reading(59, 106)], transaction_id=tx)
+    cp.on_meter_values(
+        1, [_reading(57, 105, context="Sample.Clock")], transaction_id=tx
+    )
+    assert 1 in cp._tx_indeterminate
+    group = _reading(
+        58,
+        "107.000000000000001" if layout == "precise" else 107,
+        context="Sample.Clock",
+    )
+    if layout == "phases":
+        group["sampled_value"] = [
+            {
+                "phase": f"L{i}",
+                "context": "Sample.Clock",
+                "unit": "kWh",
+                "value": str(value),
+            }
+            for i, value in enumerate((35, 36, 36), 1)
+        ]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 7
+    if layout == "phases":
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["L3"] == 36
+    cp.on_meter_values(
+        1, [_reading(59, 107 if layout == "precise" else 106)], transaction_id=tx
+    )
     assert cp._metrics[(1, Session.session_energy)].value == 7
     assert 1 in cp._tx_indeterminate
     cp.on_meter_values(1, [_reading(59, 108)], transaction_id=tx)

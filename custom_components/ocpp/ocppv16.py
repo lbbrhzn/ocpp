@@ -3198,7 +3198,23 @@ class ChargePoint(cp):
             and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
         ]
         legs = self._complete_phases(clock, exact=True)
-        total = self._phase_sum(legs) if legs else Decimal(str(value))
+        if legs:
+            total = self._phase_sum(legs)
+        else:
+            # Scalar candidates with the same context are ranked by energy.
+            total = max(
+                (
+                    raw
+                    for s in clock
+                    if (
+                        raw := self._periodic_total(
+                            {**s, om.context: "Sample.Periodic"}
+                        )
+                    )
+                    is not None
+                ),
+                default=Decimal(str(value)),
+            )
         if latest is None:
             return _Register(stamp, total, total, "Outlet")
         # A clock-aligned total resolves the mode, but cannot end rollback
@@ -3680,7 +3696,7 @@ class ChargePoint(cp):
                 # A clock total can settle the reporting mode during rollback
                 # without proving that an uncertain transaction is still live.
                 mixed = connector_id in self._mixed_start
-                if mixed:
+                if mixed or (latest and latest.clock_resolved):
                     outlet = self._without_registers(samples, "Outlet")
                     normalized, values, _, owner = self._clock_evidence(outlet)
                     if values:
