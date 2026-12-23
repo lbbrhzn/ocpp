@@ -978,9 +978,15 @@ class ChargePoint(cp):
                 )
         return features
 
-    def _retire_boot_meter(self, port):
-        """Discard provisional mode evidence with the transaction that supplied it."""
+    def _set_session_energy(self, port, value, unit):
+        """Only an actual energy update supersedes the closing fallback."""
         self._stopped_energy.pop(port, None)
+        super()._set_session_energy(port, value, unit)
+
+    def _retire_boot_meter(self, port, *, closing=False):
+        """Discard provisional mode evidence with the transaction that supplied it."""
+        if not closing:
+            self._stopped_energy.pop(port, None)
         meter = self._boot_registers.pop(port, None)
         if meter and self._pending_totals and port in self._pending_totals:
             # The lifetime write outlives the transaction that supplied it.
@@ -1662,7 +1668,7 @@ class ChargePoint(cp):
                     and any(
                         s.get(om.location) == "Inlet"
                         and (total := self._periodic_total(s)) is not None
-                        and total >= start
+                        and total >= Decimal(str(start))
                         for s in samples
                     )
                 )
@@ -3298,6 +3304,7 @@ class ChargePoint(cp):
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
+            self._stopped_energy.pop(connector_id, None)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -3545,7 +3552,7 @@ class ChargePoint(cp):
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
-            self._retire_boot_meter(connector_id)
+            self._retire_boot_meter(connector_id, closing=True)
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
