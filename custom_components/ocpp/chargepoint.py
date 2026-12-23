@@ -1766,7 +1766,7 @@ class ChargePoint(cp):
                 )
             except Exception:
                 continue
-            if kwh < 0.0 or kwh != kwh:
+            if kwh < 0.0 or not isfinite(kwh):
                 continue
             pr = 0
             if ctx == ReadingContext.transaction_begin.value:
@@ -1808,9 +1808,11 @@ class ChargePoint(cp):
         remaining = [
             item
             for item in bucket
-            if not (
-                (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and item.phase
+            if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                not item.phase
+                and item.unit in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT)
+                and cls._best_energy_index([item], baseline=baseline) is not None
             )
         ]
         groups = defaultdict(dict)
@@ -1849,7 +1851,7 @@ class ChargePoint(cp):
                 details[(location, context)] = valid
             if len(valid) != len(phases) or any(
                 (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and (len(phases) == 1 or (item.location or "Outlet") == location)
+                and (item.location or "Outlet") == location
                 and (item.context or ReadingContext.sample_periodic.value) == context
                 for item in remaining
             ):

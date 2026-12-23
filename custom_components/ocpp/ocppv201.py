@@ -1308,6 +1308,7 @@ class ChargePoint(cp):
         # a boot. Ordering history from the preceding charger generation must
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
+        self._direct_energy_ports.clear()
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
             transaction = self._metrics.get((connector_id, csess.transaction_id))
@@ -1678,7 +1679,6 @@ class ChargePoint(cp):
 
         start = self._metrics[(global_idx, csess.meter_start)]
         if tx_event_type == TransactionEventEnumType.started.value:
-            self._multiphase_locations.pop(global_idx, None)
             self._direct_energy_ports.discard(global_idx)
             # Partial phase evidence must not inherit a previous session.
             start.value = None
@@ -1980,6 +1980,7 @@ class ChargePoint(cp):
             self._metrics[(global_idx, csess.transaction_id)].value = ""
             self._metrics[(global_idx, cstat.id_tag)].value = ""
             self._metrics[(global_idx, csess.meter_start)].value = None
+            self._direct_energy_ports.discard(global_idx)
             self._metrics[(global_idx, csess.session_energy)].value = None
             self._metrics[(global_idx, csess.session_time)].value = None
             if not is_ended:

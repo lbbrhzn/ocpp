@@ -414,3 +414,82 @@ async def test_invalid_phase_metadata_does_not_complete_a_total(hass, bad):
     assert register.value == 101
     assert register.extra_attr["L2"] == 35
     assert "L3" not in register.extra_attr
+
+
+def _phases(value):
+    return [{"phase": p, "value": value} for p in ("L1", "L2", "L3")]
+
+
+@pytest.mark.parametrize("location", ["Outlet", "Inlet"])
+async def test_invalid_total(hass, location):
+    """A negative scalar cannot suppress a complete phase group."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [{"sampled_value": [{"value": 100000}]}], 1, 1)
+    phases = [{**item, "location": location} for item in _phases(35000)]
+    cp._set_meter_values("Updated", [{"sampled_value": [{"value": -1}, *phases]}], 1, 1)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+async def test_inlet_l1(hass):
+    """Keep the one-phase outlet baseline independent of an inlet scalar."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [
+            {
+                "sampled_value": [
+                    {"value": 100000, "location": "Inlet"},
+                    {"value": 105000, "phase": "L1"},
+                ]
+            }
+        ],
+        1,
+        1,
+    )
+    cp._set_meter_values(
+        "Updated", [{"sampled_value": [{"value": 106000, "phase": "L1"}]}], 1, 1
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_known_topology(hass):
+    """A new session does not turn a multiphase meter into one phase."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [{"sampled_value": _phases(35000)}], 1, 1)
+    cp._set_meter_values(
+        "Started", [{"sampled_value": [{"value": 36000, "phase": "L1"}]}], 1, 1
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, Session.meter_start)].value is None
+
+
+@pytest.mark.parametrize("boot", [False, True])
+async def test_mode_retirement(hass, boot):
+    """A new baseline cannot inherit the previous direct reporting mode."""
+    cp = _mk_cp201(hass)
+
+    def event(kind, seq, tx, samples):
+        cp.on_transaction_event(
+            kind,
+            f"2026-01-01T00:00:0{seq}Z",
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": tx},
+            evse={"id": 1, "connector_id": 1},
+            meter_value=[{"sampled_value": samples}],
+        )
+
+    event("Started", 1, "A", [{"value": 100000}])
+    event("Updated", 2, "A", _phases(1000))
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    if boot:
+        cp.post_connect_success = True
+        cp.on_boot_notification({"vendor_name": "test", "model": "test"}, "PowerUp")
+    event("Updated", 3, "A" if boot else "B", [{"value": 120000}])
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 120
+    assert cp._metrics[(1, Session.session_energy)].value == 0
