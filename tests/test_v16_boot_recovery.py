@@ -939,13 +939,22 @@ async def test_mixed_location_then_cumulative_outlet(hass, boot):
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
 
 
-async def test_split_phases_before_first_total(hass):
+@pytest.mark.parametrize("boot", [False, True])
+async def test_split_phases_before_first_total(hass, boot):
     """A separate L1 is not the whole meter after L2 has been observed."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
-    for sample in [_reading(1, 33, phase="L2"), _reading(2, 34, phase="L1")]:
-        cp.on_meter_values(1, [sample], transaction_id=tx)
+    cp.post_connect_success = True
+
+    async def report():
+        for sample in [_reading(1, 33, phase="L2"), _reading(2, 34, phase="L1")]:
+            cp.on_meter_values(1, [sample], transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report, "Accepted")
+    else:
+        await report()
     total = _reading(3, 35, phase="L1")
     for leg in ["L2", "L3"]:
         total["sampled_value"] += _reading(3, 35, phase=leg)["sampled_value"]
@@ -959,3 +968,17 @@ async def test_same_time_decrease_keeps_cumulative_mode(hass):
     for reading in [_reading(56, 105), _reading(56, 99), _reading(57, 106)]:
         cp.on_meter_values(1, [reading], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 6
+
+
+async def test_mixed_meter_batch_preserves_bucket_order(hass):
+    """Classify each bucket before a later one changes the meter mode."""
+    cp, tx = await _station(hass)
+    mixed = _reading(56, 0.2, location="Outlet")
+    mixed["sampled_value"] += _reading(56, 102, location="Inlet")["sampled_value"]
+    cp.on_meter_values(
+        1,
+        [_reading(55, 101.5), mixed, _reading(57, 0.4), _reading(58, 103)],
+        transaction_id=tx,
+    )
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
