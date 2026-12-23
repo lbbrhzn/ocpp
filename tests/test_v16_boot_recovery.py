@@ -1218,11 +1218,22 @@ async def test_mixed_periodic_outlet_phase(hass, reverse, boot):
     else:
         await report()
     assert cp._metrics[(1, Session.session_energy)].value == 3
+    follow = _reading(2 if boot else 58, 104, phase="L1")
+    follow["sampled_value"] += _reading(2 if boot else 58, 121, location="Inlet")[
+        "sampled_value"
+    ]
+    cp.on_meter_values(1, [follow], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 104
 
 
-@pytest.mark.parametrize("second", [0, 1, 2])
+@pytest.mark.parametrize(
+    "second, value, expected", [(0, 0.2, 3), (1, 0.2, 3), (2, 34, 3), (2, 104, 4)]
+)
 @pytest.mark.parametrize("with_inlet", [False, True])
-async def test_boot_outlet_phase_after_clock_resolution(hass, second, with_inlet):
+async def test_boot_outlet_phase_after_clock_resolution(
+    hass, second, value, expected, with_inlet
+):
     """The first periodic phase may arrive after a clock established the mode."""
     cp, tx = await _station(hass)
     cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
@@ -1234,13 +1245,13 @@ async def test_boot_outlet_phase_after_clock_resolution(hass, second, with_inlet
 
     await _trigger(hass, cp, report)
     assert cp._metrics[(1, Session.session_energy)].value == 3
-    phase = _reading(second, 104 if second > 1 else 0.2, phase="L1")
+    phase = _reading(second, value, phase="L1")
     if with_inlet:
         phase["sampled_value"] += _reading(second, 121, location="Inlet")[
             "sampled_value"
         ]
     cp.on_meter_values(1, [phase], transaction_id=tx)
-    assert cp._metrics[(1, Session.session_energy)].value == (4 if second > 1 else 3)
+    assert cp._metrics[(1, Session.session_energy)].value == expected
 
 
 async def test_mixed_invalid_outlet_clock(hass):
