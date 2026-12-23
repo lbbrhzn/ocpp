@@ -3735,8 +3735,7 @@ class ChargePoint(cp):
                         meter_values = []
                     self._clear_register_phases(connector_id)
                     self._reset_energy_mode(connector_id)
-                if activity:
-                    has_activity = True
+                has_activity |= activity
 
                 if latest is None:
                     # No periodic watermark yet: never send a mixed group
@@ -3792,7 +3791,8 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            if track_register and activity:
+            # Resolving the meter mode does not imply live transaction activity.
+            if track_register and (activity or connector_id in self._mixed_start):
                 resolved = self._check_mixed_start(
                     connector_id, raw_group, measurands, meter_values
                 )

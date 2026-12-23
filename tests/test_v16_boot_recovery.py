@@ -1269,3 +1269,36 @@ async def test_mixed_invalid_outlet_clock(hass):
     group["sampled_value"] += _reading(57, 120, location="Inlet")["sampled_value"]
     cp.on_meter_values(1, [group], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 0.2
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_mixed_clock_resolution_after_out_of_order_delta(hass, phased, rollback):
+    """Clock totals resolve the meter mode even when activity is uncertain."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    if rollback:
+        cp.on_meter_values(1, [_reading(54, 0.3)], transaction_id=tx)
+        cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    aligned = _reading(57, 103, context="Sample.Clock")
+    if phased:
+        aligned["sampled_value"] = [
+            {
+                "value": str(value),
+                "unit": "kWh",
+                "context": "Sample.Clock",
+                "phase": phase,
+            }
+            for phase, value in zip(("L1", "L2", "L3"), (34, 34, 35), strict=True)
+        ]
+    cp.on_meter_values(1, [aligned], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+    if phased:
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["L3"] == 35
+    assert 1 not in cp._mixed_start
+    if rollback:
+        assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(58, 104)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert 1 not in cp._tx_indeterminate
