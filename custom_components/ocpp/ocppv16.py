@@ -205,6 +205,7 @@ class _BootMeter:
     has_activity: bool = False
     confirmed_while_held: bool = False
     direct: bool = False
+    mixed_start: bool = False
 
 
 class ChargePoint(cp):
@@ -235,6 +236,7 @@ class ChargePoint(cp):
         self._pending_totals: (
             dict[int, tuple[_BootMeter, float, str | None, dict]] | None
         ) = None
+        self._stopped_energy: dict[int, float] = {}
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
         self._boot_report_deadline = 0.0
@@ -527,7 +529,7 @@ class ChargePoint(cp):
 
     def _clear_transaction_state(
         self, connector_id: int, transaction_id: int, stop_reason=None
-    ) -> None:
+    ) -> _BootMeter | None:
         """Forget the connector's transaction: the per-connector part of a stop."""
         if int(self._active_tx.get(connector_id, 0) or 0) <= int(transaction_id or 0):
             # A stop can be the first to name the session after a restart, and
@@ -547,13 +549,15 @@ class ChargePoint(cp):
         self._tx_started_at.pop(connector_id, None)
         self._multiphase_locations.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
-        self._retire_boot_meter(connector_id)
+        meter = self._retire_boot_meter(connector_id)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
         self._metrics[(connector_id, cstat.stop_reason)].value = stop_reason
 
-    def _apply_stop_energy(self, connector_id: int, meter_stop) -> None:
+        return meter
+
+    def _apply_stop_energy(self, connector_id: int, meter_stop, meter=None) -> None:
         """Set the session's energy from the meter reading at its stop."""
         ms_key = (connector_id, csess.meter_start)
         if (
@@ -570,6 +574,15 @@ class ChargePoint(cp):
         # so keep the session value already derived instead of publishing a
         # negative or the raw register.
         if session_kwh < 0:
+            # A rejected trigger can validate a corrected clock after the
+            # transaction has closed. Keep only the fallback, never its mode.
+            if meter and meter.latest and meter.baseline is not None:
+                value = meter.latest[1].value
+                self._stopped_energy[connector_id] = (
+                    value
+                    if meter.direct
+                    else max(0.0, round(value - meter.baseline, 3))
+                )
             return
         self._metrics[(connector_id, csess.session_energy)].value = session_kwh
 
@@ -686,13 +699,13 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "sent its own closing meter values"
                 )
-            self._clear_transaction_state(
+            meter = self._clear_transaction_state(
                 connector_id,
                 self._active_tx.get(connector_id, 0),
                 pending.get("reason") if pending else None,
             )
             if pending is not None:
-                self._apply_stop_energy(connector_id, pending.get("meter_stop"))
+                self._apply_stop_energy(connector_id, pending.get("meter_stop"), meter)
             self._zero_flow_measurands(connector_id)
         self._schedule_tx_store_save()
 
@@ -966,6 +979,7 @@ class ChargePoint(cp):
 
     def _retire_boot_meter(self, port):
         """Discard provisional mode evidence with the transaction that supplied it."""
+        self._stopped_energy.pop(port, None)
         meter = self._boot_registers.pop(port, None)
         if meter and self._pending_totals and port in self._pending_totals:
             # The lifetime write outlives the transaction that supplied it.
@@ -974,11 +988,17 @@ class ChargePoint(cp):
                 location = attributes.get(om.location) or "Outlet"
                 attributes.update(meter.deferred_phases.get(location, {}))
 
+        return meter
+
     def _reset_protocol_generation_state(self) -> None:
         """Expire boot requests on reconnect without discarding meter history."""
         self.triggered_boot_notification = False
         self._pending_boot_generation = None
         # A silent reconnect retains the live register and rejects duplicates.
+        self._finish_boot_window()
+
+    def _finish_boot_window(self):
+        """Keep live totals and confirmed activity when another boot takes over."""
         self._settle_boot_totals(accepted=True)
         # Activity after an unattributed stop can identify a running transaction
         # even though its provisional meter clock cannot survive reconnect.
@@ -989,8 +1009,7 @@ class ChargePoint(cp):
 
     def _handle_unsolicited_boot(self):
         """Reset the meter clock only on a spontaneous boot."""
-        self._pending_totals = None
-        self._boot_registers.clear()
+        self._finish_boot_window()
         self._multiphase_locations.clear()
         self._last_register.clear()
         super()._handle_unsolicited_boot()
@@ -1073,6 +1092,11 @@ class ChargePoint(cp):
 
     def _settle_boot_totals(self, accepted):
         """Release held totals unless the new clock will replay their transaction."""
+        if self._stopped_energy and not accepted:
+            for port, value in self._stopped_energy.items():
+                self._metrics[(port, csess.session_energy)].value = value
+            self.hass.async_create_task(self.update(self.settings.cpid))
+        self._stopped_energy.clear()
         pending, self._pending_totals = self._pending_totals, None
         if not accepted:
             for meter in self._boot_registers.values():
@@ -1600,6 +1624,7 @@ class ChargePoint(cp):
             if prior and prior.location != meter.register.location:
                 meter.first_direct = meter.latest = meter.lifetime = None
                 meter.direct = False
+                meter.mixed_start = False
 
         # A clock sample may establish direct reporting before or after a
         # periodic total. Preserve its order relative to other connectors.
@@ -1628,11 +1653,27 @@ class ChargePoint(cp):
             meter.baseline = reading.value
         self._boot_sequence += 1
         meter.latest = (self._boot_sequence, reading)
+        # A low Outlet reading paired with a cumulative Inlet is ambiguous
+        # on a provisional clock. A later cumulative Outlet resolves it.
+        if meter.mixed_start and start is not None and reading.value >= start:
+            meter.first_direct = None
+            meter.direct = meter.mixed_start = False
         if meter.first_direct is None:
             if start == 0 or (
                 start is not None
                 and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
             ):
+                meter.mixed_start = (
+                    not meter.direct
+                    and reading.location == "Outlet"
+                    and start != 0
+                    and any(
+                        s.get(om.location) == "Inlet"
+                        and (total := self._periodic_total(s)) is not None
+                        and total >= start
+                        for s in samples
+                    )
+                )
                 meter.first_direct = meter.latest
                 meter.direct = True
             elif not meter.direct:
@@ -2916,7 +2957,13 @@ class ChargePoint(cp):
                 and value is not None
                 and (
                     value > latest.highest
-                    or (latest.single_phase and value == latest.highest)
+                    or (
+                        latest.single_phase
+                        and (
+                            value == latest.highest
+                            or (stamp is not None and stamp == previous)
+                        )
+                    )
                 )
             ):
                 promoted = True
@@ -3732,11 +3779,11 @@ class ChargePoint(cp):
         # duplicate of this one, so it is discarded rather than left for
         # another connector to claim.
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
-        self._clear_transaction_state(
+        meter = self._clear_transaction_state(
             conn, transaction_id, kwargs.get(om.reason.name, None)
         )
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
+        self._apply_stop_energy(conn, meter_stop, meter)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()
