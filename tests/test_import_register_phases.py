@@ -921,3 +921,27 @@ async def test_rejected_outlet_cannot_publish_its_phases(hass):
     assert metric.value == 126
     assert metric.extra_attr["L1"] == 42
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("complete", [False, True])
+async def test_clock_phases_follow_selected_meter_after_mixed_start(hass, complete):
+    """Only a selected cumulative Outlet total resolves a mixed start."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    mixed = [_sample(0.2), _sample(102, location="Inlet")]
+    cp.on_meter_values(1, [_timed(1, mixed)], transaction_id=tx)
+    samples = (
+        _phases(35000)
+        if complete
+        else [_sample(102, location="Inlet"), _sample(103, "L1")]
+    )
+    clocks = [dict(s, context="Sample.Clock") for s in samples]
+    clocks.append({"measurand": "Voltage", "unit": "V", "value": "230"})
+    cp.on_meter_values(1, [_timed(2, clocks)], transaction_id=tx)
+    assert cp._metrics[(1, "Voltage")].value == 230
+    assert cp._metrics[(1, Session.session_energy)].value == (5 if complete else 0.2)
+    assert cp._metrics[(1, REGISTER)].value == (105 if complete else None)
+    cp.on_meter_values(1, [_timed(3, [_sample(106)])], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+    await hass.async_block_till_done()

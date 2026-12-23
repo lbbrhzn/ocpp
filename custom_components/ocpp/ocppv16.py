@@ -3184,23 +3184,39 @@ class ChargePoint(cp):
             for s in raw_group
         ):
             return
-        # Follow the same priority as the live parser. A clock total can
-        # resolve an ambiguous start, but cannot outrank a periodic total.
-        reading, _ = self._boot_energy_evidence(selected)
-        if (
-            reading is None
-            or reading.location != "Outlet"
-            or reading.context not in ("Sample.Periodic", "Sample.Clock")
+        # Classify the same total that process_measurands will publish.
+        # Only the live parser should commit phase topology.
+        totals = self._import_register_totals(
+            selected, multiphase=set(self._multiphase_locations.get(port, ()))
+        )
+        index = self._best_energy_index(totals)
+        if index is None:
+            return
+        reading = totals[index]
+        if (reading.location or "Outlet") != "Outlet":
+            if mixed:
+                # An Inlet total cannot be interpreted as Outlet session energy.
+                # Keep unrelated telemetry, without promoting a leftover leg.
+                selected[:] = [
+                    item
+                    for item in selected
+                    if (item.measurand or DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                ]
+            return
+        if (reading.context or "Sample.Periodic") not in (
+            "Sample.Periodic",
+            "Sample.Clock",
         ):
             return
+        value = self.get_energy_kwh(reading)
         if mixed:
-            if reading.value < start:
+            if value < start:
                 return
             if pending:
                 self.process_measurands(pending, True, port)
                 pending.clear()
             self._reset_energy_mode(port)
-        elif reading.value < start - SESSION_ENERGY_DETECT_TOLERANCE:
+        elif value < start - SESSION_ENERGY_DETECT_TOLERANCE:
             if pending:
                 self.process_measurands(pending, True, port)
                 pending.clear()
@@ -3632,9 +3648,6 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
-                    self._check_mixed_start(
-                        connector_id, raw_group, samples, meter_values
-                    )
 
                 if latest is None:
                     # No periodic watermark yet: never send a mixed group
@@ -3689,6 +3702,10 @@ class ChargePoint(cp):
                 context = sampled_value.get(om.context, None)
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
+                )
+            if track_register and activity:
+                self._check_mixed_start(
+                    connector_id, raw_group, measurands, meter_values
                 )
             if measurands:
                 meter_values.append(measurands)
