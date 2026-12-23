@@ -1052,9 +1052,11 @@ async def test_unbound_inlet_fallback_after_outlet_rejection(hass, reverse):
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("held", [False, True])
-async def test_boot_retained_total_protects_lifetime(hass, held):
-    """Accepted boot work must protect the total it leaves visible."""
+@pytest.mark.parametrize(
+    "held,reply", [(False, "Accepted"), (True, "Accepted"), (False, "Rejected")]
+)
+async def test_boot_retained_total_protects_lifetime(hass, held, reply):
+    """Boot settlement must protect the total it leaves visible."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
     cp.post_connect_success = True
@@ -1072,7 +1074,7 @@ async def test_boot_retained_total_protects_lifetime(hass, held):
         if held:
             assert cp._metrics[(1, REGISTER)].value == 101
 
-    await _trigger(hass, cp, report, reply="Accepted")
+    await _trigger(hass, cp, report, reply=reply)
     assert cp._metrics[(1, REGISTER)].value == 102
     _report(cp, [_sample(101.5)])
     assert cp._metrics[(1, REGISTER)].value == 102
