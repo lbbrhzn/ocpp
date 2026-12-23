@@ -876,16 +876,14 @@ async def test_phase_cannot_correct_scalar_boundary(hass, phase):
 
 
 @pytest.mark.parametrize("phase", ["L1", "L1-N"])
-@pytest.mark.parametrize("second,value", [(3, 106), (11, 105), (10, 34)])
+@pytest.mark.parametrize("second,value", [(3, 106), (11, 105), (10, 34), (10, 106)])
 async def test_single_phase_after_scalar(hass, phase, second, value):
     """The scalar owns the timestamp but does not erase meter topology."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
     first = (
-        _reading(10, 105, phase=phase)
-        if second == 10
-        else _reading(9, 101, phase=phase)
+        _reading(10, 105, phase=phase) if value == 34 else _reading(9, 101, phase=phase)
     )
     cp.on_meter_values(1, [first, _reading(10, 105)], transaction_id=tx)
     cp._tx_indeterminate.add(1)
