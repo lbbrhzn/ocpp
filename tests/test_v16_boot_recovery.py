@@ -701,3 +701,30 @@ async def test_signed_clock_leg_cannot_establish_a_raw_total(hass, reply):
     metric = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert metric.value == (120 if reply else 101)
     assert "L3" not in metric.extra_attr
+
+
+async def test_clock_outlet_cannot_inherit_periodic_inlet_phase(hass):
+    """Keep distinct phase labels on their own meter during a clock switch."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 101, location="Inlet")], transaction_id=tx)
+
+    async def report():
+        group = _reading(56, 40, phase="L2-N", location="Inlet")
+        group["sampled_value"] += [
+            _reading(56, 35, phase=p, context="Sample.Clock", location="Outlet")[
+                "sampled_value"
+            ][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    await _trigger(hass, cp, report, "Accepted")
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == 105
+    assert metric.extra_attr["location"] == "Outlet"
+    assert metric.extra_attr["L2"] == 35
+    assert "L2-N" not in metric.extra_attr
