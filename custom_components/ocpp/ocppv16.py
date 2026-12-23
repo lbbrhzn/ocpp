@@ -2953,6 +2953,7 @@ class ChargePoint(cp):
             and len(phase_samples) == 1
             and latest.highest is not None
             and (fresh or latest.single_phase)
+            and (stamp is None or stamp != previous or latest.phase_boundary)
             and isinstance(latest.location, str)
             and latest.location not in multiphase
         ):
