@@ -1798,8 +1798,18 @@ class ChargePoint(cp):
         metric.unit = unit
         metric.extra_attr.update(attributes)
 
+    def _independent_totals(self, port, totals):
+        """Apply protocol-specific meter guards before location preference."""
+        return totals
+
     def _import_register_totals(
-        self, bucket, *, details=None, baseline=False, multiphase=None
+        self,
+        bucket,
+        *,
+        details=None,
+        baseline=False,
+        multiphase=None,
+        independent_port=None,
     ):
         """Keep phase detail but route complete imports through session detection."""
         phased = [
@@ -1888,6 +1898,8 @@ class ChargePoint(cp):
                         location,
                     )
                 )
+        if independent_port is not None:
+            remaining = self._independent_totals(independent_port, remaining)
         outlets = {
             item.context or ReadingContext.sample_periodic.value
             for item in remaining
@@ -1934,6 +1946,7 @@ class ChargePoint(cp):
             bucket = self._import_register_totals(
                 bucket,
                 details=details,
+                independent_port=None if is_transaction else port,
                 multiphase=self._multiphase_locations.setdefault(port, set()),
             )
             best_eair_idx = self._best_energy_index(bucket)

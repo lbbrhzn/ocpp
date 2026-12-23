@@ -1033,3 +1033,123 @@ async def test_mixed_partial_clock_details(hass, invalid, inlet):
     assert attrs["L2"] == 34
     assert attrs.get("L1") == (None if invalid else 33)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_unbound_inlet_fallback_after_outlet_rejection(hass, reverse):
+    """Use a valid independent meter if the preferred phase sum is stale."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120)])
+    cp.on_start_transaction(1, "A", 120000)
+    group = [*_phases(1000), _sample(125, location="Inlet")]
+    _report(cp, list(reversed(group)) if reverse else group)
+    meter = cp._metrics[(1, REGISTER)]
+    assert (meter.value, meter.extra_attr["location"]) == (125, "Inlet")
+    assert "L1" not in meter.extra_attr
+    _report(cp, [*_phases(42000), _sample(140, location="Inlet")])
+    assert (meter.value, meter.extra_attr["location"]) == (126, "Outlet")
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_boot_retained_total_protects_lifetime(hass, held):
+    """Accepted boot work must protect the total it leaves visible."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_timed(1, [_sample(101)])], transaction_id=tx)
+
+    async def report():
+        if held:
+            cp.on_meter_values(
+                1,
+                [_timed(0, [_sample(0.98, context="Sample.Clock")])],
+                transaction_id=tx,
+            )
+        cp.on_meter_values(1, [_timed(2, [_sample(102)])], transaction_id=tx)
+        if held:
+            assert cp._metrics[(1, REGISTER)].value == 101
+
+    await _trigger(hass, cp, report, reply="Accepted")
+    assert cp._metrics[(1, REGISTER)].value == 102
+    _report(cp, [_sample(101.5)])
+    assert cp._metrics[(1, REGISTER)].value == 102
+
+
+async def test_spontaneous_boot_independent_meter(hass):
+    """A fresh independent meter must not inherit the previous clock's floor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    _report(cp, [_sample(105)], tx)
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    _report(cp, [_sample(20)])
+    assert cp._metrics[(1, REGISTER)].value == 20
+    _report(cp, [_sample(19)])
+    assert cp._metrics[(1, REGISTER)].value == 20
+    await hass.async_block_till_done()
+
+
+async def test_superseding_transaction_uses_new_floor(hass, monkeypatch):
+    """An older HA snapshot cannot bound the newly adopted meter."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    saved = {Session.transaction_id: 71, Session.meter_start: 100}
+    monkeypatch.setattr(
+        cp, "get_ha_metric", lambda metric, connector_id: saved.get(metric)
+    )
+    cp._persisted_tx[1] = (72, 1797699600.0)
+    cp._persisted_meter_start[1] = (72, 15)
+    _report(cp, [_sample(101)], 71)
+    _report(cp, [_sample(16)], 72)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    _report(cp, [_sample(17)])
+    assert cp._metrics[(1, REGISTER)].value == 17
+    await hass.async_block_till_done()
+
+
+async def test_v201_offline_update_cannot_choose_reboot_meter(hass):
+    """The first live update after boot owns the resumed session's baseline."""
+    cp = _mk_cp201(hass)
+
+    def event(seq, location, value, offline=False):
+        cp.on_transaction_event(
+            "Started" if seq == 1 else "Updated",
+            f"2026-01-01T10:00:0{seq}Z",
+            "MeterValuePeriodic",
+            seq,
+            {"transaction_id": "A"},
+            evse={"id": 1, "connector_id": 1},
+            meter_value=[_timed(seq, [{"value": value, "location": location}])],
+            offline=offline,
+        )
+
+    event(1, "Inlet", 100000)
+    cp.post_connect_success = True
+    cp.on_boot_notification({"vendor_name": "test", "model": "test"}, "PowerUp")
+    event(2, "Inlet", 101000, offline=True)
+    event(3, "Outlet", 120000)
+    event(4, "Outlet", 121000)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 121
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_v201_lower_clock_after_cumulative_progress(hass):
+    """A later clock timestamp alone cannot establish a change of meter mode."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [_timed(1, [{"value": 100000, "context": "Transaction.Begin"}])],
+        1,
+        1,
+    )
+    cp._set_meter_values("Updated", [_timed(2, [{"value": 101000}])], 1, 1)
+    phases = [dict(s, context="Sample.Clock") for s in _phases(1000)]
+    cp._set_meter_values("Updated", [_timed(3, phases)], 1, 1)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 101
+    assert cp._metrics[(1, Session.session_energy)].value == 1

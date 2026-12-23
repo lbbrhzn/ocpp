@@ -1701,6 +1701,7 @@ class ChargePoint(cp):
         connector_id: int,
         *,
         applies_to_current_transaction: bool = True,
+        offline: bool = False,
     ):
         if not applies_to_current_transaction:
             # Metrics are current-state storage, not an event archive.  A
@@ -1708,6 +1709,14 @@ class ChargePoint(cp):
             # (or any flow/session metric) back after transaction B has begun.
             return
         global_idx: int = self._pair_to_global(evse_id, connector_id)
+        start = self._metrics[(global_idx, csess.meter_start)]
+        # A retained transaction id permits a remote stop after boot,
+        # but queued imports cannot choose the live meter or phase layout.
+        defer_imports = (
+            offline
+            and start.value is None
+            and tx_event_type == TransactionEventEnumType.updated.value
+        )
         converted_values: list[list[MeasurandValue]] = []
         for meter_value in meter_values:
             measurands: list[MeasurandValue] = []
@@ -1715,6 +1724,12 @@ class ChargePoint(cp):
                 measurand: str = sampled_value.get(
                     "measurand", MeasurandEnumType.energy_active_import_register.value
                 )
+                if (
+                    defer_imports
+                    and measurand
+                    == MeasurandEnumType.energy_active_import_register.value
+                ):
+                    continue
                 value: float = sampled_value["value"]
                 context: str = sampled_value.get("context", None)
                 phase: str = sampled_value.get("phase", None)
@@ -1729,7 +1744,6 @@ class ChargePoint(cp):
                 )
             converted_values.append(measurands)
 
-        start = self._metrics[(global_idx, csess.meter_start)]
         if tx_event_type == TransactionEventEnumType.started.value:
             self._session_energy_sources.discard(global_idx)
             # Partial phase evidence must not inherit a previous session.
@@ -2043,6 +2057,7 @@ class ChargePoint(cp):
             evse_id,
             evse_conn_id,
             applies_to_current_transaction=applies_to_current_transaction,
+            offline=offline,
         )
 
         if applies_to_current_transaction and "charging_state" in transaction_info:

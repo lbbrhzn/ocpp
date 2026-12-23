@@ -197,6 +197,7 @@ class _BootMeter:
     independent_sequence: int = -1
     live_phase_location: str | None = None
     clock_location: str | None = None
+    retained_floors: dict[str, float] = field(default_factory=dict)
     deferred_phases: dict[str, dict[str, float]] = field(default_factory=dict)
     replay_phase_location: str | None = None
     first_direct: tuple[int, MeasurandValue] | None = None
@@ -1028,6 +1029,10 @@ class ChargePoint(cp):
         # Activity after an unattributed stop can identify a running transaction
         # even though its provisional meter clock cannot survive reconnect.
         for port, meter in self._boot_registers.items():
+            if meter.retained_floors and self._active_tx.get(port):
+                floors = self._location_floors(port)
+                for location, value in meter.retained_floors.items():
+                    floors[location] = max(floors.get(location, value), value)
             if meter.confirmed_while_held and self._active_tx.get(port):
                 self._resolve_indeterminate(port, running=True)
         self._boot_registers.clear()
@@ -1038,7 +1043,59 @@ class ChargePoint(cp):
         self._multiphase_locations.clear()
         self._meter_origin.clear()
         self._last_register.clear()
+        # Empty maps mark a new meter generation. Never seed them from
+        # the previous lifetime sensor or the pre-boot transaction start.
+        self._meter_floors = {port: {} for port, tx in self._active_tx.items() if tx}
         super()._handle_unsolicited_boot()
+
+    def _location_floors(self, port):
+        """Seed the original meter before any other location can publish."""
+        if port not in self._meter_floors:
+            floors = self._meter_floors[port] = {}
+            previous = self._metrics[(port, DEFAULT_MEASURAND)]
+            owner = previous.extra_attr.get(om.location) or "Outlet"
+            start = self._session_meter_start(port)
+            if start and port not in self._session_energy_sources:
+                floors[owner] = start
+            elif previous.unit == HA_ENERGY_UNIT and isinstance(
+                previous.value, (float, int)
+            ):
+                floors[owner] = previous.value
+        return self._meter_floors[port]
+
+    @staticmethod
+    def _below_floor(floors, location, value):
+        """Apply the same tolerance at candidate selection and publication."""
+        floor = (
+            floors.get(location or "Outlet")
+            if isinstance(location or "Outlet", str)
+            else None
+        )
+        return floor is not None and value < floor - SESSION_ENERGY_DETECT_TOLERANCE
+
+    def _independent_totals(self, port, totals):
+        """Keep an eligible Inlet when a stale Outlet would mask it."""
+        if not self._active_tx.get(port):
+            return totals
+        candidates = [
+            item
+            for item in totals
+            if (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and (item.context or "Sample.Periodic") == "Sample.Periodic"
+        ]
+        if len(candidates) < 2:
+            return totals
+        floors = self._location_floors(port)
+        stale = [
+            item
+            for item in candidates
+            if self._below_floor(floors, item.location, self.get_energy_kwh(item))
+        ]
+        # Leave a rejected-only group to the writer so its phase details
+        # cannot be mistaken for an independent update.
+        if stale and len(stale) < len(candidates):
+            return [item for item in totals if item not in stale]
+        return totals
 
     def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
         """Hold only lifetime writes that could be session energy on the new clock."""
@@ -1048,24 +1105,11 @@ class ChargePoint(cp):
             and self._active_tx.get(port)
             and unit == HA_ENERGY_UNIT
         ):
-            # Seed the original meter before any other location can publish.
-            floors = self._meter_floors.setdefault(port, {})
-            if not floors:
-                previous = self._metrics[(port, DEFAULT_MEASURAND)]
-                owner = previous.extra_attr.get(om.location) or "Outlet"
-                start = self._session_meter_start(port)
-                if start and port not in self._session_energy_sources:
-                    floors[owner] = start
-                elif previous.unit == HA_ENERGY_UNIT and isinstance(
-                    previous.value, (float, int)
-                ):
-                    floors[owner] = previous.value
-            floor = floors.get(attributes.get(om.location) or "Outlet")
+            floors = self._location_floors(port)
             if (
                 not is_transaction
                 and attributes.get(om.context) == ReadingContext.sample_periodic.value
-                and floor is not None
-                and value < floor - SESSION_ENERGY_DETECT_TOLERANCE
+                and self._below_floor(floors, attributes.get(om.location), value)
             ):
                 return
         pending = self._pending_totals
@@ -1132,11 +1176,15 @@ class ChargePoint(cp):
                 om.location: attributes.get(om.location) or "Outlet",
             }
             location = attributes[om.location]
-            if (
-                floors is not None
-                and not (is_transaction and meter)
-                and location in ("Outlet", "Inlet", "EV", "Body", "Cable")
+            if floors is not None and location in (
+                "Outlet",
+                "Inlet",
+                "EV",
+                "Body",
+                "Cable",
             ):
+                if is_transaction and meter:
+                    floors = meter.retained_floors
                 # A clock replay cannot lower the periodic guard.
                 floors[location] = max(floors.get(location, value), value)
         super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
@@ -1182,6 +1230,10 @@ class ChargePoint(cp):
                 location = attributes.get(om.location) or "Outlet"
                 if self._boot_registers.get(port) is owner:
                     self._select_live_phases(port, owner, location)
+                    if location in ("Outlet", "Inlet", "EV", "Body", "Cable"):
+                        owner.retained_floors[location] = max(
+                            owner.retained_floors.get(location, value), value
+                        )
                 elif (
                     self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
                         om.location, "Outlet"
@@ -3539,6 +3591,7 @@ class ChargePoint(cp):
             self._multiphase_locations.pop(connector_id, None)
             self._meter_origin.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
+            self._meter_floors.pop(connector_id, None)
             self._retire_boot_meter(connector_id)
             self._active_tx[connector_id] = active_tx = 0
             self._metrics[tx_key].value = recorded_tx = 0
@@ -4007,6 +4060,7 @@ class ChargePoint(cp):
             self._multiphase_locations.pop(connector_id, None)
             self._meter_origin.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
+            self._meter_floors.pop(connector_id, None)
             self._retire_boot_meter(connector_id)
             if stamp := self._register_time(kwargs.get("timestamp")):
                 self._meter_origin[connector_id] = stamp

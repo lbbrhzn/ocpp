@@ -30,7 +30,9 @@ When a charger sends a low Outlet reading together with a cumulative Inlet readi
 
 Home Assistant compares clock-aligned readings with the charger’s reported start time when available. On OCPP 1.6, an unassigned periodic reading below the starting register is excluded from the lifetime total during charging. With a zero start, this check uses the last known lifetime total. On OCPP 2.0.1, the starting reading and the live total must refer to the same meter.
 
-During an OCPP 1.6 transaction, Home Assistant compares independent periodic readings with the last known total at the same meter location. Inlet and Outlet readings can use different scales. On OCPP 2.0.1, a delayed clock sample cannot roll back an established cumulative session total. A reboot allows the charger to report a different phase layout.
+During an OCPP 1.6 transaction, Home Assistant compares independent periodic readings with the last known total at the same meter location. Inlet and Outlet readings can use different scales. If a complete Outlet phase total is stale, a valid independent Inlet reading in the same report can still update the lifetime sensor. A spontaneous charger reboot starts fresh meter comparisons. An accepted boot request retains the limits established by the published totals.
+
+On OCPP 2.0.1, the first live import after a reboot establishes the meter location. Queued offline updates cannot establish that baseline. Once a cumulative reading has advanced, a lower clock-aligned value alone does not switch the session to direct reporting, even with a newer timestamp.
 
 ## Removing a charge point
 
