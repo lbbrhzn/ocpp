@@ -2945,6 +2945,7 @@ class ChargePoint(cp):
         # Mirror first-L1 normalization before selecting the periodic
         # register so that delayed scalar and phase reports share its time.
         promoted = False
+        phase_owner = None
         phase_detail = None
         if latest is None or latest.location != "Outlet":
             energy = self._initial_imports(samples)
@@ -2965,6 +2966,7 @@ class ChargePoint(cp):
                     # leg after another phase has already identified this meter.
                     samples.remove(leg)
                     if value is not None:
+                        phase_owner = leg.get(om.location, "Outlet")
                         phases[leg[om.phase]] = float(value)
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
@@ -3099,7 +3101,6 @@ class ChargePoint(cp):
             phases.clear()
         if phase_detail and activity:
             phases[phase_detail[0]] = phase_detail[1]
-        mixed = False
         if phase_samples and (
             (stamp is not None and (current.stamp == stamp or (not totals and fresh)))
             or (
@@ -3120,8 +3121,8 @@ class ChargePoint(cp):
             if clock:
                 if self._complete_phases(clock) is None:
                     selected = [s for s in selected if s not in clock]
-                else:
-                    mixed = clock[0].get(om.location, "Outlet") == current.location
+                elif clock[0].get(om.location, "Outlet") == current.location:
+                    phase_owner = current.location
                 phase_samples = [s for s in ordered if s in clock or s in phase_samples]
             for sample in phase_samples:
                 if sample.get(om.location, "Outlet") == current.location:
@@ -3130,7 +3131,7 @@ class ChargePoint(cp):
                         if sample[om.phase] in ("L2", "L3", "L2-N", "L3-N"):
                             multiphase.add(current.location)
                         phases[sample[om.phase]] = value
-        return selected, current, activity, mixed
+        return selected, current, activity, phase_owner
 
     def _check_mixed_start(self, port, raw_group, selected, pending):
         """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
@@ -3555,7 +3556,7 @@ class ChargePoint(cp):
                     )
                 raw_group = samples
                 previous = latest
-                samples, latest, activity, mixed = self._ordered_registers(
+                samples, latest, activity, phase_owner = self._ordered_registers(
                     samples,
                     bucket.get("timestamp"),
                     latest,
@@ -3592,8 +3593,8 @@ class ChargePoint(cp):
                     samples = self._boot_phase_samples(
                         port, meter, samples, replay=False
                     )
-                if mixed:
-                    clock_location = latest.location
+                if phase_owner is not None:
+                    clock_location = phase_owner
                 elif meter and (clock_values := self._complete_phases(samples)):
                     clock_location = next(
                         s.get(om.location, "Outlet")
