@@ -1481,6 +1481,16 @@ class ChargePoint(cp):
                     clock_phases[detail[om.phase]] = value
         return samples, clock_phases, mixed_details, location
 
+    @staticmethod
+    def _initial_imports(samples):
+        """Historical start readings cannot compete with the first live L1."""
+        return [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.context) != "Transaction.Begin"
+        ]
+
     def _observe_boot_meter(self, meter, samples, timestamp, port, secondary):
         """Track an alternative first reading until the boot trigger settles."""
         # Only decoded measurements can establish activity on a new clock.
@@ -1490,11 +1500,7 @@ class ChargePoint(cp):
         initial_phase = None
         if prior is None:
             # Mirror the parser's single-phase normalization on a fresh clock.
-            energy = [
-                s
-                for s in samples
-                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            ]
+            energy = self._initial_imports(samples)
             if (
                 len(energy) == 1
                 and energy[0].get(om.phase) in ("L1", "L1-N")
@@ -2806,12 +2812,7 @@ class ChargePoint(cp):
         promoted = False
         phase_detail = None
         if latest is None or latest.location != "Outlet":
-            energy = [
-                s
-                for s in samples
-                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and s.get(om.context) != "Transaction.Begin"
-            ]
+            energy = self._initial_imports(samples)
             if len(energy) == 1 and energy[0].get(om.phase) in ("L1", "L1-N"):
                 leg = energy[0]
                 scalar = {**leg, om.phase: None}
