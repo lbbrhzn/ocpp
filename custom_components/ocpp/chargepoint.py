@@ -16,12 +16,18 @@ from homeassistant.components.persistent_notification import DOMAIN as PN_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.const import STATE_OK, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    STATE_OK,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.const import UnitOfTime
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import slugify
+from homeassistant.util.unit_conversion import EnergyConverter
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
@@ -1736,7 +1742,7 @@ class ChargePoint(cp):
 
     @staticmethod
     def _best_energy_index(
-        bucket: list[MeasurandValue], *, baseline=False
+        bucket: list[MeasurandValue], *, baseline=False, exclude=None
     ) -> int | None:
         """Choose the same energy register for the baseline and live sensors."""
         # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
@@ -1767,6 +1773,8 @@ class ChargePoint(cp):
             except Exception:
                 continue
             if kwh < 0.0 or not isfinite(kwh):
+                continue
+            if exclude is not None and exclude(sv, kwh, ctx):
                 continue
             pr = 0
             if ctx == ReadingContext.transaction_begin.value:
@@ -1922,8 +1930,16 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]],
         is_transaction: bool,
         connector_id: int = 0,
+        in_session: bool | None = None,
     ):
-        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
+        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent.
+
+        in_session: the values carry a transaction id, or were sent while a
+        transaction runs on their connector (for connector 0, on any), even if
+        they are not attributed to it. Defaults to is_transaction.
+        """
+        if in_session is None:
+            in_session = is_transaction
 
         # Only names that are strings, so a malformed one, which skipping
         # schema validation lets through, can't make this check fail
@@ -1940,19 +1956,40 @@ class ChargePoint(cp):
         )
         for bucket in meter_values:
             details = {}
-            port = connector_id or (
-                1 if (getattr(self, "num_connectors", 1) or 1) == 1 else 0
-            )
+            port = self._eair_target_connector(connector_id)
             bucket = self._import_register_totals(
                 bucket,
                 details=details,
                 independent_port=None if is_transaction else port,
                 multiphase=self._multiphase_locations.setdefault(port, set()),
             )
-            best_eair_idx = self._best_energy_index(bucket)
+
+            def exclude(sample, kwh, context):
+                # Apply the same guard to explicit and derived totals.
+                return self._unattributed_session_energy(
+                    connector_id,
+                    kwh,
+                    HA_ENERGY_UNIT,
+                    context,
+                    is_transaction=is_transaction,
+                    in_session=in_session,
+                )
+
+            best_eair_idx = self._best_energy_index(
+                bucket, exclude=exclude if in_session and not is_transaction else None
+            )
             # A non-transaction total can still be rejected by the meter
             # guard. Publish its phase details together with that total.
-            if details and (is_transaction or best_eair_idx is None):
+            if details and (
+                is_transaction
+                or (
+                    best_eair_idx is None
+                    and not any(
+                        (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                        for item in bucket
+                    )
+                )
+            ):
                 if best_eair_idx is not None:
                     chosen = bucket[best_eair_idx]
                     key = (
@@ -2002,22 +2039,9 @@ class ChargePoint(cp):
                 if phase is None:
                     is_eair = measurand == DEFAULT_MEASURAND
 
-                    # Determine if this is a single-connector charger (only if explicitly known)
-                    try:
-                        n_connectors = int(getattr(self, "num_connectors", 1) or 1)
-                    except Exception:
-                        n_connectors = 1
-
-                    single = n_connectors == 1
-
                     # Choose target connector id
                     if is_eair:
-                        if connector_id and connector_id > 0:
-                            # Always honor a positive connector_id for EAIR, even without txId
-                            target_cid = connector_id
-                        else:
-                            # connector_id == 0 or missing → map based on topology
-                            target_cid = 1 if single else 0
+                        target_cid = self._eair_target_connector(connector_id)
                     else:
                         target_cid = connector_id
 
@@ -2129,6 +2153,89 @@ class ChargePoint(cp):
             except TypeError:
                 self.process_phases(unprocessed)
 
+    def _unattributed_session_energy(
+        self,
+        connector_id: int,
+        value: float,
+        unit: str | None,
+        context: str,
+        *,
+        is_transaction: bool,
+        in_session: bool,
+    ) -> bool:
+        """Return True if an energy register reading cannot be the current total.
+
+        The reading is in its connector's session but not attributed to its
+        transaction, is not clock-aligned, and is below the lifetime total. It is
+        session energy, or a stale reading, however the charger reports energy,
+        so no detected mode is needed: one detected after a restart, or on
+        another connector, could not decide it either.
+        """
+        if is_transaction or not in_session:
+            return False
+        if context == ReadingContext.sample_clock.value:
+            return False
+        target_cid = self._eair_target_connector(connector_id)
+        return self._below_lifetime_register(target_cid, value, unit)
+
+    def _eair_target_connector(self, connector_id: int) -> int:
+        """Return the connector an unphased energy register reading is filed under.
+
+        A positive connector id is always honoured, even without a transaction
+        id. Connector 0 or none maps by topology: connector 1 on a charger
+        known to have a single connector, else the main meter.
+        """
+        if connector_id and connector_id > 0:
+            return connector_id
+        return 1 if self._single_connector() else 0
+
+    def _single_connector(self) -> bool:
+        """Return False only if the charger is known to have several connectors."""
+        try:
+            n_connectors = int(getattr(self, "num_connectors", 1) or 1)
+        except Exception:
+            n_connectors = 1
+        return n_connectors == 1
+
+    def _below_lifetime_register(
+        self, connector_id: int, value: float, unit: str | None
+    ) -> bool:
+        """Return True if an energy reading is below the connector's lifetime total.
+
+        The reference is the last total taken, or before the first one after a
+        restart, the register sensor's state in Home Assistant. That state is in
+        the unit the sensor is shown in, kWh unless the user chose another, so
+        it is converted to kWh, and a unit that can't be leaves no reference.
+        """
+        metric = self._metrics[(connector_id, DEFAULT_MEASURAND)]
+        stored = metric.value if metric.unit == unit else None
+        if stored is None and unit == HA_ENERGY_UNIT:
+            stored = self._restored_register_kwh(connector_id)
+        return (
+            stored is not None
+            and stored > 0
+            and value < stored - SESSION_ENERGY_DETECT_TOLERANCE
+        )
+
+    def _restored_register_kwh(self, connector_id: int) -> float | None:
+        """Return the register sensor's state in Home Assistant in kWh, or None.
+
+        On a charger with several connectors, only the connector's own sensor
+        is its meter: the charger-wide one may belong to another.
+        """
+        st = self._get_ha_state(
+            DEFAULT_MEASURAND,
+            connector_id,
+            fallback=self._single_connector(),
+        )
+        if st is None:
+            return None
+        shown = st.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or HA_ENERGY_UNIT
+        try:
+            return EnergyConverter.convert(float(st.state), shown, HA_ENERGY_UNIT)
+        except (TypeError, ValueError, HomeAssistantError):
+            return None
+
     @property
     def supported_features(self) -> int:
         """Flag of Ocpp features that are supported."""
@@ -2149,6 +2256,21 @@ class ChargePoint(cp):
 
     def get_ha_metric(self, measurand: str, connector_id: int | None = None):
         """Return last known value in HA for given measurand, or None if not available."""
+        st = self._get_ha_state(measurand, connector_id)
+        return st.state if st is not None else None
+
+    def _get_ha_state(
+        self,
+        measurand: str,
+        connector_id: int | None = None,
+        *,
+        fallback: bool = True,
+    ):
+        """Return the measurand's last known state object in HA, or None.
+
+        fallback: for a positive connector id, also try the charger-wide
+        sensor when the connector has none.
+        """
         cpid = self.settings.cpid
         meas_slug = measurand.lower().replace(".", "_")
 
@@ -2156,7 +2278,8 @@ class ChargePoint(cp):
         connectors: list[int | None] = []
         if connector_id and connector_id > 0:
             connectors.append(connector_id)
-        connectors.append(None)
+        if fallback or not connectors:
+            connectors.append(None)
 
         # Resolve through the entity registry by unique_id, which survives
         # entities renamed by the user. The slugified entity id is the
@@ -2192,7 +2315,7 @@ class ChargePoint(cp):
                 st = None
 
             if st and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN, None):
-                return st.state
+                return st
 
         return None
 

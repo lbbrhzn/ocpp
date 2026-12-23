@@ -22,11 +22,10 @@ from .test_charge_point_v16 import wait_ready, ChargePoint
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9410, "cp_id": "CP_cov_base_defaults", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_base_defaults", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_base_defaults"])
-@pytest.mark.parametrize("port", [9410])
 async def test_base_default_methods_return_values(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -70,11 +69,10 @@ async def test_base_default_methods_return_values(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9413, "cp_id": "CP_cov_handle_call", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_handle_call", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_handle_call"])
-@pytest.mark.parametrize("port", [9413])
 async def test_handle_call_notimplemented_sends_call_error(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -133,11 +131,10 @@ async def test_handle_call_notimplemented_sends_call_error(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9414, "cp_id": "CP_cov_run_paths", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_run_paths", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_run_paths"])
-@pytest.mark.parametrize("port", [9414])
 async def test_run_handles_timeout_and_other_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -199,11 +196,10 @@ async def test_run_handles_timeout_and_other_exception(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9415, "cp_id": "CP_cov_update_early", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_update_early", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_update_early"])
-@pytest.mark.parametrize("port", [9415])
 async def test_update_returns_early_when_root_device_missing(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -306,11 +302,10 @@ async def test_update_returns_early_when_root_device_missing(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9416, "cp_id": "CP_cov_update_walk", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_update_walk", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_update_walk"])
-@pytest.mark.parametrize("port", [9416])
 async def test_update_traverses_children_and_skips_visited(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -753,11 +748,10 @@ async def test_ocppv16_clean_measurands_logic():
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9417, "cp_id": "CP_real_registry", "cms": "cms_services"}],
+    [{"cp_id": "CP_real_registry", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_real_registry"])
-@pytest.mark.parametrize("port", [9417])
 @pytest.mark.parametrize("legacy_mapping", [False, True])
 async def test_update_real_registry_includes_child_device(
     hass, socket_enabled, cp_id, port, setup_config_entry, legacy_mapping
