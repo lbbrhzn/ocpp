@@ -512,7 +512,7 @@ async def test_replay_drops_live_only_outlet_phase(hass):
 
 
 @pytest.mark.parametrize("implicit_outlet", [True, False])
-@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected", "second_boot"])
 async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet, reply):
     """A pending lifetime write survives stop with its own phases."""
     cp, tx = await _station(hass)
@@ -534,7 +534,10 @@ async def test_stopped_meter_keeps_pending_outlet_phase(hass, implicit_outlet, r
         cp.on_meter_values(1, [outlet], transaction_id=tx)
         cp.on_stop_transaction(102000, "2026-12-19T17:04:58Z", tx)
 
-    await _trigger(hass, cp, report, reply)
+        if reply == "second_boot":
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+
+    await _trigger(hass, cp, report, "Rejected" if reply == "second_boot" else reply)
     register = cp._metrics[(1, "Energy.Active.Import.Register")]
     assert register.value == 102
     assert register.extra_attr["L2"] == 34
@@ -726,3 +729,107 @@ async def test_clock_outlet_cannot_inherit_periodic_inlet_phase(hass):
     assert metric.extra_attr["location"] == "Outlet"
     assert metric.extra_attr["L2"] == 35
     assert "L2-N" not in metric.extra_attr
+
+
+@pytest.mark.parametrize("phase", ["L1", "L1-N"])
+async def test_same_time_leg_correction(hass, phase):
+    """Correct an established L1 total without admitting older readings."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for second, value in [(10, 105), (10, 104), (9, 103)]:
+        cp.on_meter_values(1, [_reading(second, value, phase=phase)], transaction_id=tx)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 104
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+async def test_mixed_boot_delta(hass):
+    """A low provisional Outlet cannot turn a later register into session energy."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        mixed = _reading(3, 0.2, location="Outlet")
+        mixed["sampled_value"] += _reading(3, 102, location="Inlet")["sampled_value"]
+        cp.on_meter_values(1, [mixed, _reading(57, 103)], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+@pytest.mark.parametrize(
+    "reply,stop,expected",
+    [("Rejected", 0, 0.2), ("Accepted", 0, 1), ("Rejected", 104000, 4)],
+)
+async def test_boot_stop_fallback(hass, reply, stop, expected):
+    """Use a provisional delta only when the stop cannot settle the session."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
+        cp.on_stop_transaction(stop, "2026-12-19T17:04:58Z", tx)
+
+    await _trigger(hass, cp, report, reply)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
+
+
+async def test_second_boot_activity(hass):
+    """Another boot retains activity without accepting the provisional clock."""
+    cp, tx = await _station(hass)
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:58Z", 777)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+
+    await _trigger(hass, cp, report)
+    assert 1 not in cp._tx_indeterminate
+    assert 2 in cp._tx_indeterminate
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
+
+
+@pytest.mark.parametrize("next_event", ["timeout", "closing", "successor"])
+async def test_stopped_fallback_ownership(hass, next_event):
+    """A timeout settles the fallback unless a close or successor took over."""
+    cp, tx = await _station(hass)
+
+    async def send(message):
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+        cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
+        cp.on_stop_transaction(0, "2026-12-19T17:04:58Z", tx)
+        if next_event == "closing":
+            cp.on_meter_values(
+                1, [_reading(58, 104, context="Transaction.End")], transaction_id=tx
+            )
+        if next_event == "successor":
+            successor = cp.on_start_transaction(1, "C", 105000).transaction_id
+            cp.on_meter_values(1, [_reading(59, 109)], transaction_id=successor)
+        raise TimeoutError
+
+    cp._connection.send = send
+    with pytest.raises(TimeoutError):
+        await cp.trigger_boot_notification()
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
+        0.2 if next_event == "timeout" else 4
+    )
+
+
+async def test_second_boot_preserves_stopped_total(hass):
+    """A second boot must settle an independent meter's pending replacement."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        group = _reading(57, 36, phase="L2")
+        group["sampled_value"] += [
+            _reading(57, 35, phase=p, context="Sample.Clock")["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ]
+        cp.on_meter_values(1, [group], transaction_id=tx)
+        cp.on_stop_transaction(105000, "2026-12-19T17:04:58Z", tx)
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 120
+        cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 105
