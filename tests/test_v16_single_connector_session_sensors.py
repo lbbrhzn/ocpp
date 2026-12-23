@@ -655,25 +655,27 @@ async def test_old_sample_between_queued_stops_cannot_reopen_session(
     assert cs.get_metric("ok", csess.session_energy) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("start", [0.0, START_WH / 1000])
+@pytest.mark.parametrize(
+    ("start", "stop"), [(0.0, NOW_WH), (START_WH / 1000, NOW_WH), (4076.447, 153)]
+)
 async def test_relative_successor_keeps_the_lifetime_register(
-    hass, hass_storage, frozen_time, start
+    hass, hass_storage, frozen_time, start, stop
 ):
     """A low first reading after recovery can already be session energy."""
     entry = _mk_entry(hass)
     _persisted_session(entry, hass_storage, 4242, start)
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
-    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_stop_transaction(stop, "2026-12-21T17:00:00Z", 4242)
     cp.on_meter_values(**_meter_values(0, value="4077447"))
-    cp.on_meter_values(**_meter_values(4243, value="113"))
+    cp.on_meter_values(**_meter_values(4243, value="213"))
     await hass.async_block_till_done()
     cs = _central(hass, cp)
     assert cs.get_metric("ok", "Energy.Active.Import.Register") == 4077.447
-    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(0.113)
-    cp.on_meter_values(**_meter_values(4243, value="213"))
-    await hass.async_block_till_done()
     assert cs.get_metric("ok", csess.session_energy) == pytest.approx(0.213)
+    cp.on_meter_values(**_meter_values(4243, value="313"))
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(0.313)
     assert cs.get_metric("ok", "Energy.Active.Import.Register") == 4077.447
 
 
