@@ -50,6 +50,7 @@ Consider the following where relevant to your change.
 - Add regression tests for fixed defects.
 - Test relevant failure and recovery paths.
 - Verify observable behavior alongside internal state.
+- Use [dynamic ports](CONTRIBUTING.md#test-ports) for test servers.
 - Run the applicable repository checks.
 - Review whether the tests would detect a plausible incorrect implementation,
   even when coverage is high.

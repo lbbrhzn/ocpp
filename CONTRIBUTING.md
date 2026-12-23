@@ -80,6 +80,17 @@ pytest --durations=10 --cov-report term-missing --cov=custom_components.ocpp tes
 If any of the tests fail, make the necessary changes to the tests as part of
 your changes to the integration.
 
+### Test ports
+
+Never bind a test server to a fixed port. Parallel pytest workers can try
+to use the same port at the same time.
+
+For WebSocket tests, request the `setup_config_entry` and `port` fixtures.
+The server binds to port `0` so the OS assigns a free port, and `port` reads
+it from the open socket. If the test reloads the config entry, call
+`websocket_port(new_cs)` on the new central system before reconnecting.
+The replacement server may have a different port.
+
 ## Pre-commit
 
 You can use the [pre-commit](https://pre-commit.com/) settings included in the
