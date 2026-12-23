@@ -24,7 +24,9 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
-If a boot request times out or is rejected, a matching reading on the corrected clock can supply the final session energy when the stop reading is below the starting value. A valid closing reading takes precedence.
+If a session ends during a boot request, a valid closing register takes precedence over a provisional reading. If the closing register is below the starting value, Home Assistant can use the last matching cumulative reading to calculate session energy, even across a reconnect. A delayed reading below the starting value cannot establish session-relative reporting on a discarded clock.
+
+When a charger sends a low Outlet reading together with a cumulative Inlet reading, a later cumulative Outlet reading can resume the calculation from the session start. Individual phases of a known multiphase meter are kept as details until a total is available.
 
 ## Removing a charge point
 
