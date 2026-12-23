@@ -302,3 +302,33 @@ async def test_clock_outlet_over_secondary_meter(hass, reverse, extra, location,
     cp.on_meter_values(1, [_reading(58, 106)], transaction_id=tx)
     assert cp._metrics[(1, REGISTER)].value == 106
     assert cp._metrics[(1, Session.session_energy)].value == 6
+
+
+@pytest.mark.parametrize("location", ["EV", "Inlet", "Body", "Cable"])
+async def test_replay_after_clock_outlet_takeover(hass, location):
+    """A secondary register replay cannot reclaim the outlet after a stop."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_start_transaction(2, "B", 200000)
+    cp.on_meter_values(1, [_reading(55, 101, location=location)], transaction_id=tx)
+    secondary = _reading(56, 108, location=location)
+    bucket = _reading(56, 0)
+    bucket["sampled_value"] = [
+        {
+            "phase": p,
+            "unit": "kWh",
+            "measurand": REGISTER,
+            "value": "35",
+            "context": "Sample.Clock",
+            "location": "Outlet",
+        }
+        for p in ("L1", "L2", "L3")
+    ] + secondary["sampled_value"]
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    assert cp._metrics[(1, REGISTER)].value == 105
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:58Z", 4242)
+    cp.on_meter_values(1, [secondary], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert 1 in cp._tx_indeterminate
+    assert cp._metrics[(1, REGISTER)].value == 105
