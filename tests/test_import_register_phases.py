@@ -541,7 +541,7 @@ async def test_signed_phase_label_preserves_topology(hass, phase):
     await hass.async_block_till_done()
     metric = cp._metrics[(1, REGISTER)]
     assert metric.value == 101
-    assert "L2" not in metric.extra_attr
+    assert phase not in metric.extra_attr
 
 
 async def test_foreign_signed_phase(hass):
