@@ -1623,6 +1623,7 @@ class ChargePoint(cp):
             meter.multiphase,
             secondary,
             baseline=None if meter.direct else meter.baseline,
+            mixed_start=meter.mixed_start,
             boot=True,
         )
         if meter.register and (periodic_phases or meter.register != prior):
@@ -2923,6 +2924,7 @@ class ChargePoint(cp):
         secondary=False,
         *,
         baseline=None,
+        mixed_start=False,
         boot=False,
     ):
         """Select comparable registers independently of whether time is known."""
@@ -2944,6 +2946,15 @@ class ChargePoint(cp):
                 and self._periodic_total(sample) is not None
             )
         ]
+        if mixed_start:
+            # A periodic Inlet must not advance the Outlet watermark or
+            # suppress a simultaneous clock-aligned Outlet reading.
+            samples = [
+                s
+                for s in samples
+                if s.get(om.location, "Outlet") == "Outlet"
+                or self._periodic_total(s) is None
+            ]
         # Mirror first-L1 normalization before selecting the periodic
         # register so that delayed scalar and phase reports share its time.
         promoted = False
@@ -3575,6 +3586,7 @@ class ChargePoint(cp):
                         if connector_id in self._session_energy_sources
                         else self._session_meter_start(connector_id)
                     ),
+                    mixed_start=connector_id in self._mixed_start,
                     boot=meter is not None,
                 )
                 if previous and latest and previous.location != latest.location:
