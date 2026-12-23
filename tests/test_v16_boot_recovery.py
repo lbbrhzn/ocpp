@@ -937,7 +937,8 @@ async def test_mixed_location_then_cumulative_outlet(hass, boot):
 
 
 @pytest.mark.parametrize("boot", [False, True])
-async def test_split_phases_before_first_total(hass, boot):
+@pytest.mark.parametrize("context", ["Sample.Periodic", "Sample.Clock"])
+async def test_split_phases_before_first_total(hass, boot, context):
     """A separate L1 is not the whole meter after L2 has been observed."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
@@ -946,10 +947,14 @@ async def test_split_phases_before_first_total(hass, boot):
     cp.post_connect_success = True
 
     async def report():
-        for sample in [_reading(1, 33, phase="L2"), _reading(2, 34, phase="L1")]:
+        for sample in [
+            _reading(1, 33, phase="L2"),
+            _reading(2, 34, phase="L1", context=context),
+        ]:
             cp.on_meter_values(1, [sample], transaction_id=tx)
             metric = cp._metrics[(1, "Energy.Active.Import.Register")]
             assert metric.value == 100
+        assert cp._metrics[(1, Session.session_energy)].value in (0, None)
         assert metric.extra_attr["L1"] == 34
         assert metric.extra_attr["L2"] == 33
 
@@ -984,3 +989,16 @@ async def test_mixed_meter_batch_preserves_bucket_order(hass):
     )
     assert cp._metrics[(1, Session.session_energy)].value == 3
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+
+
+async def test_historical_direct_reading_cannot_settle_stop(hass):
+    """A discarded clock cannot turn a historical register into session energy."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_reading(56, 105)], transaction_id=tx)
+
+    async def report():
+        cp.on_meter_values(1, [_reading(3, 99)], transaction_id=tx)
+        cp.on_stop_transaction(0, "2026-12-19T17:04:58Z", tx)
+
+    await _trigger(hass, cp, report, "Accepted")
+    assert cp._metrics[(1, Session.session_energy)].value == 5

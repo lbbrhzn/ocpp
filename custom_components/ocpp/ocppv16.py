@@ -243,7 +243,7 @@ class ChargePoint(cp):
         ) = None
         self._mixed_start: set[int] = set()
         self._start_location: dict[int, str] = {}
-        self._stopped_energy: dict[int, float] = {}
+        self._stopped_energy: dict[int, tuple[float, bool]] = {}
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
         self._boot_report_deadline = 0.0
@@ -591,11 +591,17 @@ class ChargePoint(cp):
             # Keep the last attributable observation, never its mode.
             if meter and meter.latest and meter.baseline is not None:
                 value = meter.latest[1].value
-                self._stopped_energy[connector_id] = (
+                # A raw direct value may be an older cumulative reading.
+                # Only replay it if the alternate clock is validated.
+                tentative = (
+                    meter.direct and connector_id not in self._session_energy_sources
+                )
+                energy = (
                     value
                     if meter.direct
                     else max(0.0, round(value - meter.baseline, 3))
                 )
+                self._stopped_energy[connector_id] = (energy, tentative)
             return
         self._metrics[(connector_id, csess.session_energy)].value = session_kwh
 
@@ -1146,7 +1152,9 @@ class ChargePoint(cp):
         # A retired transaction cannot replay its final observation. The
         # trigger reply says nothing about which boot supplied that evidence.
         if self._stopped_energy:
-            for port, value in self._stopped_energy.items():
+            for port, (value, tentative) in self._stopped_energy.items():
+                if accepted and tentative:
+                    continue
                 self._metrics[(port, csess.session_energy)].value = value
             self.hass.async_create_task(self.update(self.settings.cpid))
         self._stopped_energy.clear()
@@ -1638,6 +1646,7 @@ class ChargePoint(cp):
             meter.multiphase,
             secondary,
             baseline=meter.baseline,
+            boot=True,
         )
         if meter.register and (periodic_phases or meter.register != prior):
             if meter.replay_phase_location != meter.register.location:
@@ -2922,6 +2931,7 @@ class ChargePoint(cp):
         secondary=False,
         *,
         baseline=None,
+        boot=False,
     ):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
@@ -2972,14 +2982,14 @@ class ChargePoint(cp):
                 elif (
                     latest is None
                     and leg.get(om.location, "Outlet") in multiphase
-                    and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                    # The boot parser tracks clock details for replay separately.
+                    and not (boot and leg.get(om.context) == "Sample.Clock")
                 ):
-                    # Do not let the generic single-phase fallback promote a
-                    # leg after another phase has already identified this meter.
+                    # An isolated leg is a detail, never a lifetime total.
                     samples.remove(leg)
-                    if value is not None:
+                    if (detail := self._phase_value(leg)) is not None:
                         phase_owner = leg.get(om.location, "Outlet")
-                        phases[leg[om.phase]] = float(value)
+                        phases[leg[om.phase]] = detail
         # HA has one session energy sensor per connector. Prefer the
         # outlet (also the OCPP default) over the station inlet. Never use
         # an inlet time or register as the boundary for an outlet sample.
@@ -3576,6 +3586,7 @@ class ChargePoint(cp):
                     multiphase,
                     secondary,
                     baseline=self._session_meter_start(connector_id),
+                    boot=meter is not None,
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
