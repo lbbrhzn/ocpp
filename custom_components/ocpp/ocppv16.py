@@ -1725,7 +1725,7 @@ class ChargePoint(cp):
             meter.mixed_start
             and reading.context in ("Sample.Periodic", "Sample.Clock")
             and start is not None
-            and reading.value >= start
+            and self._reaches_meter_start(reading.value, start)
         ):
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
@@ -3176,6 +3176,13 @@ class ChargePoint(cp):
                         phases[sample[om.phase]] = value
         return selected, current, activity, phase_owner
 
+    @staticmethod
+    def _reaches_meter_start(value, start):
+        """Allow rounding from converting and adding three phase readings."""
+        return value >= start or math.isclose(
+            value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
+        )
+
     def _check_mixed_start(self, port, raw_group, selected, pending):
         """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
         start = self._session_meter_start(port)
@@ -3215,7 +3222,7 @@ class ChargePoint(cp):
             return
         value = self.get_energy_kwh(reading)
         if mixed:
-            if value < start:
+            if not self._reaches_meter_start(value, start):
                 return
             if pending:
                 self.process_measurands(pending, True, port)

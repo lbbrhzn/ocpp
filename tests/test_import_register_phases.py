@@ -4,6 +4,7 @@ import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
 
+from .test_v16_boot_recovery import _trigger
 from .test_v16_transaction_identity import _mk_cp, _settle
 from .test_v201_connector_charge_state import _mk_cp as _mk_cp201
 
@@ -932,7 +933,7 @@ async def test_clock_phases_follow_selected_meter_after_mixed_start(hass, comple
     mixed = [_sample(0.2), _sample(102, location="Inlet")]
     cp.on_meter_values(1, [_timed(1, mixed)], transaction_id=tx)
     samples = (
-        _phases(35000)
+        _phases("35000")
         if complete
         else [_sample(102, location="Inlet"), _sample(103, "L1")]
     )
@@ -944,4 +945,28 @@ async def test_clock_phases_follow_selected_meter_after_mixed_start(hass, comple
     assert cp._metrics[(1, REGISTER)].value == (105 if complete else None)
     cp.on_meter_values(1, [_timed(3, [_sample(106)])], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 6
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("final_wh, expected", [("34000", 100.002), ("34001", 0)])
+@pytest.mark.parametrize("boot", [False, True])
+async def test_mixed_clock_phase_sum_at_meter_start(hass, final_wh, expected, boot):
+    """Distinguish a one Wh difference from phase conversion roundoff."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100003).transaction_id
+    mixed = [_sample(0.2), _sample(102, location="Inlet")]
+    cp.on_meter_values(1, [_timed(1, mixed)], transaction_id=tx)
+    clocks = [dict(s, context="Sample.Clock") for s in _phases("33001")]
+    clocks[-1]["value"] = final_wh
+
+    async def report():
+        cp.on_meter_values(1, [_timed(2, clocks)], transaction_id=tx)
+
+    if boot:
+        cp.post_connect_success = True
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
     await hass.async_block_till_done()
