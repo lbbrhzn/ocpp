@@ -3598,6 +3598,13 @@ class ChargePoint(cp):
                 active_tx,
             )
 
+        # Connector zero is the main meter and can reflect any running session.
+        running = (
+            self._active_tx.get(connector_id)
+            if connector_id > 0
+            else any(self._active_tx.values())
+        )
+        in_session = bool(transaction_matches or transaction_id or running)
         track_register = bool(transaction_id and transaction_id == active_tx)
         processed = False
         latest = self._last_register.get(connector_id)
@@ -3637,7 +3644,9 @@ class ChargePoint(cp):
             port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
-                    self.process_measurands(meter_values, False, connector_id)
+                    self.process_measurands(
+                        meter_values, False, connector_id, in_session=in_session
+                    )
                     meter_values = []
                 samples = self._boot_phase_samples(port, meter, samples)
             if track_register:
@@ -3813,7 +3822,9 @@ class ChargePoint(cp):
             # Discarded samples cannot confirm that a held connector is running.
             return call_result.MeterValues()
         if meter_values:
-            self.process_measurands(meter_values, transaction_matches, connector_id)
+            self.process_measurands(
+                meter_values, transaction_matches, connector_id, in_session=in_session
+            )
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise

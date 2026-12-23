@@ -23,10 +23,9 @@ CP_ID = "CP_auth"
 KEY = "0123456789abcdef"
 
 
-def config(port: int, cms: str) -> dict:
+def config(cms: str) -> dict:
     """Return setup_config_entry parameters for a charger with a key."""
     return {
-        "port": port,
         "cp_id": CP_ID,
         "cms": cms,
         "cp_settings": {CONF_AUTHORIZATION_KEY: KEY},
@@ -40,9 +39,8 @@ def headers(username: str, password: str) -> dict[str, str]:
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9470, "cms_auth_refused")], indirect=True
+    "setup_config_entry", [config("cms_auth_refused")], indirect=True
 )
-@pytest.mark.parametrize("port", [9470])
 @pytest.mark.parametrize(
     "auth",
     [
@@ -72,9 +70,8 @@ async def test_charger_with_bad_credentials_is_refused(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9471, "cms_auth_accepted")], indirect=True
+    "setup_config_entry", [config("cms_auth_accepted")], indirect=True
 )
-@pytest.mark.parametrize("port", [9471])
 async def test_impostor_cannot_replace_authenticated_session(
     hass, socket_enabled, port, setup_config_entry
 ):
@@ -109,9 +106,8 @@ async def test_impostor_cannot_replace_authenticated_session(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9472, "cms_auth_unknown")], indirect=True
+    "setup_config_entry", [config("cms_auth_unknown")], indirect=True
 )
-@pytest.mark.parametrize("port", [9472])
 async def test_unconfigured_charger_needs_no_credentials(
     hass, socket_enabled, port, setup_config_entry
 ):
@@ -134,10 +130,7 @@ def debug_logs(caplog):
 
 
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize(
-    "setup_config_entry", [config(9473, "cms_auth_logs")], indirect=True
-)
-@pytest.mark.parametrize("port", [9473])
+@pytest.mark.parametrize("setup_config_entry", [config("cms_auth_logs")], indirect=True)
 async def test_authorization_key_is_not_logged(
     hass, debug_logs, socket_enabled, port, setup_config_entry
 ):
@@ -174,9 +167,8 @@ async def test_authorization_key_is_not_logged(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9474, "cms_auth_strict_utf8")], indirect=True
+    "setup_config_entry", [config("cms_auth_strict_utf8")], indirect=True
 )
-@pytest.mark.parametrize("port", [9474])
 async def test_strictly_decoded_password_is_refused(
     hass, socket_enabled, port, setup_config_entry, monkeypatch
 ):

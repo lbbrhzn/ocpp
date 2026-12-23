@@ -14,6 +14,7 @@ from tests.const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .charge_point_test import (
     create_configuration,
     remove_configuration,
+    websocket_port,
 )
 
 from .lifecycle_asserts import assert_no_swallowed_lifecycle_errors
@@ -113,7 +114,8 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
             }
         }
     )
-    config_data[CONF_PORT] = request.param["port"]
+    # Bind once and keep the socket open so parallel workers cannot claim it.
+    config_data[CONF_PORT] = 0
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=config_data,
@@ -125,3 +127,9 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
     yield await create_configuration(hass, config_entry)
     # tear down
     await remove_configuration(hass, config_entry)
+
+
+@pytest.fixture
+def port(setup_config_entry: CentralSystem) -> int:
+    """Return the port the OS assigned to the loopback WebSocket server."""
+    return websocket_port(setup_config_entry)
