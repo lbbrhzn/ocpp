@@ -3276,9 +3276,12 @@ class ChargePoint(cp):
         stamp = self._register_time(timestamp)
         if latest is None:
             return _Register(stamp, total, total, "Outlet")
+        # A clock-aligned total resolves the mode, but cannot end rollback
+        # protection before the periodic register catches up.
+        recovering = latest.highest is not None and latest.highest > latest.original
         return latest._replace(
             stamp=stamp or latest.stamp,
-            original=total,
+            original=latest.original if recovering else total,
             highest=total,
             phase_boundary=False,
             single_phase=False,
