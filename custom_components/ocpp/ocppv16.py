@@ -1683,7 +1683,7 @@ class ChargePoint(cp):
             ):
                 meter.confirmed_while_held = True
         if meter.register:
-            if initial_phase:
+            if initial_phase and meter.register.highest is not None:
                 meter.register = meter.register._replace(
                     single_phase=True, phase_boundary=True
                 )
@@ -2985,6 +2985,10 @@ class ChargePoint(cp):
         phase_owner = None
         phase_detail = None
         energy = self._initial_imports(samples)
+        if mixed_start and (latest is None or latest.highest is None):
+            # Inlet activity cannot initialize a periodic Outlet register.
+            # Retain the original samples for clock and replay checks.
+            energy = [s for s in energy if s.get(om.location, "Outlet") == "Outlet"]
         if len(energy) == 1 and energy[0].get(om.phase) is not None:
             leg = energy[0]
             detail = self._phase_value(leg)
@@ -2996,6 +3000,7 @@ class ChargePoint(cp):
                 and (
                     latest is None
                     or (latest.location != "Outlet" and location == "Outlet")
+                    or (mixed_start and latest.highest is None and location == "Outlet")
                 )
                 and location not in multiphase
                 and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
@@ -3059,7 +3064,11 @@ class ChargePoint(cp):
         ):
             multiphase.add(latest.location)
         if (
-            not totals
+            latest is not None
+            and (
+                not totals
+                or (mixed_start and all(place == "Inlet" for place, _ in totals))
+            )
             and len(phase_samples) == 1
             and latest.highest is not None
             and (fresh or latest.single_phase)

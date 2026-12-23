@@ -1176,3 +1176,42 @@ async def test_boot_trigger_does_not_confirm_cumulative_outlet(hass):
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
     cp.on_meter_values(1, [_reading(57, 104)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
+@pytest.mark.parametrize("phase", [None, "L1"])
+async def test_boot_mixed_inlet_before_outlet_phase(hass, phase):
+    """Inlet activity cannot initialize the Outlet register on a new timeline."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        inlet = _reading(1, 120, location="Inlet", phase=phase)
+        cp.on_meter_values(1, [inlet], transaction_id=tx)
+        cp.on_meter_values(1, [_reading(2, 103, phase="L1")], transaction_id=tx)
+
+    await _trigger(hass, cp, report)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("boot", [False, True])
+async def test_mixed_periodic_outlet_phase(hass, reverse, boot):
+    """A secondary periodic meter cannot suppress a rising single-phase Outlet."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+
+    async def report():
+        second = 1 if boot else 57
+        group = _reading(second, 103, phase="L1")
+        group["sampled_value"] += _reading(second, 120, location="Inlet")[
+            "sampled_value"
+        ]
+        if reverse:
+            group["sampled_value"].reverse()
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    if boot:
+        await _trigger(hass, cp, report)
+    else:
+        await report()
+    assert cp._metrics[(1, Session.session_energy)].value == 3
