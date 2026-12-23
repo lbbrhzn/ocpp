@@ -174,7 +174,7 @@ async def test_an_idle_connectors_lower_total_is_taken_while_another_charges(
     assert cp._metrics[(2, DEFAULT_MEASURAND)].value == 12.0
 
 
-async def test_session_energy_below_the_meter_start_is_kept_out_after_a_restart(
+async def test_session_energy_is_kept_out_after_a_restart_before_the_mode_is_detected(
     hass,
     hass_storage,
     frozen_time,  # noqa: F811
@@ -182,8 +182,8 @@ async def test_session_energy_below_the_meter_start_is_kept_out_after_a_restart(
     """A lifetime meter start, and no session-energy mode detected yet after a restart.
 
     Such a charger is recognised as reporting session energy only once a sample
-    of its transaction comes in below the meter start. Until then, a sample
-    below its own transaction's meter start still cannot be the lifetime total.
+    of its transaction comes in below the meter start. The guard does not need
+    that: the sample is below the lifetime total restored from Home Assistant.
     """
     entry = _mk_entry(hass)
     key = _store_key(entry)
@@ -225,7 +225,7 @@ async def test_a_clock_total_beside_session_energy_is_taken_after_a_restart(
     hass_storage,
     frozen_time,  # noqa: F811
 ):
-    """Before the mode is detected again, a lifetime meter start tells the two apart."""
+    """Before the mode is detected again, the restored total tells the two apart."""
     entry = _mk_entry(hass)
     key = _store_key(entry)
     hass_storage[key] = {
