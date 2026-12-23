@@ -1028,6 +1028,7 @@ class ChargePoint(cp):
             not is_transaction
             and measurand == DEFAULT_MEASURAND
             and self._active_tx.get(port)
+            and attributes.get(om.context) == ReadingContext.sample_periodic.value
             and unit == HA_ENERGY_UNIT
         ):
             # An unattributed session total cannot replace a cumulative
@@ -1370,19 +1371,25 @@ class ChargePoint(cp):
                     or location not in ("Outlet", "Inlet", "EV", "Body", "Cable")
                 ):
                     continue
+                if phase in (
+                    "L2",
+                    "L3",
+                    "L2-N",
+                    "L3-N",
+                    "L1-L2",
+                    "L2-L3",
+                    "L3-L1",
+                ):
+                    self._multiphase_locations.setdefault(port, set()).add(location)
+                    if meter := self._boot_registers.get(port):
+                        meter.multiphase.add(location)
                 if sample.get("format", "Raw") != "Raw":
-                    if phase in (
-                        "L2",
-                        "L3",
-                        "L2-N",
-                        "L3-N",
-                        "L1-L2",
-                        "L2-L3",
-                        "L3-L1",
-                    ):
-                        self._multiphase_locations.setdefault(port, set()).add(location)
-                        if meter := self._boot_registers.get(port):
-                            meter.multiphase.add(location)
+                    continue
+                if (
+                    phase is None
+                    and self._periodic_total({**sample, om.context: "Sample.Periodic"})
+                    is None
+                ):
                     continue
             raw.append(sample)
         return raw

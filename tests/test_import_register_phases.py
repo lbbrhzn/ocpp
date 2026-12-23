@@ -321,6 +321,8 @@ async def test_empty_phases_cannot_promote_l1(hass):
     _report(cp, [_sample(101)])
     _report(cp, [_sample(35, "L1"), _sample("", "L2"), _sample("", "L3")])
     assert cp._metrics[(1, REGISTER)].value == 101
+    _report(cp, [_sample(35, "L1")])
+    assert cp._metrics[(1, REGISTER)].value == 101
     await hass.async_block_till_done()
 
 
@@ -424,9 +426,16 @@ def _phases(value):
 async def test_invalid_total(hass, location):
     """A negative scalar cannot suppress a complete phase group."""
     cp = _mk_cp201(hass)
-    cp._set_meter_values("Started", [{"sampled_value": [{"value": 100000}]}], 1, 1)
+    cp._set_meter_values(
+        "Started", [{"sampled_value": [{"value": 100000, "location": location}]}], 1, 1
+    )
     phases = [{**item, "location": location} for item in _phases(35000)]
-    cp._set_meter_values("Updated", [{"sampled_value": [{"value": -1}, *phases]}], 1, 1)
+    cp._set_meter_values(
+        "Updated",
+        [{"sampled_value": [{"value": -1, "location": location}, *phases]}],
+        1,
+        1,
+    )
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
     assert cp._metrics[(1, Session.session_energy)].value == 5
@@ -691,3 +700,34 @@ async def test_v16_zero_start_unbound_phases(hass, port):
     _report(cp, [_sample(7959.675, context="Sample.Clock")], port=port)
     assert cp._metrics[(1, REGISTER)].value == 7959.675
     await hass.async_block_till_done()
+
+
+async def test_v201_session_meter_across_events(hass):
+    """Another meter must not change the reporting mode of this session."""
+    cp = _mk_cp201(hass)
+    for event, place, value in [
+        ("Started", "Inlet", 100000),
+        ("Updated", "Outlet", 90000),
+        ("Updated", "Outlet", 109000),
+        ("Updated", "Inlet", 101000),
+    ]:
+        cp._set_meter_values(
+            event, [{"sampled_value": [{"location": place, "value": value}]}], 1, 1
+        )
+        if place == "Outlet":
+            assert cp._metrics[(1, REGISTER)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    assert cp._metrics[(1, REGISTER)].value == 101
+    cp._set_meter_values("Started", [{"sampled_value": [{"value": 109000}]}], 1, 1)
+    assert cp._metrics[(1, Session.meter_start)].value == 109
+    await hass.async_block_till_done()
+
+
+async def test_empty_scalar_with_valid_phases(hass):
+    """A malformed scalar cannot suppress a complete phase total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    _report(cp, [_sample("")] + _phases(35000))
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105

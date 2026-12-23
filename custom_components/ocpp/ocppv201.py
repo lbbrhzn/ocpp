@@ -133,6 +133,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._meter_location: dict[int, str] = {}
         self._meter_origin: dict[int, str] = {}
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
@@ -1322,6 +1323,7 @@ class ChargePoint(cp):
         # values. Keep the id available for a remote stop, but do not attach
         # the preceding generation's timer, token or meter baseline to the next
         # online event carrying that same id.
+        self._meter_location.clear()
         self._meter_origin.clear()
         self._tx_start_time.clear()
         for connector_id in connector_ids:
@@ -1733,6 +1735,7 @@ class ChargePoint(cp):
         new_baseline = start.value is None
         if new_baseline:
             self._meter_origin.pop(global_idx, None)
+            self._meter_location.pop(global_idx, None)
         if new_baseline and tx_event_type in (
             TransactionEventEnumType.started.value,
             TransactionEventEnumType.updated.value,
@@ -1760,6 +1763,7 @@ class ChargePoint(cp):
             )
             if index is not None:
                 origin, initial = candidates[index]
+                self._meter_location[global_idx] = initial.location or "Outlet"
                 start.value = cp.get_energy_kwh(initial)
                 start.unit = HA_ENERGY_UNIT
                 if initial.context != ReadingContextEnumType.sample_clock.value:
@@ -1777,6 +1781,17 @@ class ChargePoint(cp):
             self._filter_clock_history(
                 converted_values, meter_values, global_idx, locations, new_baseline
             )
+
+        # Meter values from another location cannot share this baseline.
+        if location := self._meter_location.get(global_idx):
+            for bucket in converted_values:
+                bucket[:] = [
+                    item
+                    for item in bucket
+                    if item.measurand
+                    != MeasurandEnumType.energy_active_import_register.value
+                    or (item.location or "Outlet") == location
+                ]
 
         # Session detection belongs to the current transaction on this connector.
         self.process_measurands(
