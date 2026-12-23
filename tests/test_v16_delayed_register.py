@@ -1627,7 +1627,15 @@ async def test_boot_ignores_discarded_low_reading(hass, deferred, peer, before_r
 
 
 @pytest.mark.parametrize(
-    "source", ["voltage", "batched", "energy_first", "voltage_first"]
+    "source",
+    [
+        "voltage",
+        "batched",
+        "energy_first",
+        "voltage_first",
+        "phases_first",
+        "phases_last",
+    ],
 )
 @pytest.mark.parametrize("deferred", [False, True])
 async def test_boot_zero_baseline_telemetry(hass, source, deferred):
@@ -1648,11 +1656,13 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
             if source == "voltage"
             else [_reading(1, 0), _reading(2, 0.5)]
         )
-        if source in ("energy_first", "voltage_first"):
+        if source in ("energy_first", "voltage_first", "phases_first", "phases_last"):
             readings = [_reading(1, 0)]
             samples = readings[0]["sampled_value"]
+            if source.startswith("phases_"):
+                samples[:] = [{"value": "0", "phase": p} for p in ("L1", "L2", "L3")]
             samples.append({"measurand": "Voltage", "unit": "V", "value": "230"})
-            if source == "voltage_first":
+            if source in ("voltage_first", "phases_last"):
                 samples.reverse()
         cp.on_meter_values(1, readings, transaction_id=71)
         cp.on_meter_values(2, [_reading(3, 100.2)], transaction_id=tx)
@@ -1669,7 +1679,7 @@ async def test_boot_zero_baseline_telemetry(hass, source, deferred):
     else:
         report()
     await hass.async_block_till_done()
-    direct = source != "voltage_first"
+    direct = source not in ("voltage_first", "phases_last")
     assert cp._metrics[(2, Session.session_energy)].value == pytest.approx(
         100.2 if direct else 0.2
     )
