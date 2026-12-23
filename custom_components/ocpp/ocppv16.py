@@ -1329,7 +1329,7 @@ class ChargePoint(cp):
         )
 
     @classmethod
-    def _complete_phases(cls, samples, context="Sample.Clock"):
+    def _complete_phases(cls, samples, context="Sample.Clock", *, exact=False):
         """Recognize a complete raw register from one context and location."""
         energy = [
             s
@@ -1354,7 +1354,9 @@ class ChargePoint(cp):
             )
             if value is None:
                 return None
-            phases[phase] = value if context == "Sample.Periodic" else float(value)
+            phases[phase] = (
+                value if exact or context == "Sample.Periodic" else float(value)
+            )
         if phases.keys() not in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}):
             return None
         return phases
@@ -1415,6 +1417,15 @@ class ChargePoint(cp):
             )
         ]
 
+    @staticmethod
+    def _phase_sum(legs):
+        """Keep small increments over the finite float exponent span."""
+        with localcontext() as ctx:
+            ctx.prec = max(
+                650, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
+            )
+            return sum(legs.values())
+
     @classmethod
     def _periodic_phase_totals(cls, samples):
         """Give complete periodic groups the same ordering as scalar readings."""
@@ -1437,14 +1448,7 @@ class ChargePoint(cp):
             if location not in explicit and (
                 legs := cls._complete_phases(group, "Sample.Periodic")
             ):
-                # Preserve small increments past the default 28 digits.
-                # Cover the full finite float exponent span without allocating
-                # arbitrary precision for out-of-range negative exponents.
-                with localcontext() as ctx:
-                    ctx.prec = max(
-                        650, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
-                    )
-                    total = sum(legs.values())
+                total = cls._phase_sum(legs)
                 # Preserve the order relative to other telemetry. A voltage
                 # following a zero baseline can establish direct reporting.
                 samples.insert(
@@ -1529,7 +1533,7 @@ class ChargePoint(cp):
             )
         ]
         mixed_details = len(clock) != len(samples)
-        clock_phases = cls._complete_phases(clock)
+        clock_phases = cls._complete_phases(clock, exact=True)
         if clock_phases:
             # Put the aggregate at the last contributing sample so following
             # telemetry keeps its position relative to the register.
@@ -1546,8 +1550,9 @@ class ChargePoint(cp):
                 **samples[last],
                 om.phase: None,
                 om.unit: "kWh",
-                om.value: str(sum(clock_phases.values())),
+                om.value: str(cls._phase_sum(clock_phases)),
             }
+            clock_phases = {phase: float(v) for phase, v in clock_phases.items()}
             samples = [
                 sample
                 for i, sample in enumerate(samples)
@@ -1576,6 +1581,7 @@ class ChargePoint(cp):
         """Track an alternative first reading until the boot trigger settles."""
         # Only decoded measurements can establish activity on a new clock.
         samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
+        raw_group = samples
         samples, clock_phases, mixed_details, location = self._clock_evidence(samples)
         prior = meter.register
         initial_phase = None
@@ -1701,7 +1707,7 @@ class ChargePoint(cp):
         ):
             if reading.context == "Sample.Clock":
                 meter.register = self._clock_register(
-                    meter.register, timestamp, reading.value
+                    meter.register, timestamp, reading.value, raw_group
                 )
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
@@ -3176,9 +3182,19 @@ class ChargePoint(cp):
             value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
         )
 
-    def _clock_register(self, latest, timestamp, value):
+    def _clock_register(self, latest, timestamp, value, raw_group):
         """Compare subsequent single phases against the resolved Outlet total."""
-        total = Decimal(str(value))
+        # Session detection uses HA floats. Compare subsequent periodic
+        # readings with the original decimal register instead.
+        clock = [
+            s
+            for s in raw_group
+            if s.get(om.context) == "Sample.Clock"
+            and s.get(om.location, "Outlet") == "Outlet"
+            and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+        ]
+        legs = self._complete_phases(clock, exact=True)
+        total = self._phase_sum(legs) if legs else Decimal(str(value))
         stamp = self._register_time(timestamp)
         if latest is None:
             return _Register(stamp, total, total, "Outlet")
@@ -3664,7 +3680,7 @@ class ChargePoint(cp):
                     )
                     if resolved is not None:
                         latest = self._clock_register(
-                            latest, bucket.get("timestamp"), resolved
+                            latest, bucket.get("timestamp"), resolved, raw_group
                         )
 
                 if latest is None:

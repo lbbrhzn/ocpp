@@ -1360,3 +1360,29 @@ async def test_mixed_clock_exact_wh_boundary(hass, final_wh, expected, rollback)
     cp.on_meter_values(1, [_reading(57, 32, phase="L2"), group], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(expected)
     assert cp._metrics[(1, "Energy.Active.Import.Register")].extra_attr["L2"] == 34.003
+
+
+@pytest.mark.parametrize("catch_up", [False, True])
+async def test_mixed_clock_exact_follow_up(hass, catch_up):
+    """Retain the exact Wh sum when comparing later periodic readings."""
+    cp, tx = await _station(hass, start=100004)
+    cp.on_meter_values(1, [_mixed_reading(56)], transaction_id=tx)
+    if catch_up:
+        cp.on_meter_values(1, [_reading(54, 0.3)], transaction_id=tx)
+        cp.on_stop_transaction(150000, "2026-12-19T17:04:56Z", 4242)
+    group = _reading(57, 0)
+    group["sampled_value"] = [
+        {"phase": f"L{i}", "context": "Sample.Clock", "unit": "Wh", "value": str(value)}
+        for i, value in enumerate((33000, 34003, 33005 if catch_up else 33001), 1)
+    ]
+    cp.on_meter_values(1, [group], transaction_id=tx)
+    if catch_up:
+        assert 1 in cp._tx_indeterminate
+        follow = _reading(58, 100008, unit="Wh")
+    else:
+        follow = _reading(57, 250, unit="Wh")
+    cp.on_meter_values(1, [follow], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
+        0.004 if catch_up else 0
+    )
