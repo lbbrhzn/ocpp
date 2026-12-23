@@ -1983,7 +1983,6 @@ class ChargePoint(cp):
         if (
             sample.phase is not None
             or sample.context not in (None, ReadingContext.sample_periodic.value)
-            or sample.unit not in (None, "Wh", "kWh")
             or location not in ("Outlet", "Inlet", "Body", "Cable", "EV")
             or raw.get("format", "Raw") != "Raw"
         ):
@@ -1992,7 +1991,7 @@ class ChargePoint(cp):
         if kwh is None:
             readings.pop(index)
             return _Selection.DISCARDED
-        if stamp is None:
+        if stamp is None or sample.unit not in (None, "Wh", "kWh"):
             return _Selection.OTHER
         previous = registers.get(location)
         if previous is not None and previous.transaction_id == transaction_id:
@@ -2222,12 +2221,15 @@ class ChargePoint(cp):
                 selection = self._select_register(
                     registers, transaction_id, bucket, measurands, stamp
                 )
+                # Buckets without a usable instant only belong together when
+                # their timestamps are identical.
+                moment = stamp or str(bucket.get("timestamp"))
                 if selection is _Selection.ACCEPTED:
                     accepted = True
                 elif selection is _Selection.DISCARDED:
-                    discarded.add(stamp)
+                    discarded.add(moment)
                 elif measurands:
-                    activity.add(stamp)
+                    activity.add(moment)
             meter_values.append(measurands)
 
         # A charger may split one sample across several buckets in either
