@@ -298,7 +298,10 @@ async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
     assert 1 not in cp._tx_indeterminate
 
 
-@pytest.mark.parametrize("value", ["", "   ", "invalid", "_101"])
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", "invalid", "_101", "101000\u001c", "1e-1999999999999999997", "1e-322"],
+)
 @pytest.mark.parametrize("second", [2, 30])
 async def test_invalid_periodic_total_is_not_zero(hass, value, second):
     """Invalid totals must not reset energy, change meter mode or block a retry."""
@@ -306,7 +309,7 @@ async def test_invalid_periodic_total_is_not_zero(hass, value, second):
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "tag", 2437540).transaction_id
     cp.on_meter_values(1, [_reading(13, 2437.55)], transaction_id=tx)
-    invalid = _reading(second, value)
+    invalid = _reading(second, value, unit="Wh")
     invalid["sampled_value"].insert(
         0, {"measurand": "Voltage", "unit": "V", "value": "231"}
     )

@@ -1940,6 +1940,29 @@ class ChargePoint(cp):
             return None
         return stamp, (match[1] or "")[6:].rstrip("0")
 
+    def _periodic_kwh(self, value, sample):
+        """Keep exact register order only for totals the sensor can represent."""
+        # The generic parser falls back to zero for malformed input. Limit
+        # wire values to decimal notation understood by both float and Decimal.
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+            value.strip(" \t\r\n"),
+        ):
+            return None
+        measured = self.get_energy_kwh(sample)
+        if not math.isfinite(measured * 1000):
+            return None
+        try:
+            kwh = Decimal(value)
+            if not kwh.is_finite() or kwh < 0 or (kwh and measured == 0):
+                return None
+            if sample.unit != "kWh" and kwh:
+                sign, digits, exponent = kwh.as_tuple()
+                kwh = Decimal((sign, digits, int(exponent) - 3))
+            return kwh
+        except InvalidOperation:
+            return None
+
     def _select_register(
         self, registers, transaction_id, bucket, readings, stamp
     ) -> _Selection:
@@ -1965,28 +1988,12 @@ class ChargePoint(cp):
             or raw.get("format", "Raw") != "Raw"
         ):
             return _Selection.OTHER
-        # The generic parser substitutes zero for invalid input. Check the
-        # wire value before it can switch meter mode or confirm activity.
-        # Decimal accepts misplaced underscores that float rejects.
-        wire = str(raw.get(om.value))
-        try:
-            kwh = Decimal(wire) if "_" not in wire else None
-        except InvalidOperation:
-            kwh = None
-        if (
-            kwh is None
-            or not kwh.is_finite()
-            or kwh < 0
-            or not math.isfinite(self.get_energy_kwh(sample) * 1000)
-        ):
+        kwh = self._periodic_kwh(raw.get(om.value), sample)
+        if kwh is None:
             readings.pop(index)
             return _Selection.DISCARDED
         if stamp is None:
             return _Selection.OTHER
-        # Preserve exact agreement between duplicate readings in Wh and kWh.
-        if sample.unit != "kWh":
-            sign, digits, exponent = kwh.as_tuple()
-            kwh = Decimal((sign, digits, int(exponent) - 3))
         previous = registers.get(location)
         if previous is not None and previous.transaction_id == transaction_id:
             if stamp < previous.stamp:
