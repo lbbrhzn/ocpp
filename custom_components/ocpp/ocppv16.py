@@ -1180,12 +1180,7 @@ class ChargePoint(cp):
         ]
         if not legs:
             return samples
-        known = self._multiphase_locations.setdefault(port, set())
-        known.update(
-            s.get(om.location, "Outlet")
-            for s in legs
-            if s[om.phase] in ("L2", "L3", "L2-N", "L3-N")
-        )
+        known = self._multiphase_locations.get(port, set())
         if self._complete_phases(legs):
             return samples
         excluded = set()
@@ -3638,10 +3633,11 @@ class ChargePoint(cp):
         latest = self._last_register.get(connector_id)
         has_activity = False
         phases = {}
-        if track_register:
+        port = connector_id or (1 if self.num_connectors == 1 else 0)
+        if track_register or not transaction_id:
             # Look ahead for split phases, but never let Inlet or an earlier
             # transaction's sensor attributes classify the current Outlet.
-            multiphase = self._multiphase_locations.setdefault(connector_id, set())
+            multiphase = self._multiphase_locations.setdefault(port, set())
             locations = {
                 sample.get(om.location, "Outlet")
                 for bucket in meter_value
@@ -3653,7 +3649,7 @@ class ChargePoint(cp):
                 and self._phase_value(sample) is not None
             }
             multiphase.update(locations)
-            if self._pending_totals is not None:
+            if track_register and self._pending_totals is not None:
                 # A connector can first report while the trigger is pending.
                 if connector_id not in self._boot_registers:
                     self._boot_registers[connector_id] = self._new_boot_meter(
@@ -3669,7 +3665,6 @@ class ChargePoint(cp):
             if track_register:
                 secondary = self._periodic_phase_totals(samples)
             samples = self._select_clock_location(samples, latest)
-            port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
                     self.process_measurands(
