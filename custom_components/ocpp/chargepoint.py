@@ -1871,7 +1871,12 @@ class ChargePoint(cp):
             if phases.keys() in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}) or (
                 phases.keys() in ({"L1"}, {"L1-N"})
                 and location not in multiphase
-                and all(item.phase in ("L1", "L1-N") for item in phased)
+                and all(
+                    item.phase in ("L1", "L1-N")
+                    for item in phased
+                    if self._ocpp_version == "1.6"
+                    or (item.location or "Outlet") == location
+                )
             ):
                 remaining.append(
                     MeasurandValue(

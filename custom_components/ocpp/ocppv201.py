@@ -1766,21 +1766,9 @@ class ChargePoint(cp):
                 self._meter_location[global_idx] = initial.location or "Outlet"
                 start.value = cp.get_energy_kwh(initial)
                 start.unit = HA_ENERGY_UNIT
-                if initial.context != ReadingContextEnumType.sample_clock.value:
-                    stamp = meter_values[origin].get("timestamp")
-                    if isinstance(stamp, str):
-                        self._meter_origin[global_idx] = stamp
-                    self._filter_clock_history(
-                        converted_values,
-                        meter_values,
-                        global_idx,
-                        locations,
-                        new_baseline,
-                    )
-        elif not new_baseline and global_idx in self._meter_origin:
-            self._filter_clock_history(
-                converted_values, meter_values, global_idx, locations, new_baseline
-            )
+                stamp = meter_values[origin].get("timestamp")
+                if isinstance(stamp, str):
+                    self._meter_origin[global_idx] = stamp
 
         # Meter values from another location cannot share this baseline.
         if location := self._meter_location.get(global_idx):
@@ -1792,6 +1780,11 @@ class ChargePoint(cp):
                     != MeasurandEnumType.energy_active_import_register.value
                     or (item.location or "Outlet") == location
                 ]
+
+            if new_baseline or global_idx in self._meter_origin:
+                self._filter_clock_history(
+                    converted_values, meter_values, global_idx, locations, new_baseline
+                )
 
         # Session detection belongs to the current transaction on this connector.
         self.process_measurands(

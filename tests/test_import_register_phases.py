@@ -731,3 +731,36 @@ async def test_empty_scalar_with_valid_phases(hass):
     _report(cp, [_sample("")] + _phases(35000))
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
+
+
+@pytest.mark.parametrize("case", ["aligned", "foreign", "mixed", "reverse"])
+async def test_v201_location_and_clock_scope(hass, case):
+    """Use only the selected meter's clock and phase evidence."""
+    cp = _mk_cp201(hass)
+    first = [
+        {
+            "value": 100000,
+            "context": "Sample.Clock" if case == "aligned" else "Transaction.Begin",
+        }
+    ]
+    if case in ("mixed", "reverse"):
+        first = [{"value": 100000, "phase": "L1"}] + [
+            dict(s, location="Inlet") for s in _phases(40000)
+        ]
+        if case == "reverse":
+            first.reverse()
+    cp._set_meter_values("Started", [_timed(30, first)], 1, 1)
+    if case in ("aligned", "foreign"):
+        clocks = [{"value": 99000, "context": "Sample.Clock"}]
+        if case == "foreign":
+            clocks.append(
+                {"value": 120000, "context": "Sample.Clock", "location": "Inlet"}
+            )
+        cp._set_meter_values(
+            "Updated", [_timed(30 if case == "foreign" else 10, clocks)], 1, 1
+        )
+    cp._set_meter_values("Updated", [_timed(40, [{"value": 101000}])], 1, 1)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+    assert cp._metrics[(1, REGISTER)].value == 101
