@@ -3193,7 +3193,8 @@ class ChargePoint(cp):
                         for s in samples
                         if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
                     )
-                    phases.update(clock_values)
+                    # A separate clock group owns only its own meter details.
+                    phases = clock_values
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
                 if (
