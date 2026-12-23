@@ -16,6 +16,7 @@ connector's own samples during a transaction. Two faults followed:
 
 from datetime import datetime, UTC
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
@@ -380,14 +381,11 @@ async def test_late_closing_values_leave_the_running_session_its_meter_start(
 
 
 @pytest.mark.parametrize("ha_tx", ["4242", "4241"])
+@pytest.mark.parametrize("stop_first", [False, True])
 async def test_a_stop_after_a_restart_uses_the_persisted_meter_start(
-    hass, hass_storage, frozen_time, ha_tx
+    hass, hass_storage, frozen_time, ha_tx, stop_first
 ):
-    """A stop can be the first message to name the session after a restart.
-
-    The untagged sample before it takes its transaction from Home Assistant,
-    whose sensors can also be a session behind if it did not shut down cleanly.
-    """
+    """The queued stop may precede the sample that restores HA's transaction."""
     entry = _mk_entry(hass)
     _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
     hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
@@ -395,10 +393,16 @@ async def test_a_stop_after_a_restart_uses_the_persisted_meter_start(
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
 
-    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    if not stop_first:
+        cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
     cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    if stop_first:
+        for status in ("Finishing", "Available"):
+            cp.on_status_notification(1, "NoError", status)
+        cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
     await hass.async_block_till_done()
 
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
     assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
     assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
 
@@ -535,3 +539,161 @@ async def test_an_unusable_meter_start_is_not_persisted(hass, frozen_time, value
         "tx_id": tx,
         "started_at": NOW,
     }
+
+
+async def test_queued_stop_survives_without_meter_start_and_cannot_end_next_session(
+    hass, hass_storage, frozen_time
+):
+    """A legacy store identifies the session without a confirmed energy baseline."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    key = _store_key(entry)
+    del hass_storage[key]["data"]["connectors"]["1"]["meter_start"]
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+
+    stop = (NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_stop_transaction(*stop)
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert cp._metrics[(1, csess.session_energy)].value is None
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"]["connectors"] == {}
+
+    new = cp.on_start_transaction(1, "tag", NOW_WH).transaction_id
+    cp.on_stop_transaction(*stop)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.transaction_id)].value == new
+    assert cp._active_tx[1] == new
+
+
+async def test_queued_stop_does_not_hide_newer_ha_session(
+    hass, hass_storage, frozen_time
+):
+    """A stale store cannot override a newer session awaiting HA restoration."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4241, 100.0)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(150000, "2026-12-21T17:00:00Z", 4241)
+    cp.on_meter_values(**_meter_values(0, value="205000"))
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.transaction_id)].value == 4242
+    assert cp._metrics[(1, csess.meter_start)].value == 200.0
+
+
+@pytest.mark.parametrize("ha_tx", ["unavailable", "0", "invalid"])
+async def test_queued_stop_without_usable_ha_id(hass, hass_storage, frozen_time, ha_tx):
+    """The persisted session alone can identify the stop, but only once."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_transaction_id", ha_tx)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_stop_transaction(NOW_WH + 1000, "2026-12-21T17:00:01Z", 4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
+
+
+async def test_early_stop_does_not_guess_before_connector_discovery(
+    hass, hass_storage, frozen_time
+):
+    """The default connector count cannot disambiguate duplicate saved IDs."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    records = hass_storage[_store_key(entry)]["data"]["connectors"]
+    records["2"] = dict(records["1"])
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.transaction_id)].value is None
+    assert cp._metrics[(1, csess.session_energy)].value is None
+
+
+@pytest.mark.parametrize("voltage_first", [False, True])
+async def test_old_sample_between_queued_stops_cannot_reopen_session(
+    hass, hass_storage, frozen_time, voltage_first
+):
+    """Late telemetry cannot undo a confirmed stop or replay the end hook."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+    cp.session_controller = Mock()
+
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_meter_values(**_meter_values(4241, value=str(START_WH - 1000)))
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    cp.on_stop_transaction(NOW_WH + 1000, "2026-12-21T17:00:01Z", 4242)
+    await hass.async_block_till_done()
+    cp.session_controller.on_transaction_end.assert_called_once_with(1, 4242)
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(3.901)
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+
+    if voltage_first:
+        first = _meter_values(4243, value="230")
+        first["meter_value"][0]["sampled_value"][0].update(
+            measurand="Voltage", unit="V"
+        )
+        cp.on_meter_values(**first)
+        assert cs.get_metric("ok", csess.session_energy) == 0
+    cp.on_meter_values(**_meter_values(4243, value=str(NOW_WH + 2000)))
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.transaction_id) == 4243
+    assert cs.get_metric("ok", csess.meter_start) == (NOW_WH + 2000) / 1000
+    assert cs.get_metric("ok", csess.session_energy) == 0
+    cp.on_meter_values(**_meter_values(4243, value=str(NOW_WH + 3000)))
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(1.0)
+
+
+async def test_relative_successor_keeps_the_lifetime_register(
+    hass, hass_storage, frozen_time
+):
+    """A low first reading after recovery can already be session energy."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_meter_values(**_meter_values(0, value="4077447"))
+    cp.on_meter_values(**_meter_values(4243, value="113"))
+    await hass.async_block_till_done()
+    cs = _central(hass, cp)
+    assert cs.get_metric("ok", "Energy.Active.Import.Register") == 4077.447
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(0.113)
+    cp.on_meter_values(**_meter_values(4243, value="213"))
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(0.213)
+    assert cs.get_metric("ok", "Energy.Active.Import.Register") == 4077.447
+
+
+async def test_station_reading_ahead_of_adopted_session(
+    hass, hass_storage, frozen_time
+):
+    """A more recent station total cannot classify delayed cumulative samples."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    for tx, second, reading in [
+        (0, 3, 2965000),
+        (4243, 1, 2964000),
+        (4243, 4, 2965000),
+    ]:
+        sample = _meter_values(tx, value=str(reading))
+        sample["meter_value"][0]["timestamp"] = f"2026-12-21T17:00:0{second}Z"
+        cp.on_meter_values(**sample)
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.meter_start) == 2964
+    assert cs.get_metric("ok", csess.session_energy) == 1

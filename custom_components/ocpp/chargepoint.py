@@ -1709,6 +1709,8 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]],
         is_transaction: bool,
         connector_id: int = 0,
+        *,
+        previous_start_kwh: float | None = None,
     ):
         """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
 
@@ -1859,22 +1861,30 @@ class ChargePoint(cp):
                         and not self._charger_reports_session_energy
                     ):
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
+                        # Only use a confirmed previous start to detect relative
+                        # readings. A station sample may be ahead of queued data.
+                        # The successor still establishes its own baseline below.
+                        reference, reference_unit = ms_metric.value, ms_metric.unit
+                        if reference is None and previous_start_kwh is not None:
+                            reference, reference_unit = (
+                                previous_start_kwh,
+                                HA_ENERGY_UNIT,
+                            )
                         if (
-                            ms_metric.value is not None
-                            and ms_metric.unit == unit
-                            and value
-                            < ms_metric.value - SESSION_ENERGY_DETECT_TOLERANCE
+                            reference is not None
+                            and reference_unit == unit
+                            and value < reference - SESSION_ENERGY_DETECT_TOLERANCE
                         ):
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
-                                "%s %s is below meter_start %s %s. Treating this "
+                                "%s %s is below the reference %s %s. Treating this "
                                 "charger as reporting session energy directly.",
                                 csess.session_energy,
                                 target_cid,
                                 value,
                                 unit,
-                                ms_metric.value,
-                                ms_metric.unit,
+                                reference,
+                                reference_unit,
                             )
                             self._charger_reports_session_energy = True
 

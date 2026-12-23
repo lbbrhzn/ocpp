@@ -22,6 +22,13 @@ OCPP integration can automatically detect supported measurands. However, some ch
 
 For chargers with multiple connectors (outlets), the OCPP integration will create one device per connector, named `charger Connector 1`, `charger Connector 2` etc. All measurands and other entities (buttons, numbers, switches, diagnostics sensors) that are connector-specific per the OCPP standard will be found on these devices. Maximum Current is station-wide: every charger has one slider on the charger device, with default entity id `number.<cpid>_maximum_current`, regardless of its connector count. Session Current Limit is per connector: one on the charger device for a single-connector charger, one on each connector device otherwise. See the Maximum Current upgrade notes in the [charge automation guide](Charge_automation) for changes to existing entities and charger compatibility.
 
+### Sessions ending while Home Assistant is offline
+
+On a single-connector OCPP 1.6 charger, a queued `StopTransaction` can arrive
+before the first meter reading after a restart. Home Assistant can close the
+matching saved transaction immediately. It can calculate the final session
+energy from the stop reading if it saved the starting meter reading.
+
 ## Removing a charge point
 
 If you decommission a charger — or it was added by mistake — you can remove its device from Home Assistant: **Settings → Devices**, select the charger's device, open the menu (⋮) and choose **Delete**.
