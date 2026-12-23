@@ -167,8 +167,8 @@ class _Register(NamedTuple):
     """Keep the original reading at the time boundary through clock rollback."""
 
     stamp: tuple[datetime, str] | None
-    original: Decimal
-    highest: Decimal
+    original: Decimal | None
+    highest: Decimal | None
     location: str
     evidence_stamp: tuple[datetime, str] | None = None
     rejected: tuple[tuple[datetime, str], ...] = ()
@@ -1397,16 +1397,17 @@ class ChargePoint(cp):
                     {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)},
                 )
 
-        # Retain the inlet timestamp as activity evidence even when the
-        # complete aligned outlet group owns the energy sensors.
+        # Keep a secondary periodic reading for replay detection even if
+        # the aligned outlet group owns the energy sensors.
         locations = {
             s.get(om.location, "Outlet")
             for s in samples
-            if isinstance(s.get(om.location, "Outlet"), str)
+            if s.get(om.location, "Outlet")
+            in ("Outlet", "Inlet", "EV", "Body", "Cable")
             and cls._periodic_total(s) is not None
         }
         if (
-            "Inlet" in locations
+            locations
             and "Outlet" not in locations
             and cls._complete_phases(
                 [
@@ -1421,7 +1422,7 @@ class ChargePoint(cp):
                 s
                 for s in samples
                 if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-                or s.get(om.location, "Outlet") != "Inlet"
+                or s.get(om.location, "Outlet") == "Outlet"
                 or s.get(om.context, "Sample.Periodic") != "Sample.Periodic"
             ]
             return True
@@ -1506,7 +1507,7 @@ class ChargePoint(cp):
                     clock_phases[detail[om.phase]] = value
         return samples, clock_phases, mixed_details, location
 
-    def _observe_boot_meter(self, meter, samples, timestamp, port, inlet):
+    def _observe_boot_meter(self, meter, samples, timestamp, port, secondary):
         """Track an alternative first reading until the boot trigger settles."""
         # Only decoded measurements can establish activity on a new clock.
         samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
@@ -1554,7 +1555,7 @@ class ChargePoint(cp):
                 ]
         periodic_phases = {}
         selected, meter.register, live, _ = self._ordered_registers(
-            samples, timestamp, prior, periodic_phases, meter.multiphase, inlet
+            samples, timestamp, prior, periodic_phases, meter.multiphase, secondary
         )
         if meter.register and (periodic_phases or meter.register != prior):
             if meter.replay_phase_location != meter.register.location:
@@ -2809,7 +2810,7 @@ class ChargePoint(cp):
         return stamp, fraction[1][6:].rstrip("0") if fraction else ""
 
     def _ordered_registers(
-        self, samples, timestamp, latest, phases, multiphase, inlet=False
+        self, samples, timestamp, latest, phases, multiphase, secondary=False
     ):
         """Select comparable registers independently of whether time is known."""
         stamp = self._register_time(timestamp)
@@ -2876,6 +2877,7 @@ class ChargePoint(cp):
         if (
             not totals
             and len(phase_samples) == 1
+            and latest.highest is not None
             and (fresh or latest.single_phase)
             and isinstance(latest.location, str)
             and latest.location not in multiphase
@@ -2920,10 +2922,14 @@ class ChargePoint(cp):
             current = current._replace(single_phase=True)
         if current and latest and current.location != latest.location:
             phases.clear()
-        if (
+        if new_time and secondary and current is None:
+            # The outlet owns the clock sum, but has no periodic value
+            # yet. Keep only the activity boundary from the other meter.
+            current = _Register(None, None, None, "Outlet", evidence_stamp=stamp)
+        elif (
             current
             and new_time
-            and (inlet or any(place == "Inlet" for place, _ in totals))
+            and (secondary or any(place == "Inlet" for place, _ in totals))
         ):
             current = current._replace(evidence_stamp=stamp)
         mixed = False
@@ -2969,7 +2975,11 @@ class ChargePoint(cp):
                 return self._without_registers(samples), latest, False
             # After a clock rollback the old timeline can overtake our last
             # timestamp. Wait for a comparable total before trusting telemetry.
-            recovering = latest and latest.highest > latest.original
+            recovering = (
+                latest
+                and latest.highest is not None
+                and latest.highest > latest.original
+            )
             return samples, latest, bool(samples) and not recovering
         location = latest.location if latest else totals[0][0]
         if any(place == "Outlet" for place, _ in totals):
@@ -2982,7 +2992,7 @@ class ChargePoint(cp):
             inlet = stamp is not None and any(p == "Inlet" for p, _ in totals)
             return other, latest, fresh and (inlet or bool(other))
         selected = self._without_registers(samples, location)
-        if latest and latest.location == location:
+        if latest and latest.location == location and latest.highest is not None:
             if stamp is None:
                 if highest <= latest.highest:
                     return self._without_registers(samples), latest, False
@@ -3294,7 +3304,7 @@ class ChargePoint(cp):
                 learn_topology=track_register or not transaction_id,
             )
             if track_register:
-                inlet = self._periodic_phase_totals(samples)
+                secondary = self._periodic_phase_totals(samples)
                 samples = self._select_clock_location(samples, latest)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
@@ -3313,11 +3323,16 @@ class ChargePoint(cp):
                         processed = True
                         meter_values = []
                     self._observe_boot_meter(
-                        meter, samples, bucket.get("timestamp"), connector_id, inlet
+                        meter, samples, bucket.get("timestamp"), connector_id, secondary
                     )
                 previous = latest
                 samples, latest, activity, mixed = self._ordered_registers(
-                    samples, bucket.get("timestamp"), latest, phases, multiphase, inlet
+                    samples,
+                    bucket.get("timestamp"),
+                    latest,
+                    phases,
+                    multiphase,
+                    secondary,
                 )
                 if previous and latest and previous.location != latest.location:
                     # Finish the inlet groups before detecting how the outlet
