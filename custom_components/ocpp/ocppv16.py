@@ -183,6 +183,7 @@ class _Register(NamedTuple):
         )
 
     rejected_until: tuple[datetime, str] | None = None
+    clock_resolved: bool = False
 
 
 @dataclass
@@ -3204,6 +3205,7 @@ class ChargePoint(cp):
         return latest._replace(
             stamp=stamp or latest.stamp,
             original=latest.original if recovering else total,
+            clock_resolved=recovering,
             highest=total,
             phase_boundary=False,
             single_phase=False,
@@ -3265,6 +3267,18 @@ class ChargePoint(cp):
                 and latest.highest is not None
                 and latest.highest > latest.original
             )
+            if recovering and latest.clock_resolved:
+                # A queued clock reading must not switch a cumulative session
+                # back to direct reporting before periodic readings catch up.
+                samples = self._without_registers(samples, latest.location)
+                normalized, _, _, _ = self._clock_evidence(samples)
+                reading, _ = self._boot_energy_evidence(normalized)
+                if (
+                    reading
+                    and reading.context == "Sample.Clock"
+                    and reading.value < float(latest.highest)
+                ):
+                    return self._without_registers(samples), latest, False
             return samples, latest, bool(samples) and not recovering
         location = latest.location if latest else totals[0][0]
         if mixed_start or any(place == "Outlet" for place, _ in totals):

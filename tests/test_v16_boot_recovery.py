@@ -1307,7 +1307,8 @@ async def test_mixed_clock_resolution_after_out_of_order_delta(hass, phased, rol
     assert 1 not in cp._tx_indeterminate
 
 
-async def test_mixed_clock_keeps_rollback_guard(hass):
+@pytest.mark.parametrize("context", ["Sample.Periodic", "Sample.Clock"])
+async def test_mixed_clock_keeps_rollback_guard(hass, context):
     """Only periodic catch-up can release the stop after a clock rollback."""
     cp, tx = await _station(hass)
     cp.on_meter_values(1, [_mixed_reading(56), _reading(54, 0.3)], transaction_id=tx)
@@ -1315,7 +1316,7 @@ async def test_mixed_clock_keeps_rollback_guard(hass):
     cp.on_meter_values(
         1, [_reading(57, 105, context="Sample.Clock")], transaction_id=tx
     )
-    cp.on_meter_values(1, [_reading(58, 0.25)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(58, 0.25, context=context)], transaction_id=tx)
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 5
     cp.on_meter_values(1, [_reading(59, 106)], transaction_id=tx)
