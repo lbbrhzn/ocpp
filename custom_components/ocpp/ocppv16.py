@@ -1697,7 +1697,7 @@ class ChargePoint(cp):
             meter.mixed_start
             and reading.context in ("Sample.Periodic", "Sample.Clock")
             and start is not None
-            and reading.value >= start
+            and self._reaches_meter_start(reading.value, start)
         ):
             if reading.context == "Sample.Clock":
                 meter.register = self._clock_register(
@@ -3169,6 +3169,13 @@ class ChargePoint(cp):
                         phases[sample[om.phase]] = value
         return selected, current, activity, phase_owner
 
+    @staticmethod
+    def _reaches_meter_start(value, start):
+        """Allow rounding from converting and adding three phase readings."""
+        return value >= start or math.isclose(
+            value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
+        )
+
     def _clock_register(self, latest, timestamp, value):
         """Compare subsequent single phases against the resolved Outlet total."""
         total = Decimal(str(value))
@@ -3210,7 +3217,7 @@ class ChargePoint(cp):
         ):
             return
         if mixed:
-            if reading.value < start:
+            if not self._reaches_meter_start(reading.value, start):
                 return
             if pending:
                 self.process_measurands(pending, True, port)
@@ -3646,8 +3653,10 @@ class ChargePoint(cp):
                     if values:
                         samples = normalized
                         multiphase.add(owner)
-                        # Ordered details already include any later periodic legs.
-                        phases = {**values, **phases}
+                        # An interleaved periodic leg has already been applied
+                        # in sample order. Otherwise replace older bucket details.
+                        if phase_owner != owner:
+                            phases.update(values)
                         clock_location = owner
                 if activity or mixed:
                     resolved = self._check_mixed_start(
