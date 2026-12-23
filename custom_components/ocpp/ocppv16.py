@@ -2109,7 +2109,18 @@ class ChargePoint(cp):
                 )
             meter_values.append(measurands)
 
-        self.process_measurands(meter_values, transaction_matches, connector_id)
+        # Values tagged with any transaction id, or sent while one runs on
+        # their connector, may carry session energy even when they are not
+        # this transaction's. Connector 0, the main meter, has no transaction of
+        # its own and is in a session while any connector is.
+        if connector_id > 0:
+            running = bool(self._active_tx.get(connector_id, 0))
+        else:
+            running = any(tx for tx in self._active_tx.values())
+        in_session = transaction_matches or bool(transaction_id) or running
+        self.process_measurands(
+            meter_values, transaction_matches, connector_id, in_session=in_session
+        )
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
