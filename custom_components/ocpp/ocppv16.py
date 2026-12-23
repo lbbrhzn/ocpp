@@ -3633,8 +3633,19 @@ class ChargePoint(cp):
                         meter_values = []
                     self._clear_register_phases(connector_id)
                     self._reset_energy_mode(connector_id)
-                if activity:
-                    has_activity = True
+                has_activity |= activity
+                # A clock total can settle the reporting mode during rollback
+                # without proving that an uncertain transaction is still live.
+                mixed = connector_id in self._mixed_start
+                if mixed:
+                    outlet = self._without_registers(samples, "Outlet")
+                    normalized, values, _, owner = self._clock_evidence(outlet)
+                    if values:
+                        samples = normalized
+                        multiphase.add(owner)
+                        phases.update(values)
+                        clock_location = owner
+                if activity or mixed:
                     resolved = self._check_mixed_start(
                         connector_id, raw_group, samples, meter_values
                     )
