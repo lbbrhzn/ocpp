@@ -267,3 +267,19 @@ async def test_fractional_clock_order(hass):
     earlier["timestamp"] = "2026-12-19T17:04:01.12345619Z"
     cp.on_meter_values(1, [later, earlier], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
+    """A real advance is independent evidence even beside an older reading."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_start_transaction(2, "b", 200000)
+    cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
+    assert 1 in cp._tx_indeterminate
+    reports = [_reading(40, 102), _reading(40, 106)]
+    cp.on_meter_values(1, reports[::-1] if reverse else reports, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+    assert 1 not in cp._tx_indeterminate
