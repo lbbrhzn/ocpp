@@ -2925,19 +2925,31 @@ class ChargePoint(cp):
         phase_detail = None
         if latest is None or latest.location != "Outlet":
             energy = self._initial_imports(samples)
-            if len(energy) == 1 and energy[0].get(om.phase) in ("L1", "L1-N"):
+            if len(energy) == 1 and energy[0].get(om.phase) in (
+                "L1",
+                "L1-N",
+                "L2",
+                "L2-N",
+                "L3",
+                "L3-N",
+            ):
                 leg = energy[0]
                 scalar = {**leg, om.phase: None}
                 value = self._periodic_total(scalar)
                 if (
                     value is not None
+                    and leg[om.phase] in ("L1", "L1-N")
                     and (latest is None or leg.get(om.location, "Outlet") == "Outlet")
                     and leg.get(om.location, "Outlet") not in multiphase
                 ):
                     samples[samples.index(leg)] = scalar
                     phase_detail = (leg[om.phase], float(value))
                     promoted = True
-                elif latest is None and leg.get(om.location, "Outlet") in multiphase:
+                elif (
+                    latest is None
+                    and leg.get(om.location, "Outlet") in multiphase
+                    and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                ):
                     # Do not let the generic single-phase fallback promote a
                     # leg after another phase has already identified this meter.
                     samples.remove(leg)
