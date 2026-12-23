@@ -1360,12 +1360,13 @@ class ChargePoint(cp):
             return None
         return phases
 
-    def _raw_import_samples(self, samples, port, *, learn_topology):
+    def _raw_import_samples(self, samples, port, *, learn_topology, single_bucket):
         """Keep phase labels as topology evidence, never decode signed values."""
         # Preserve zero initialization only for a lone scalar before any
         # reading. Otherwise it could outrank phases or change session mode.
         initializing = (
-            len(samples) == 1
+            single_bucket
+            and len(samples) == 1
             and self._session_meter_start(port) is None
             and self._metrics[(port, DEFAULT_MEASURAND)].value is None
         )
@@ -3419,6 +3420,7 @@ class ChargePoint(cp):
                 bucket.get(om.sampled_value.name, []),
                 port,
                 learn_topology=transaction_matches or not transaction_id,
+                single_bucket=len(meter_value) == 1,
             )
             if track_register:
                 # Compare charger timestamps only. The HA session timer uses

@@ -779,3 +779,19 @@ async def test_bad_clock_after_established_register(hass, bad):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 102
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+async def test_bad_clock_in_recovery_batch(hass, position):
+    """Only valid readings establish the baseline in a recovery batch."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    samples = [_sample(101), _sample(102)]
+    samples.insert(position, _sample("garbage", context="Sample.Clock"))
+    cp.on_meter_values(
+        1, [_timed(i, [s]) for i, s in enumerate(samples, 1)], transaction_id=3
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.meter_start)].value == 101
+    assert cp._metrics[(1, REGISTER)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 1
