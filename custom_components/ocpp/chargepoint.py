@@ -1937,7 +1937,9 @@ class ChargePoint(cp):
                 multiphase=self._multiphase_locations.setdefault(port, set()),
             )
             best_eair_idx = self._best_energy_index(bucket)
-            if details:
+            # A non-transaction total can still be rejected by the meter
+            # guard. Publish its phase details together with that total.
+            if details and (is_transaction or best_eair_idx is None):
                 if best_eair_idx is not None:
                     chosen = bucket[best_eair_idx]
                     key = (
@@ -2061,10 +2063,11 @@ class ChargePoint(cp):
 
                     if not skip_eair:
                         attributes = {om.context: context}
-                        if is_eair:
-                            attributes.update(
-                                details.get((location or "Outlet", context), {})
-                            )
+                        if is_eair and (
+                            phases := details.get((location or "Outlet", context))
+                        ):
+                            attributes.update(phases)
+                            attributes[om.unit] = HA_ENERGY_UNIT
                         if location is not None:
                             attributes[om.location] = location
                         self._write_metric(

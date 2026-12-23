@@ -903,3 +903,21 @@ async def test_start_floor_survives_interleaved_readings(hass, clock):
     assert metric.extra_attr["location"] == ("Outlet" if clock else "Inlet")
     assert metric.unit == "kWh"
     await hass.async_block_till_done()
+
+
+async def test_rejected_outlet_cannot_publish_its_phases(hass):
+    """An Inlet total must keep its own details when a low Outlet is rejected."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120)])
+    tx = cp.on_start_transaction(1, "A", 120000).transaction_id
+    _report(cp, [_sample(125, location="Inlet")], tx)
+    metric = cp._metrics[(1, REGISTER)]
+    previous = dict(metric.extra_attr)
+    _report(cp, _phases(1000))
+    assert metric.value == 125
+    assert metric.extra_attr == previous
+    _report(cp, _phases(42000))
+    assert metric.value == 126
+    assert metric.extra_attr["L1"] == 42
+    await hass.async_block_till_done()
