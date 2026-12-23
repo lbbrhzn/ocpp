@@ -13,7 +13,8 @@ REGISTER = "Energy.Active.Import.Register"
 
 
 @pytest.mark.parametrize("timeout", [False, True])
-async def test_closed_meter(hass, timeout):
+@pytest.mark.parametrize("successor", [False, True])
+async def test_closed_meter(hass, timeout, successor):
     """A later stop must not discard a complete mixed clock reading."""
     cp, tx = await _station(hass)
 
@@ -26,6 +27,13 @@ async def test_closed_meter(hass, timeout):
         ] + _reading(57, 36, phase="L2")["sampled_value"]
         cp.on_meter_values(1, [bucket], transaction_id=tx)
         cp.on_stop_transaction(105000, "2026-12-19T17:04:58Z", tx)
+        if successor:
+            nxt = cp.on_start_transaction(1, "C", 105000).transaction_id
+            cp.on_meter_values(
+                1,
+                [_reading(59, 230, measurand="Voltage", unit="V")],
+                transaction_id=nxt,
+            )
 
     if timeout:
 
@@ -175,3 +183,40 @@ def test_invalid_phase_location():
     ]
     ChargePoint._periodic_phase_totals(samples)
     assert len(samples) == 3
+
+
+async def test_rollback_phase_details(hass):
+    """Accepted energy advances update the corresponding phase attributes."""
+    cp, tx = await _station(hass)
+    for second, value in [(56, 35), (3, 36)]:
+        bucket = _reading(second, 0)
+        bucket["sampled_value"] = [
+            {"phase": p, "unit": "kWh", "value": str(value)} for p in ("L1", "L2", "L3")
+        ]
+        cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    register = cp._metrics[(1, REGISTER)]
+    assert register.value == 108
+    assert [register.extra_attr[p] for p in ("L1", "L2", "L3")] == [36, 36, 36]
+
+
+async def test_first_mixed_clock(hass):
+    """A later periodic leg is a detail, not part of the clock sum."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    bucket = _reading(57, 0)
+    bucket["sampled_value"] = [
+        {
+            "phase": p,
+            "unit": "kWh",
+            "value": "35",
+            "context": "Sample.Clock",
+            "measurand": REGISTER,
+        }
+        for p in ("L1", "L2", "L3")
+    ] + _reading(57, 36, phase="L2", measurand=REGISTER)["sampled_value"]
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, REGISTER)].extra_attr["L2"] == 36

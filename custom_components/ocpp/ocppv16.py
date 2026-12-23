@@ -232,7 +232,9 @@ class ChargePoint(cp):
             charger,
         )
         self._last_register: dict[int, _Register] = {}
-        self._pending_totals: dict[int, tuple[float, str | None, dict]] | None = None
+        self._pending_totals: (
+            dict[int, tuple[_BootMeter, float, str | None, dict]] | None
+        ) = None
         self._boot_registers: dict[int, _BootMeter] = {}
         self._boot_lock = asyncio.Lock()
         self._boot_report_deadline = 0.0
@@ -981,9 +983,10 @@ class ChargePoint(cp):
         meter = self._boot_registers.pop(port, None)
         if meter and self._pending_totals and port in self._pending_totals:
             # The lifetime write outlives the transaction that supplied it.
-            _, _, attributes = self._pending_totals[port]
-            location = attributes.get(om.location) or "Outlet"
-            attributes.update(meter.deferred_phases.get(location, {}))
+            owner, _, _, attributes = self._pending_totals[port]
+            if owner is meter:
+                location = attributes.get(om.location) or "Outlet"
+                attributes.update(meter.deferred_phases.get(location, {}))
         if meter and meter.direct:
             self._boot_direct = self._charger_reports_session_energy or any(
                 other.direct for other in self._boot_registers.values()
@@ -1061,6 +1064,7 @@ class ChargePoint(cp):
                 # The lifetime sensor outlives StopTransaction. Keep one write
                 # per port and leave phase updates on the live metric.
                 pending[port] = (
+                    meter,
                     value,
                     unit,
                     {
@@ -1103,13 +1107,13 @@ class ChargePoint(cp):
             pending = {
                 port: write
                 for port, write in (pending or {}).items()
-                if port not in self._boot_registers
+                if self._boot_registers.get(port) is not write[0]
             }
         if pending:
-            for port, (value, unit, attributes) in pending.items():
+            for port, (owner, value, unit, attributes) in pending.items():
                 location = attributes.get(om.location) or "Outlet"
-                if meter := self._boot_registers.get(port):
-                    self._select_live_phases(port, meter, location)
+                if self._boot_registers.get(port) is owner:
+                    self._select_live_phases(port, owner, location)
                 elif (
                     self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
                         om.location, "Outlet"
@@ -1436,21 +1440,22 @@ class ChargePoint(cp):
             or s.get(om.location, "Outlet") == owner
         ]
 
-    def _observe_boot_meter(self, meter, samples, timestamp, port):
-        """Track an alternative first reading until the boot trigger settles."""
-        # Only decoded measurements can establish activity on a new clock.
-        samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
+    @classmethod
+    def _clock_evidence(cls, samples):
+        """Keep the aligned sum separate from subsequent phase details."""
+        location = None
         # A periodic detail is independent of the aligned clock group.
         clock = [
             s
             for s in samples
             if not (
-                s.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context, "Sample.Periodic") == "Sample.Periodic"
                 and s.get(om.phase) is not None
             )
         ]
         mixed_details = len(clock) != len(samples)
-        clock_phases = self._complete_phases(clock)
+        clock_phases = cls._complete_phases(clock)
         if clock_phases:
             # Put the aggregate at the last contributing sample so following
             # telemetry keeps its position relative to the register.
@@ -1462,6 +1467,7 @@ class ChargePoint(cp):
             )
             location = samples[last].get(om.location, "Outlet")
             later_details = samples[last + 1 :]
+            samples = samples.copy()
             samples[last] = {
                 **samples[last],
                 om.phase: None,
@@ -1474,6 +1480,19 @@ class ChargePoint(cp):
                 if i == last
                 or sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
             ]
+            for detail in later_details:
+                if (
+                    detail.get(om.location, "Outlet") == location
+                    and (value := cls._phase_value(detail)) is not None
+                ):
+                    clock_phases[detail[om.phase]] = value
+        return samples, clock_phases, mixed_details, location
+
+    def _observe_boot_meter(self, meter, samples, timestamp, port):
+        """Track an alternative first reading until the boot trigger settles."""
+        # Only decoded measurements can establish activity on a new clock.
+        samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
+        samples, clock_phases, mixed_details, location = self._clock_evidence(samples)
         prior = meter.register
         initial_phase = None
         if prior is None:
@@ -1577,12 +1596,6 @@ class ChargePoint(cp):
             if isinstance(location, str):
                 meter.multiphase.add(location)
             meter.phases.update(clock_phases)
-            for detail in later_details:
-                if (
-                    detail.get(om.location, "Outlet") == location
-                    and (value := self._phase_value(detail)) is not None
-                ):
-                    meter.phases[detail[om.phase]] = value
         if start is None:
             meter.baseline = reading.value
         self._boot_sequence += 1
@@ -2896,6 +2909,7 @@ class ChargePoint(cp):
             and (
                 current.stamp == stamp
                 or (not totals and fresh)
+                or (totals and activity and latest and current.highest > latest.highest)
                 or (promoted and activity)
             )
         ):
@@ -3291,6 +3305,12 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
+                if latest is None:
+                    # No periodic watermark yet: never send a mixed group
+                    # to the generic phase parser as a single register.
+                    normalized, values, combined, owner = self._clock_evidence(samples)
+                    if combined and values:
+                        samples, phases, clock_location = normalized, values, owner
                 if meter and self._clock_phase_group(samples):
                     processed = True
                     samples = self._boot_phase_samples(
