@@ -1943,7 +1943,9 @@ class ChargePoint(cp):
         # an older queued reading cannot be the first sighting of a new one.
         ended = self._ended_tx.get(connector_id, 0)
         saved_ended = self._matches_saved_stop(connector_id, ended)
-        if saved_ended and 0 < transaction_id < ended:
+        if 0 < transaction_id < ended and (
+            saved_ended or self._matches_saved_stop(connector_id, transaction_id)
+        ):
             return call_result.MeterValues()
         tx_has_id: bool = transaction_id not in (None, 0)
         tx_end_context = any(
@@ -2073,7 +2075,10 @@ class ChargePoint(cp):
             if saved_ended:
                 # The first energy sample of a successor establishes its own
                 # baseline, even if other telemetry arrives before it.
-                self._metrics[ms_key].value = None
+                # A confirmed zero start signals session-relative reporting.
+                self._metrics[ms_key].value = (
+                    0.0 if self._saved_start_kwh == 0 else None
+                )
                 self._metrics[(connector_id, csess.session_energy)].value = 0.0
                 self._reset_energy_mode(connector_id)
             self._metrics[tx_key].value = transaction_id

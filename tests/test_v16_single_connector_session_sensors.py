@@ -655,12 +655,13 @@ async def test_old_sample_between_queued_stops_cannot_reopen_session(
     assert cs.get_metric("ok", csess.session_energy) == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("start", [0.0, START_WH / 1000])
 async def test_relative_successor_keeps_the_lifetime_register(
-    hass, hass_storage, frozen_time
+    hass, hass_storage, frozen_time, start
 ):
     """A low first reading after recovery can already be session energy."""
     entry = _mk_entry(hass)
-    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    _persisted_session(entry, hass_storage, 4242, start)
     cp = _mk_cp(hass, connectors=1, entry=entry)
     await _settle(hass, cp)
     cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
@@ -697,3 +698,23 @@ async def test_station_reading_ahead_of_adopted_session(
     await hass.async_block_till_done()
     assert cs.get_metric("ok", csess.meter_start) == 2964
     assert cs.get_metric("ok", csess.session_energy) == 1
+
+
+async def test_queued_stop_stays_closed_after_its_successor_ends(
+    hass, hass_storage, frozen_time
+):
+    """The latest stop may belong to a different transaction by replay time."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+    stop = (NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    cp.on_stop_transaction(*stop)
+    cp.on_meter_values(**_meter_values(4243, value=str(NOW_WH + 1000)))
+    cp.on_stop_transaction(NOW_WH + 2000, "2026-12-21T17:02:00Z", 4243)
+    cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
+    cp.on_stop_transaction(*stop)
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(1.0)
