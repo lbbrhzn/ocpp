@@ -1389,7 +1389,7 @@ class ChargePoint(cp):
         return phases
 
     @classmethod
-    def _raw_import_samples(cls, samples):
+    def _raw_import_samples(cls, samples, *, allow_phases=True):
         """Remove opaque readings before conversion loses their format."""
 
         def group(s):
@@ -1437,6 +1437,7 @@ class ChargePoint(cp):
                 s.get("format", "Raw") == "Raw"
                 and s.get(om.location, "Outlet")
                 in ("Outlet", "Inlet", "EV", "Body", "Cable")
+                and (allow_phases or not s.get(om.phase))
                 and id(s) not in excluded
             )
         ]
@@ -3655,13 +3656,17 @@ class ChargePoint(cp):
                     self._boot_registers[connector_id] = self._new_boot_meter(
                         connector_id
                     )
-                self._boot_registers[connector_id].multiphase.update(locations)
+            if pending_meter := self._boot_registers.get(port):
+                pending_meter.multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             clock_location = None
             visible = None
-            samples = self._raw_import_samples(bucket.get(om.sampled_value.name, []))
+            samples = self._raw_import_samples(
+                bucket.get(om.sampled_value.name, []),
+                allow_phases=transaction_matches or not transaction_id,
+            )
             if track_register:
                 secondary = self._periodic_phase_totals(samples)
             samples = self._select_clock_location(samples, latest)
