@@ -447,3 +447,26 @@ async def test_invalid_scalar_cannot_select_location(hass):
     cp.on_meter_values(1, [_reading(57, 102, location="Inlet")], transaction_id=tx)
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 102
+
+
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("last", [None, "bad"])
+async def test_default_clock_group_requires_valid_legs(hass, bound, last):
+    """A missing or invalid leg cannot lower the total, even outside a session."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    kwargs = {}
+    if bound:
+        kwargs["transaction_id"] = cp.on_start_transaction(
+            1, "A", 100000
+        ).transaction_id
+    for second, value in [(55, "35"), (56, last), (57, "38")]:
+        bucket = _reading(second, 0)
+        bucket["sampled_value"] = [
+            {"phase": phase, "value": leg, "context": "Sample.Clock", "unit": "kWh"}
+            for phase, leg in (("L1", "35"), ("L2", "35"), ("L3", value))
+            if leg is not None
+        ]
+        cp.on_meter_values(1, [bucket], **kwargs)
+        assert cp._metrics[(1, REGISTER)].value == (108 if second == 57 else 105)
+    await hass.async_block_till_done()
