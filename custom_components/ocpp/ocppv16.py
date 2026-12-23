@@ -1334,67 +1334,23 @@ class ChargePoint(cp):
             return None
         return phases
 
-    @classmethod
-    def _raw_import_samples(cls, samples):
-        """Remove opaque readings before conversion loses their format."""
-
-        def group(s):
-            return (s.get(om.location, "Outlet"), s.get(om.context, "Sample.Periodic"))
-
-        signed_locations = {
-            s.get(om.location, "Outlet")
-            for s in samples
-            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-            and s.get(om.phase)
-            and s.get("format", "Raw") != "Raw"
-            and isinstance(s.get(om.location, "Outlet"), str)
-        }
-        # A partial group must not become a single-phase total when
-        # evidence from another context on this meter is filtered out.
-        groups = {}
-        if signed_locations:
-            for s in samples:
-                location, context = group(s)
-                if (
-                    s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                    and s.get(om.phase)
-                    and isinstance(location, str)
-                    and location in signed_locations
-                    and isinstance(context, str)
-                ):
-                    groups.setdefault((location, context), []).append(s)
-        multiple = {
-            location
-            for (location, _), legs in groups.items()
-            if any(leg[om.phase] not in ("L1", "L1-N") for leg in legs)
-        }
-        # A valid raw L2/L3 prevents the phase-aware parser from
-        # promoting L1. Keep all raw details from that group.
-        excluded = {
-            id(leg)
-            for (location, _), legs in groups.items()
-            if location in multiple
-            and not any(
-                item[om.phase] in ("L2", "L3", "L2-N", "L3-N")
-                and cls._phase_value(item) is not None
-                for item in legs
-            )
-            for leg in legs
-        }
-        return [
-            s
-            for s in samples
-            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or (
-                s.get("format", "Raw") == "Raw"
-                and (
-                    not s.get(om.phase)
-                    or s.get(om.location, "Outlet")
-                    in ("Outlet", "Inlet", "EV", "Body", "Cable")
-                )
-                and id(s) not in excluded
-            )
-        ]
+    def _raw_import_samples(self, samples, port):
+        """Keep phase labels as topology evidence, never decode signed values."""
+        raw = []
+        for sample in samples:
+            if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
+                phase = sample.get(om.phase)
+                location = sample.get(om.location, "Outlet")
+                if phase and location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
+                    continue
+                if sample.get("format", "Raw") != "Raw":
+                    if phase in ("L2", "L3", "L2-N", "L3-N"):
+                        self._multiphase_locations.setdefault(port, set()).add(location)
+                        if meter := self._boot_registers.get(port):
+                            meter.multiphase.add(location)
+                    continue
+            raw.append(sample)
+        return raw
 
     @classmethod
     def _periodic_phase_totals(cls, samples):
@@ -3307,10 +3263,12 @@ class ChargePoint(cp):
             measurands: list[MeasurandValue] = []
             clock_location = None
             visible = None
-            samples = self._raw_import_samples(bucket.get(om.sampled_value.name, []))
+            port = connector_id or (1 if self.num_connectors == 1 else 0)
+            samples = self._raw_import_samples(
+                bucket.get(om.sampled_value.name, []), port
+            )
             if track_register:
                 self._periodic_phase_totals(samples)
-            port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
                 if meter_values:
                     self.process_measurands(meter_values, False, connector_id)

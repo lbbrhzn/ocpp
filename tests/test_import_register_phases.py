@@ -528,3 +528,16 @@ async def test_mixed_clock_keeps_topology(hass):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
     assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+async def test_signed_phase_label_preserves_topology(hass):
+    """A signed L2 identifies the meter but does not supply a numeric value."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(101)])
+    _report(cp, [_sample(34, "L1"), _sample(35, "L2", format="SignedData")])
+    _report(cp, [_sample(36, "L1")])
+    await hass.async_block_till_done()
+    metric = cp._metrics[(1, REGISTER)]
+    assert metric.value == 101
+    assert "L2" not in metric.extra_attr
