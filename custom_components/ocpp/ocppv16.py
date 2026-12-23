@@ -1068,14 +1068,10 @@ class ChargePoint(cp):
         location = location or "Outlet"
         if not isinstance(location, str):
             return True
-        floors = self._location_floors(port)
-        meter = self._boot_registers.get(port)
-        # Published totals protect the visible metric while the boot request
-        # is pending. Only settlement commits them to the live generation.
-        floor = floors.get(location, 0)
-        if meter:
-            floor = max(floor, meter.retained_floors.get(location, 0))
-        return value < floor - SESSION_ENERGY_DETECT_TOLERANCE
+        # Pending writes must not block a later independent reading.
+        # Only settlement commits their floor to the current generation.
+        floor = self._location_floors(port).get(location)
+        return floor is not None and value < floor - SESSION_ENERGY_DETECT_TOLERANCE
 
     def _independent_totals(self, port, totals):
         """Keep an eligible Inlet when a stale Outlet would mask it."""
@@ -1197,8 +1193,11 @@ class ChargePoint(cp):
                 "Body",
                 "Cable",
             ):
-                if is_transaction and meter:
-                    floors = meter.retained_floors
+                if meter:
+                    if is_transaction:
+                        floors = meter.retained_floors
+                    else:
+                        meter.retained_floors.pop(location, None)
                 # A clock replay cannot lower the periodic guard.
                 floors[location] = max(floors.get(location, value), value)
         super()._write_metric(port, measurand, value, unit, attributes, is_transaction)

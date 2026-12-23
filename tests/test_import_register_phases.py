@@ -1071,9 +1071,6 @@ async def test_boot_retained_total_protects_lifetime(hass, held):
         cp.on_meter_values(1, [_timed(2, [_sample(102)])], transaction_id=tx)
         if held:
             assert cp._metrics[(1, REGISTER)].value == 101
-        else:
-            _report(cp, [_sample(101.5)])
-            assert cp._metrics[(1, REGISTER)].value == 102
 
     await _trigger(hass, cp, report, reply="Accepted")
     assert cp._metrics[(1, REGISTER)].value == 102
@@ -1168,3 +1165,22 @@ async def test_v201_lower_clock_after_cumulative_progress(hass):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 101
     assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_boot_independent_supersedes_provisional_floor(hass):
+    """An independent update before acceptance owns the settled floor."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_meter_values(1, [_timed(1, [_sample(101)])], transaction_id=tx)
+
+    async def report():
+        cp.on_meter_values(1, [_timed(2, [_sample(102)])], transaction_id=tx)
+        _report(cp, [_sample(101.5)])
+
+    await _trigger(hass, cp, report, reply="Accepted")
+    _report(cp, [_sample(101.6)])
+    assert cp._metrics[(1, REGISTER)].value == 101.6
+    _report(cp, [_sample(101.4)])
+    assert cp._metrics[(1, REGISTER)].value == 101.6
