@@ -202,7 +202,7 @@ class ChargePoint(cp):
         # or the persisted one restored for that same transaction. Only these
         # are stored; a fallback from HA or a sample may be another session's.
         self._confirmed_meter_start: dict[int, int] = {}
-        self._saved_start_kwh: float | None = None
+        self._saved_stop_kwh: float | None = None
         # Payloads of StopTransactions that could not be attributed yet, each
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
@@ -387,8 +387,6 @@ class ChargePoint(cp):
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
         self._persisted_meter_start.pop(connector_id, None)
-        if connector_id == 1:
-            self._saved_start_kwh = meter_start
         self._reset_energy_mode(connector_id)
 
     def _schedule_tx_store_save(self) -> None:
@@ -2075,10 +2073,7 @@ class ChargePoint(cp):
             if saved_ended:
                 # The first energy sample of a successor establishes its own
                 # baseline, even if other telemetry arrives before it.
-                # A confirmed zero start signals session-relative reporting.
-                self._metrics[ms_key].value = (
-                    0.0 if self._saved_start_kwh == 0 else None
-                )
+                self._metrics[ms_key].value = None
                 self._metrics[(connector_id, csess.session_energy)].value = 0.0
                 self._reset_energy_mode(connector_id)
             self._metrics[tx_key].value = transaction_id
@@ -2159,7 +2154,7 @@ class ChargePoint(cp):
                 meter_values,
                 True,
                 connector_id,
-                previous_start_kwh=self._saved_start_kwh,
+                previous_stop_kwh=self._saved_stop_kwh,
             )
         else:
             self.process_measurands(meter_values, transaction_matches, connector_id)
@@ -2364,6 +2359,11 @@ class ChargePoint(cp):
                 return call_result.StopTransaction(
                     id_tag_info={om.status: AuthorizationStatus.accepted.value}
                 )
+            # A zero start alone does not establish how the next session
+            # reports energy. Its first sample can be compared with this stop
+            # without using a potentially newer station reading as its start.
+            if type(meter_stop) is int and 0 < meter_stop <= 2**63 - 1:
+                self._saved_stop_kwh = meter_stop / 1000
             conn = 1
         else:
             conn = self._resolve_stop_connector(tx)

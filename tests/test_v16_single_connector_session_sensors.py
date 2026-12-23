@@ -718,3 +718,20 @@ async def test_queued_stop_stays_closed_after_its_successor_ends(
     await hass.async_block_till_done()
     assert cs.get_metric("ok", csess.transaction_id) == 0
     assert cs.get_metric("ok", csess.session_energy) == pytest.approx(1.0)
+
+
+async def test_zero_start_alone_cannot_set_successor_mode(
+    hass, hass_storage, frozen_time
+):
+    """A cumulative meter can start at zero on its first transaction."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, 0)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+    cp.on_stop_transaction(99000, "2026-12-21T17:00:00Z", 4242)
+    cp.on_meter_values(**_meter_values(4243, value="100000"))
+    cp.on_meter_values(**_meter_values(4243, value="101000"))
+    await hass.async_block_till_done()
+    assert cs.get_metric("ok", csess.session_energy) == 1
+    assert cs.get_metric("ok", "Energy.Active.Import.Register") == 101

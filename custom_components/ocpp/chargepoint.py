@@ -1710,7 +1710,7 @@ class ChargePoint(cp):
         is_transaction: bool,
         connector_id: int = 0,
         *,
-        previous_start_kwh: float | None = None,
+        previous_stop_kwh: float | None = None,
     ):
         """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
 
@@ -1861,13 +1861,13 @@ class ChargePoint(cp):
                         and not self._charger_reports_session_energy
                     ):
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
-                        # Only use a confirmed previous start to detect relative
+                        # Only use the previous stop to detect relative
                         # readings. A station sample may be ahead of queued data.
                         # The successor still establishes its own baseline below.
                         reference, reference_unit = ms_metric.value, ms_metric.unit
-                        if reference is None and previous_start_kwh is not None:
+                        if reference is None and previous_stop_kwh is not None:
                             reference, reference_unit = (
-                                previous_start_kwh,
+                                previous_stop_kwh,
                                 HA_ENERGY_UNIT,
                             )
                         if (
