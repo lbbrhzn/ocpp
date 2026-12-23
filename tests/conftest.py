@@ -113,7 +113,8 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
             }
         }
     )
-    config_data[CONF_PORT] = request.param["port"]
+    # Bind once and keep the socket open so parallel workers cannot claim it.
+    config_data[CONF_PORT] = 0
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=config_data,
@@ -125,3 +126,9 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
     yield await create_configuration(hass, config_entry)
     # tear down
     await remove_configuration(hass, config_entry)
+
+
+@pytest.fixture
+def port(setup_config_entry: CentralSystem) -> int:
+    """Return the port the OS assigned to the loopback WebSocket server."""
+    return setup_config_entry._server.sockets[0].getsockname()[1]

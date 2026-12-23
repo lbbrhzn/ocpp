@@ -93,11 +93,10 @@ class ChargePointSamplingVoltage(ChargePoint):
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9338, "cp_id": "CP_measurands_saved", "cms": "cms_measurands"}],
+    [{"cp_id": "CP_measurands_saved", "cms": "cms_measurands"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_measurands_saved"])
-@pytest.mark.parametrize("port", [9338])
 async def test_new_measurands_are_saved_without_a_reload(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch, caplog
 ):
@@ -350,11 +349,10 @@ async def test_new_measurands_are_saved_without_a_reload(
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9340, "cp_id": "CP_measurands_sent", "cms": "cms_measurands_sent"}],
+    [{"cp_id": "CP_measurands_sent", "cms": "cms_measurands_sent"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_measurands_sent"])
-@pytest.mark.parametrize("port", [9340])
 async def test_measurands_sent_without_a_sensor_are_not_dropped(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch, caplog
 ):
