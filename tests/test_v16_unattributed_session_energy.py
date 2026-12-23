@@ -163,7 +163,7 @@ async def test_an_idle_connectors_lower_total_is_taken_while_another_charges(
     await _settle(hass, cp)
     cp.on_start_transaction(1, "tag", 0)
     cp.on_meter_values(**_meter_values(0, value="1000"))  # session-energy mode
-    assert cp._charger_reports_session_energy
+    assert 1 in cp._session_energy_sources
 
     idle = _untagged("100000")
     idle["connector_id"] = 2
@@ -203,7 +203,7 @@ async def test_session_energy_below_the_meter_start_is_kept_out_after_a_restart(
     await _settle(hass, cp)
 
     cp.on_meter_values(**_meter_values(4241, value="1500"))
-    assert not cp._charger_reports_session_energy
+    assert 1 not in cp._session_energy_sources
     assert _register(cp) is None
 
 

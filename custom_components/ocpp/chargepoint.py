@@ -1723,9 +1723,9 @@ class ChargePoint(cp):
     ):
         """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent.
 
-        in_session: the values were sent while a transaction runs on the
-        charger, even if they are not attributed to it. Defaults to
-        is_transaction.
+        in_session: the values carry a transaction id, or were sent while a
+        transaction runs on their connector (for connector 0, on any), even if
+        they are not attributed to it. Defaults to is_transaction.
         """
         if in_session is None:
             in_session = is_transaction
