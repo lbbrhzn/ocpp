@@ -643,7 +643,8 @@ async def test_independent_explicit_total_precedes_phase_sum(hass):
     assert metric.extra_attr["L3"] == 35
 
 
-async def test_mixed_outlet_details_survive_pending_inlet_switch(hass):
+@pytest.mark.parametrize("later", [False, True])
+async def test_mixed_outlet_details_survive_pending_inlet_switch(hass, later):
     """The deferred clock total owns its sample-ordered outlet details."""
     cp, tx = await _station(hass)
 
@@ -658,9 +659,45 @@ async def test_mixed_outlet_details_survive_pending_inlet_switch(hass):
         pending = cp._metrics[(1, "Energy.Active.Import.Register")]
         assert pending.value == 120
         assert "L2" not in pending.extra_attr
+        if later:
+            next_group = _reading(58, 0)
+            next_group["sampled_value"] = [
+                _reading(58, 37, phase=p, context="Sample.Clock")["sampled_value"][0]
+                for p in ("L1", "L2", "L3")
+            ]
+            cp.on_meter_values(1, [next_group], transaction_id=tx)
+            assert pending.value == 111
+            assert pending.extra_attr["L2"] == 37
 
     await _trigger(hass, cp, report, "Accepted")
     metric = cp._metrics[(1, "Energy.Active.Import.Register")]
-    assert metric.value == 105
-    assert metric.extra_attr["L2"] == 36
-    assert metric.extra_attr["L1"] == 35
+    assert metric.value == (111 if later else 105)
+    assert metric.extra_attr["location"] == "Outlet"
+    assert metric.extra_attr["L2"] == (37 if later else 36)
+    assert metric.extra_attr["L1"] == (37 if later else 35)
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+async def test_signed_clock_leg_cannot_establish_a_raw_total(hass, reply):
+    """A signed sample is opaque even if its contents look numeric."""
+    cp, tx = await _station(hass)
+
+    async def report():
+        if reply:
+            cp.on_meter_values(1, [_reading(56, 120, location="Inlet")])
+        group = _reading(57, 0)
+        group["sampled_value"] = [
+            _reading(57, 35, phase=p, context="Sample.Clock")["sampled_value"][0]
+            for p in ("L1", "L2", "L3")
+        ] + _reading(57, 36, phase="L2")["sampled_value"]
+        group["sampled_value"][2]["format"] = "SignedData"
+        cp.on_meter_values(1, [group], transaction_id=tx)
+
+    if reply:
+        await _trigger(hass, cp, report, reply)
+    else:
+        await report()
+        await hass.async_block_till_done()
+    metric = cp._metrics[(1, "Energy.Active.Import.Register")]
+    assert metric.value == (120 if reply else 101)
+    assert "L3" not in metric.extra_attr

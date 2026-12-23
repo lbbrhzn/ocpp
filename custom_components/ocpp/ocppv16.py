@@ -195,6 +195,7 @@ class _BootMeter:
     independent_location: str | None = None
     independent_sequence: int = -1
     live_phase_location: str | None = None
+    clock_location: str | None = None
     deferred_phases: dict[str, dict[str, float]] = field(default_factory=dict)
     replay_phase_location: str | None = None
     first_direct: tuple[int, MeasurandValue] | None = None
@@ -1022,6 +1023,13 @@ class ChargePoint(cp):
         meter = (
             self._boot_registers.get(port) if measurand == DEFAULT_MEASURAND else None
         )
+        if meter and meter.clock_location and om.context not in attributes:
+            # The generic phase aggregator supplies only the phase values.
+            attributes = {
+                **attributes,
+                om.location: meter.clock_location,
+                om.context: "Sample.Clock",
+            }
         if pending is None:
             if meter and meter.independent_location:
                 # Replay still needs the old reading for session calculations,
@@ -1300,6 +1308,7 @@ class ChargePoint(cp):
             phase = sample.get(om.phase)
             if (
                 sample.get(om.context) != ReadingContext.sample_clock.value
+                or sample.get("format", "Raw") != "Raw"
                 or sample.get(om.location, "Outlet") != location
                 or not isinstance(phase, str)
             ):
@@ -3130,6 +3139,8 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
+            clock_location = None
+            visible = None
             samples = bucket.get(om.sampled_value.name, [])
             port = connector_id or (1 if self.num_connectors == 1 else 0)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
@@ -3173,11 +3184,20 @@ class ChargePoint(cp):
                     samples = self._boot_phase_samples(
                         port, meter, samples, replay=False
                     )
+                if mixed:
+                    clock_location = latest.location
+                elif meter and (clock_values := self._boot_clock_sum(samples)):
+                    clock_location = next(
+                        s.get(om.location, "Outlet")
+                        for s in samples
+                        if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    )
+                    phases.update(clock_values)
             for sampled_value in samples:
                 measurand = sampled_value.get(om.measurand, None)
                 if (
                     measurand is None
-                    and (port in self._boot_registers or (track_register and mixed))
+                    and (port in self._boot_registers or clock_location is not None)
                     and sampled_value.get(om.phase)
                 ):
                     measurand = DEFAULT_MEASURAND
@@ -3208,28 +3228,31 @@ class ChargePoint(cp):
             if measurands:
                 meter_values.append(measurands)
                 # Preserve the clock sum, then publish details in sample order.
-                if track_register and mixed:
+                if clock_location is not None:
                     # The generic phase parser writes attributes eagerly, even
                     # when the lifetime write is held until the trigger reply.
                     attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
                     visible = dict(attrs)
-                    self.process_measurands(
-                        meter_values, transaction_matches, connector_id
-                    )
+                    if meter:
+                        meter.clock_location = clock_location
+                    try:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                    finally:
+                        if meter:
+                            meter.clock_location = None
                     meter_values = []
                     processed = True
-            if track_register and phases and (meter or mixed):
+            if track_register and phases and (meter or clock_location is not None):
                 # Defer details from a different location until its total is
                 # visible, including when a complete clock group supplied it.
-                if (
-                    meter
-                    and latest
-                    and self._visible_location(connector_id, meter) != latest.location
-                ):
-                    if mixed:
+                location = clock_location or latest.location
+                if meter and self._visible_location(connector_id, meter) != location:
+                    if visible is not None:
                         attrs.clear()
                         attrs.update(visible)
-                    meter.deferred_phases.setdefault(latest.location, {}).update(phases)
+                    meter.deferred_phases.setdefault(location, {}).update(phases)
                 else:
                     self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(
                         phases
