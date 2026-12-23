@@ -181,8 +181,8 @@ async def test_mixed_registers_keep_existing_priority(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
-@pytest.mark.parametrize("with_voltage", [False, True])
-async def test_stale_bucket_cannot_confirm_activity(hass, with_voltage):
+@pytest.mark.parametrize("layout", ["alone", "together", "split", "reversed"])
+async def test_stale_bucket_cannot_confirm_activity(hass, layout):
     """A queued energy report cannot settle an unattributed stop."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
@@ -192,12 +192,15 @@ async def test_stale_bucket_cannot_confirm_activity(hass, with_voltage):
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
     assert 1 in cp._tx_indeterminate
     delayed = _reading(40, 102)
-    if with_voltage:
-        delayed["sampled_value"].append(
-            {"measurand": "Voltage", "unit": "V", "value": "231"}
-        )
-    cp.on_meter_values(1, [delayed], transaction_id=tx)
-    if with_voltage:
+    reports = [delayed]
+    voltage = _reading(40, 231, measurand="Voltage", unit="V")
+    if layout == "together":
+        delayed["sampled_value"].extend(voltage["sampled_value"])
+    elif layout in ("split", "reversed"):
+        voltage["timestamp"] = "2026-12-19T18:04:40+01:00"
+        reports = [delayed, voltage] if layout == "split" else [voltage, delayed]
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    if layout != "alone":
         assert cp._metrics[(1, "Voltage")].value == 231
     assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 5
@@ -251,3 +254,16 @@ async def test_failed_publication_does_not_advance_register_time(hass, monkeypat
             cp.on_meter_values(1, [_reading(3, 103)], transaction_id=tx)
     cp.on_meter_values(1, [_reading(2, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_fractional_clock_order(hass):
+    """Sub-microsecond timestamps can still identify a delayed reading."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag", 100000).transaction_id
+    later = _reading(1, 101)
+    earlier = _reading(1, 99)
+    later["timestamp"] = "2026-12-19T17:04:01.1234562Z"
+    earlier["timestamp"] = "2026-12-19T17:04:01.12345619Z"
+    cp.on_meter_values(1, [later, earlier], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1

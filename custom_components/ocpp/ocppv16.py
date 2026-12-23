@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import logging
 import math
+import re
 
 import time
 
@@ -165,7 +166,7 @@ class _Register:
     """Last comparable periodic total for one connector and meter location."""
 
     transaction_id: int
-    stamp: datetime
+    stamp: tuple[datetime, str]
     kwh: Decimal
 
 
@@ -1914,7 +1915,19 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
-    def _select_register(self, registers, transaction_id, bucket, readings):
+    @staticmethod
+    def _register_time(timestamp):
+        """Compare instants across offsets, retaining digits beyond microseconds."""
+        try:
+            stamp = datetime.fromisoformat(timestamp)
+        except (ValueError, TypeError):
+            return None
+        if stamp.tzinfo is None:
+            return None
+        fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
+        return stamp, fraction[1][6:].rstrip("0") if fraction else ""
+
+    def _select_register(self, registers, transaction_id, bucket, readings, stamp):
         """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
         # promote a phase or a clock sample. Leave mixed groups unchanged.
@@ -1946,11 +1959,10 @@ class ChargePoint(cp):
             readings.pop(index)
             return True
         try:
-            stamp = datetime.fromisoformat(bucket.get("timestamp"))
             # Use the wire value. Float conversion can make a duplicate in
             # different units look like an advance and move the clock back.
             kwh = Decimal(str(raw.get(om.value)))
-            if stamp.tzinfo is None or not kwh.is_finite():
+            if stamp is None or not kwh.is_finite():
                 return False
             if sample.unit != "kWh":
                 sign, digits, exponent = kwh.as_tuple()
@@ -2161,7 +2173,8 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]] = []
         # Stage ordering changes until the whole batch has been processed.
         registers = self._periodic_registers.get(connector_id, {}).copy()
-        has_activity = False
+        activity = set()
+        discarded = set()
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
@@ -2179,17 +2192,19 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            discarded = (
-                transaction_matches
-                and not tx_ended
-                and self._select_register(registers, transaction_id, bucket, measurands)
-            )
-            # Preserve voltage and other telemetry from an old bucket, but
-            # that bucket cannot confirm the session is live.
-            if measurands and not discarded:
-                has_activity = True
+            if transaction_matches and not tx_ended:
+                stamp = self._register_time(bucket.get("timestamp"))
+                if self._select_register(
+                    registers, transaction_id, bucket, measurands, stamp
+                ):
+                    discarded.add(stamp)
+                elif measurands:
+                    activity.add(stamp)
             meter_values.append(measurands)
 
+        # A charger may split one sample across several buckets in either
+        # order. Keep voltage and other telemetry without confirming activity.
+        has_activity = bool(activity - discarded)
         # Values tagged with any transaction id, or sent while one runs on
         # their connector, may carry session energy even when they are not
         # this transaction's. Connector 0, the main meter, has no transaction of
