@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, UTC
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import logging
 import math
@@ -1330,30 +1330,46 @@ class ChargePoint(cp):
             return None
         return phases
 
-    @staticmethod
-    def _raw_import_samples(samples):
+    @classmethod
+    def _raw_import_samples(cls, samples):
         """Remove opaque readings before conversion loses their format."""
 
         def group(s):
             return (s.get(om.location, "Outlet"), s.get(om.context, "Sample.Periodic"))
 
-        # Dropping just the signed leg could turn the remaining raw legs
-        # into a smaller register, including a false single-phase total.
-        signed = [
-            group(s)
+        signed_locations = {
+            s.get(om.location, "Outlet")
             for s in samples
             if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
             and s.get(om.phase)
             and s.get("format", "Raw") != "Raw"
-        ]
+            and isinstance(s.get(om.location, "Outlet"), str)
+        }
+        # A partial group must not become a single-phase total when
+        # evidence from another context on this meter is filtered out.
+        groups = {}
+        if signed_locations:
+            for s in samples:
+                location, context = group(s)
+                if (
+                    s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    and s.get(om.phase)
+                    and isinstance(location, str)
+                    and location in signed_locations
+                    and isinstance(context, str)
+                ):
+                    groups.setdefault((location, context), []).append(s)
+        excluded = {
+            id(leg)
+            for (_, context), legs in groups.items()
+            if not cls._complete_phases(legs, context)
+            for leg in legs
+        }
         return [
             s
             for s in samples
             if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or (
-                s.get("format", "Raw") == "Raw"
-                and (not s.get(om.phase) or group(s) not in signed)
-            )
+            or (s.get("format", "Raw") == "Raw" and id(s) not in excluded)
         ]
 
     @classmethod
@@ -1378,7 +1394,13 @@ class ChargePoint(cp):
             if location not in explicit and (
                 legs := cls._complete_phases(group, "Sample.Periodic")
             ):
-                total = sum(legs.values())
+                # Preserve small increments past the default 28 digits.
+                # Bound precision even for extreme exponents on the wire.
+                with localcontext() as ctx:
+                    ctx.prec = max(
+                        80, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
+                    )
+                    total = sum(legs.values())
                 samples.append(
                     {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)}
                 )
@@ -2793,7 +2815,12 @@ class ChargePoint(cp):
                 for sample in samples
                 if sample.get(om.phase) is not None
                 and sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and sample.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                and (
+                    sample.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                    # A selected periodic total outranks clock phases even
+                    # when the phase parser runs after scalar publication.
+                    or (totals and sample.get(om.context) == "Sample.Clock")
+                )
             ]
             if phase_samples:
                 samples = [sample for sample in samples if sample not in phase_samples]

@@ -1,6 +1,9 @@
 """Meter evidence across transaction boundaries."""
 
+import pytest
+
 from custom_components.ocpp.enums import HAChargerSession as Session
+from custom_components.ocpp.ocppv16 import ChargePoint
 from .test_v16_boot_recovery import _station, _trigger
 from .test_v16_delayed_register import _reading
 from .test_v16_transaction_identity import _mk_cp, _settle
@@ -9,7 +12,8 @@ from .test_v16_transaction_identity import _mk_cp, _settle
 REGISTER = "Energy.Active.Import.Register"
 
 
-async def test_closed_meter(hass):
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_closed_meter(hass, timeout):
     """A later stop must not discard a complete mixed clock reading."""
     cp, tx = await _station(hass)
 
@@ -23,7 +27,19 @@ async def test_closed_meter(hass):
         cp.on_meter_values(1, [bucket], transaction_id=tx)
         cp.on_stop_transaction(105000, "2026-12-19T17:04:58Z", tx)
 
-    await _trigger(hass, cp, report)
+    if timeout:
+
+        async def send(message):
+            cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+            await report()
+            raise TimeoutError
+
+        cp._connection.send = send
+        with pytest.raises(TimeoutError):
+            await cp.trigger_boot_notification()
+        await hass.async_block_till_done()
+    else:
+        await _trigger(hass, cp, report)
     assert cp._metrics[(1, REGISTER)].value == 105
 
 
@@ -78,3 +94,84 @@ async def test_phase_only_ordering(hass):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
     assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+@pytest.mark.parametrize("reply", [None, "Accepted", "Rejected"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_periodic_over_clock(hass, reply, reverse):
+    """The periodic total owns both sensors regardless of clock phase order."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+
+    async def report():
+        bucket = _reading(56, 0)
+        samples = [
+            {
+                "measurand": REGISTER,
+                "unit": "kWh",
+                "value": value,
+                "context": context,
+                "phase": phase,
+            }
+            for context, value in [("Sample.Clock", "34"), ("Sample.Periodic", "35")]
+            for phase in ("L1", "L2", "L3")
+        ]
+        bucket["sampled_value"] = samples[::-1] if reverse else samples
+        cp.on_meter_values(1, [bucket], transaction_id=tx)
+
+    if reply:
+        await _trigger(hass, cp, report, reply)
+    else:
+        await report()
+        await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+def test_phase_sum_precision():
+    """Preserve small increments when ordering mixed-unit phases."""
+
+    samples = [
+        {"phase": "L1", "unit": "Wh", "value": "35000"},
+        {"phase": "L2", "unit": "Wh", "value": "35000"},
+        {"phase": "L3", "unit": "kWh", "value": "35.00000000000000000000000001"},
+    ]
+    ChargePoint._periodic_phase_totals(samples)
+    assert ChargePoint._periodic_total(samples[-1]) > 105
+
+
+@pytest.mark.parametrize("complete", [False, True])
+async def test_signed_clock_and_raw_periodic(hass, complete):
+    """Removing signed clock legs cannot promote a partial periodic group."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_meter_values(1, [_reading(54, 101)])
+    bucket = _reading(56, 0)
+    bucket["sampled_value"] = [
+        {"phase": p, "value": "35", "unit": "kWh", "measurand": REGISTER}
+        for p in (("L1", "L2", "L3") if complete else ("L1",))
+    ] + [
+        {
+            "phase": p,
+            "value": "35",
+            "unit": "kWh",
+            "measurand": REGISTER,
+            "context": "Sample.Clock",
+            "format": fmt,
+        }
+        for p, fmt in [("L2", "SignedData"), ("L3", "Raw")]
+    ]
+    cp.on_meter_values(1, [bucket])
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == (105 if complete else 101)
+
+
+def test_invalid_phase_location():
+    """Malformed locations cannot form a group with validation disabled."""
+    samples = [
+        {"location": [], "phase": p, "value": "35000"} for p in ("L1", "L2", "L3")
+    ]
+    ChargePoint._periodic_phase_totals(samples)
+    assert len(samples) == 3
