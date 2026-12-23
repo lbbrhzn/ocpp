@@ -1792,9 +1792,8 @@ class ChargePoint(cp):
         metric.unit = unit
         metric.extra_attr.update(attributes)
 
-    @classmethod
     def _import_register_totals(
-        cls, bucket, *, details=None, baseline=False, multiphase=None
+        self, bucket, *, details=None, baseline=False, multiphase=None
     ):
         """Keep phase detail but route complete imports through session detection."""
         phased = [
@@ -1812,7 +1811,7 @@ class ChargePoint(cp):
             or (
                 not item.phase
                 and item.unit in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT)
-                and cls._best_energy_index([item], baseline=baseline) is not None
+                and self._best_energy_index([item], baseline=baseline) is not None
             )
         ]
         groups = defaultdict(dict)
@@ -1828,7 +1827,7 @@ class ChargePoint(cp):
                 or not isinstance(item.location or "Outlet", str)
             ):
                 continue
-            value = cls.get_energy_kwh(item)
+            value = self.get_energy_kwh(item)
             if not isfinite(value) or value < 0:
                 continue
             phases = groups[(item.location or "Outlet", context)]
@@ -1849,9 +1848,16 @@ class ChargePoint(cp):
             }
             if details is not None:
                 details[(location, context)] = valid
+            # The 1.6 boot replay prefers a scalar clock reading over a
+            # lone phase. Match it on the live path to avoid changing mode.
+            scalar_clock = (
+                self._ocpp_version == "1.6"
+                and context == ReadingContext.sample_clock.value
+                and len(phases) == 1
+            )
             if len(valid) != len(phases) or any(
                 (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                and (item.location or "Outlet") == location
+                and (scalar_clock or (item.location or "Outlet") == location)
                 and (item.context or ReadingContext.sample_periodic.value) == context
                 for item in remaining
             ):
