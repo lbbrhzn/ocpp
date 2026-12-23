@@ -1802,6 +1802,12 @@ class ChargePoint(cp):
     def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
         """Publish a selected, normalized reading without replacing phase details."""
         metric = self._metrics[(port, measurand)]
+        if measurand == DEFAULT_MEASURAND and self._ocpp_version != OcppVersion.V16:
+            location = attributes.get(om.location) or "Outlet"
+            if (metric.extra_attr.get(om.location) or "Outlet") != location:
+                for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
+                    metric.extra_attr.pop(phase, None)
+                metric.extra_attr.pop(om.location, None)
         metric.value = value
         metric.unit = unit
         metric.extra_attr.update(attributes)
@@ -2004,7 +2010,8 @@ class ChargePoint(cp):
                 else:
                     key = next(iter(details))
                 attributes = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
-                if details.get(key):
+                owner = attributes.get(om.location) or "Outlet"
+                if details.get(key) and (best_eair_idx is not None or owner == key[0]):
                     attributes.update(details[key])
                     attributes[om.unit] = HA_ENERGY_UNIT
 

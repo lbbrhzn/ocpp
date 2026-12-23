@@ -136,6 +136,7 @@ class ChargePoint(cp):
         self._meter_location: dict[int, str] = {}
         self._awaiting_live_meter: set[int] = set()
         self._meter_origin: dict[int, str] = {}
+        self._cumulative_floor: dict[int, float] = {}
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
         self._global_to_evse: dict[int, tuple[int, int]] = {}
@@ -1328,6 +1329,7 @@ class ChargePoint(cp):
         self._meter_location.clear()
         self._awaiting_live_meter = connector_ids.copy()
         self._meter_origin.clear()
+        self._cumulative_floor.clear()
         self._tx_start_time.clear()
         for connector_id in connector_ids:
             for measurand in {
@@ -1659,15 +1661,8 @@ class ChargePoint(cp):
 
         # Only a cumulative reading in this session establishes a floor.
         # The previous transaction's lifetime total may belong to another meter.
-        floor = None
-        if (
-            not new_baseline
-            and port not in self._session_energy_sources
-            and (self._metrics[(port, csess.session_energy)].value or 0) > 0
-        ):
-            floor = self._metrics[
-                (port, MeasurandEnumType.energy_active_import_register.value)
-            ].value
+        # Session energy is rounded for display and can hide sub-Wh progress.
+        floor = self._cumulative_floor.get(port)
         for bucket, report in zip(buckets, reports, strict=True):
             totals = self._import_register_totals(bucket, multiphase=locations)
             index = self._best_energy_index(totals)
@@ -1694,6 +1689,10 @@ class ChargePoint(cp):
                 bucket[:] = [item for item in bucket if not aligned(item)]
             elif value > start:
                 floor = value
+        if floor is not None and port not in self._session_energy_sources:
+            self._cumulative_floor[port] = floor
+        else:
+            self._cumulative_floor.pop(port, None)
 
     def _set_meter_values(
         self,
@@ -1766,6 +1765,7 @@ class ChargePoint(cp):
         new_baseline = start.value is None
         if new_baseline:
             self._meter_origin.pop(global_idx, None)
+            self._cumulative_floor.pop(global_idx, None)
             self._meter_location.pop(global_idx, None)
         if new_baseline and tx_event_type in (
             TransactionEventEnumType.started.value,

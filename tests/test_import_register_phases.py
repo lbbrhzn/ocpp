@@ -1243,3 +1243,51 @@ async def test_default_periodic_group_without_transaction(hass):
     _report(cp, [{"phase": p, "value": "35000"} for p in ("L1", "L2", "L3")])
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
+
+
+async def test_first_direct_sum_keeps_meter_start_floor(hass):
+    """A first direct sample does not invalidate the lifetime baseline."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for value, owner in [(1, tx), (2, None)]:
+        _report(cp, [_sample(value, p) for p in ("L1", "L2", "L3")], owner)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, REGISTER)].value is None
+
+
+async def test_sub_wh_progress_guards_clock_history(hass):
+    """A rounded display of zero does not mean the register stood still."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values("Started", [_timed(1, [{"value": 100000}])], 1, 1)
+    cp._set_meter_values("Updated", [_timed(2, [{"value": 100000.4}])], 1, 1)
+    cp._set_meter_values(
+        "Updated", [_timed(3, [{"value": 1000, "context": "Sample.Clock"}])], 1, 1
+    )
+    cp._set_meter_values("Updated", [_timed(4, [{"value": 101000}])], 1, 1)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_partial_outlet_does_not_describe_inlet(hass):
+    """Keep attributes on the meter that supplied the published total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(125, location="Inlet")])
+    _report(cp, [_sample(32, "L2")])
+    await hass.async_block_till_done()
+    assert "L2" not in cp._metrics[(1, REGISTER)].extra_attr
+
+
+async def test_new_implicit_outlet_drops_inlet_details(hass):
+    """The new scalar meter cannot inherit Inlet phases."""
+    cp = _mk_cp201(hass)
+    inlet = [dict(s, location="Inlet") for s in _phases(35000)]
+    cp._set_meter_values("Started", [_timed(1, inlet)], 1, 1)
+    cp._set_meter_values("Started", [_timed(2, [{"value": 120000}])], 1, 1)
+    await hass.async_block_till_done()
+    metric = cp._metrics[(1, REGISTER)]
+    assert metric.value == 120
+    assert metric.extra_attr.get("location", "Outlet") == "Outlet"
+    assert "L1" not in metric.extra_attr

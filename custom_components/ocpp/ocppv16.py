@@ -3763,6 +3763,8 @@ class ChargePoint(cp):
         has_activity = False
         phases = {}
         if track_register:
+            # Save the baseline before the first sample can select direct mode.
+            self._location_floors(connector_id)
             # Look ahead for split phases, but never let Inlet or an earlier
             # transaction's sensor attributes classify the current Outlet.
             multiphase = self._multiphase_locations.setdefault(connector_id, set())
