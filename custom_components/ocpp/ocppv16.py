@@ -1946,17 +1946,14 @@ class ChargePoint(cp):
         """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
         # promote a phase or a clock sample. Leave mixed groups unchanged.
-        if (
-            sum(
-                (r.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
-                for r in readings
-            )
-            != 1
-        ):
+        indices = [
+            i
+            for i, reading in enumerate(readings)
+            if reading.measurand in (None, DEFAULT_MEASURAND)
+        ]
+        if len(indices) != 1:
             return _Selection.OTHER
-        index = self._best_energy_index(readings)
-        if index is None:
-            return _Selection.OTHER
+        index = indices[0]
         sample = readings[index]
         raw = bucket[om.sampled_value.name][index]
         location = raw.get(om.location, "Outlet")
@@ -1968,25 +1965,28 @@ class ChargePoint(cp):
             or raw.get("format", "Raw") != "Raw"
         ):
             return _Selection.OTHER
-        # Session deltas are rounded in Wh. Never publish an overflowing
-        # reading or let its timestamp suppress a later valid retry.
-        if not math.isfinite(self.get_energy_kwh(sample) * 1000):
-            readings.pop(index)
-            return _Selection.DISCARDED
+        # The generic parser substitutes zero for invalid input. Check the
+        # wire value before it can switch meter mode or confirm activity.
+        # Decimal accepts misplaced underscores that float rejects.
+        wire = str(raw.get(om.value))
         try:
-            # Use the wire value. Float conversion can make a duplicate in
-            # different units look like an advance and move the clock back.
-            kwh = Decimal(str(raw.get(om.value)))
-            if stamp is None or not kwh.is_finite():
-                return _Selection.OTHER
-            if sample.unit != "kWh":
-                sign, digits, exponent = kwh.as_tuple()
-                kwh = Decimal((sign, digits, int(exponent) - 3))
-        except (ValueError, TypeError, InvalidOperation):
-            # The generic parser substitutes zero for empty or malformed
-            # values. Only an actual zero may switch the meter to direct mode.
+            kwh = Decimal(wire) if "_" not in wire else None
+        except InvalidOperation:
+            kwh = None
+        if (
+            kwh is None
+            or not kwh.is_finite()
+            or kwh < 0
+            or not math.isfinite(self.get_energy_kwh(sample) * 1000)
+        ):
             readings.pop(index)
             return _Selection.DISCARDED
+        if stamp is None:
+            return _Selection.OTHER
+        # Preserve exact agreement between duplicate readings in Wh and kWh.
+        if sample.unit != "kWh":
+            sign, digits, exponent = kwh.as_tuple()
+            kwh = Decimal((sign, digits, int(exponent) - 3))
         previous = registers.get(location)
         if previous is not None and previous.transaction_id == transaction_id:
             if stamp < previous.stamp:

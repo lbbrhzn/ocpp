@@ -190,8 +190,9 @@ async def test_mixed_registers_keep_existing_priority(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
+@pytest.mark.parametrize("value", [102, "NaN", "-1", ""])
 @pytest.mark.parametrize("layout", ["alone", "together", "split", "reversed"])
-async def test_stale_bucket_cannot_confirm_activity(hass, layout, frozen_time):  # noqa: F811
+async def test_stale_bucket_cannot_confirm_activity(hass, layout, value, frozen_time):  # noqa: F811
     """A queued energy report cannot settle an unattributed stop."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
@@ -201,7 +202,7 @@ async def test_stale_bucket_cannot_confirm_activity(hass, layout, frozen_time): 
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
     assert 1 in cp._tx_indeterminate
     frozen_time["now"] += 300
-    delayed = _reading(40, 102)
+    delayed = _reading(40, value)
     reports = [delayed]
     voltage = _reading(40, 231, measurand="Voltage", unit="V")
     if layout == "together":
@@ -297,7 +298,7 @@ async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
     assert 1 not in cp._tx_indeterminate
 
 
-@pytest.mark.parametrize("value", ["", "   ", "invalid"])
+@pytest.mark.parametrize("value", ["", "   ", "invalid", "_101"])
 @pytest.mark.parametrize("second", [2, 30])
 async def test_invalid_periodic_total_is_not_zero(hass, value, second):
     """Invalid totals must not reset energy, change meter mode or block a retry."""
