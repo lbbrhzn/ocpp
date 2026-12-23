@@ -2011,7 +2011,7 @@ class ChargePoint(cp):
                     key = next(iter(details))
                 attributes = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
                 owner = attributes.get(om.location) or "Outlet"
-                if details.get(key) and (best_eair_idx is not None or owner == key[0]):
+                if details.get(key) and owner == key[0]:
                     attributes.update(details[key])
                     attributes[om.unit] = HA_ENERGY_UNIT
 

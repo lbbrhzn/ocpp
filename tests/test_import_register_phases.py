@@ -1291,3 +1291,31 @@ async def test_new_implicit_outlet_drops_inlet_details(hass):
     assert metric.value == 120
     assert metric.extra_attr.get("location", "Outlet") == "Outlet"
     assert "L1" not in metric.extra_attr
+
+
+async def test_direct_mode_releases_cumulative_clock_floor(hass):
+    """Clock reports after a mode switch carry session energy."""
+    cp = _mk_cp201(hass)
+    for second, value in enumerate([100000, 101000, 1500, 2000], 1):
+        item = {"value": value}
+        if second == 4:
+            item["context"] = "Sample.Clock"
+        cp._set_meter_values(
+            "Started" if second == 1 else "Updated", [_timed(second, [item])], 1, 1
+        )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_direct_outlet_keeps_inlet_phase_details(hass):
+    """A session-only Outlet total cannot describe a lifetime Inlet register."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(125, location="Inlet")])
+    tx = cp.on_start_transaction(1, "A", 0).transaction_id
+    _report(cp, [_sample(1, p) for p in ("L1", "L2", "L3")], tx)
+    await hass.async_block_till_done()
+    metric = cp._metrics[(1, REGISTER)]
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert metric.value == 125
+    assert "L1" not in metric.extra_attr

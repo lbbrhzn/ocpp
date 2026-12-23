@@ -41,6 +41,7 @@ from ocpp.v201.enums import (
 )
 
 from .chargepoint import (
+    SESSION_ENERGY_DETECT_TOLERANCE,
     SetVariableResult,
     MeasurandValue,
 )
@@ -1662,7 +1663,8 @@ class ChargePoint(cp):
         # Only a cumulative reading in this session establishes a floor.
         # The previous transaction's lifetime total may belong to another meter.
         # Session energy is rounded for display and can hide sub-Wh progress.
-        floor = self._cumulative_floor.get(port)
+        direct = port in self._session_energy_sources
+        floor = None if direct else self._cumulative_floor.get(port)
         for bucket, report in zip(buckets, reports, strict=True):
             totals = self._import_register_totals(bucket, multiphase=locations)
             index = self._best_energy_index(totals)
@@ -1671,7 +1673,10 @@ class ChargePoint(cp):
             item = totals[index]
             value = cp.get_energy_kwh(item)
             if not aligned(item):
-                if value > start:
+                if value < start - SESSION_ENERGY_DETECT_TOLERANCE:
+                    direct = True
+                    floor = None
+                elif not direct and value > start:
                     floor = value
                 continue
             try:
@@ -1687,9 +1692,9 @@ class ChargePoint(cp):
                 or (value < start and (delta == 0 or (delta is None and new_baseline)))
             ):
                 bucket[:] = [item for item in bucket if not aligned(item)]
-            elif value > start:
+            elif not direct and value > start:
                 floor = value
-        if floor is not None and port not in self._session_energy_sources:
+        if floor is not None:
             self._cumulative_floor[port] = floor
         else:
             self._cumulative_floor.pop(port, None)

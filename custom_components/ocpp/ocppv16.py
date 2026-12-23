@@ -3973,8 +3973,15 @@ class ChargePoint(cp):
 
         if track_register and latest is not None:
             self._last_register[connector_id] = latest
+        deferred_location = None
         if phases:
-            self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(phases)
+            register = self._metrics[(connector_id, DEFAULT_MEASURAND)]
+            owner = register.extra_attr.get(om.location) or "Outlet"
+            if register.value is None or latest is None or latest.location == owner:
+                # A later clock group in the batch can supersede these details.
+                register.extra_attr.update(phases)
+            else:
+                deferred_location = latest.location
         if track_register and not (
             processed or meter_values or tx_ended or has_activity or phases
         ):
@@ -3984,6 +3991,13 @@ class ChargePoint(cp):
             self.process_measurands(
                 meter_values, transaction_matches, connector_id, in_session=in_session
             )
+
+        if (
+            deferred_location
+            and register.extra_attr.get(om.location) == deferred_location
+        ):
+            for phase, value in phases.items():
+                register.extra_attr.setdefault(phase, value)
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
