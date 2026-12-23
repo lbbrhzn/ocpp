@@ -358,19 +358,8 @@ class ChargePoint(cp):
         return value if math.isfinite(value) else None
 
     def _reset_energy_mode(self, connector_id: int) -> None:
-        """Forget how the charger reports energy, to be detected again.
-
-        The mode is detected from MeterValues against a session's meter start,
-        so a detection made for an earlier transaction, or against a meter
-        start since replaced, must not decide how this one is read. The flag is
-        charger-wide, so it is kept while a transaction is still running on
-        another connector: that session may be the one it was detected on.
-        Connector 0 is the main meter and never holds a transaction of its own.
-        """
-        if not any(
-            tx for conn, tx in self._active_tx.items() if conn not in (0, connector_id)
-        ):
-            self._charger_reports_session_energy = False
+        """Forget only the mode inferred from this connector's previous baseline."""
+        self._session_energy_sources.discard(connector_id)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
@@ -506,7 +495,10 @@ class ChargePoint(cp):
     def _apply_stop_energy(self, connector_id: int, meter_stop) -> None:
         """Set the session's energy from the meter reading at its stop."""
         ms_key = (connector_id, csess.meter_start)
-        if self._metrics[ms_key].value is None or self._charger_reports_session_energy:
+        if (
+            self._metrics[ms_key].value is None
+            or connector_id in self._session_energy_sources
+        ):
             return
         try:
             session_kwh = int(meter_stop) / 1000.0 - float(self._metrics[ms_key].value)
