@@ -2933,14 +2933,16 @@ class ChargePoint(cp):
         # Telemetry at the same instant as a repeated register is not new
         # activity, even when sent in a separate group or message.
         fresh = previous is None or stamp is None or stamp > previous
-        # Invalid scalar totals must not become zero through the generic
-        # parser or settle an uncertain stop. Leave other telemetry alone.
+        # A malformed clock total must not overwrite provisional Outlet
+        # energy. Keep the usual clock fallback outside mixed starts.
+        contexts = (
+            ("Sample.Periodic", "Sample.Clock") if mixed_start else ("Sample.Periodic",)
+        )
         samples = [
             sample
             for sample in samples
             if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or sample.get(om.context, "Sample.Periodic")
-            not in ("Sample.Periodic", "Sample.Clock")
+            or sample.get(om.context, "Sample.Periodic") not in contexts
             or sample.get(om.phase) is not None
             or (
                 sample.get("format", "Raw") == "Raw"
@@ -2954,7 +2956,7 @@ class ChargePoint(cp):
         phase_owner = None
         phase_detail = None
         energy = self._initial_imports(samples)
-        if mixed_start and (latest is None or latest.highest is None):
+        if (mixed_start and latest is None) or (latest and latest.highest is None):
             # Inlet activity cannot initialize a periodic Outlet register.
             # Retain the original samples for clock and replay checks.
             energy = [s for s in energy if s.get(om.location, "Outlet") == "Outlet"]
@@ -2970,7 +2972,14 @@ class ChargePoint(cp):
                     latest is None
                     or (latest.location != "Outlet" and location == "Outlet")
                     or (
-                        latest.highest is None and latest.location == location and fresh
+                        latest.highest is None
+                        and latest.location == location
+                        and fresh
+                        and (
+                            mixed_start
+                            or latest.evidence_stamp is None
+                            or (stamp is not None and stamp > latest.evidence_stamp)
+                        )
                     )
                 )
                 and location not in multiphase
