@@ -1730,6 +1730,21 @@ class ChargePoint(cp):
             and start is not None
             and self._reaches_meter_start(reading.value, start)
         ):
+            if reading.context == "Sample.Clock" and (
+                meter.register is None or meter.register.highest is None
+            ):
+                # A subsequent isolated L1 must exceed this cumulative total
+                # before it can stand in for the whole Outlet register.
+                total = Decimal(str(reading.value))
+                meter.register = _Register(
+                    self._register_time(timestamp),
+                    total,
+                    total,
+                    "Outlet",
+                    evidence_stamp=meter.register.evidence_stamp
+                    if meter.register
+                    else None,
+                )
             meter.first_direct = None
             meter.direct = meter.mixed_start = False
         if meter.first_direct is None:
@@ -3004,16 +3019,7 @@ class ChargePoint(cp):
                 and (
                     latest is None
                     or (latest.location != "Outlet" and location == "Outlet")
-                    or (
-                        latest.highest is None
-                        and latest.location == location
-                        and fresh
-                        and (
-                            mixed_start
-                            or latest.evidence_stamp is None
-                            or (stamp is not None and stamp > latest.evidence_stamp)
-                        )
-                    )
+                    or (mixed_start and latest.highest is None and location == "Outlet")
                 )
                 and location not in multiphase
                 and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
@@ -3080,7 +3086,10 @@ class ChargePoint(cp):
             latest is not None
             and (
                 not totals
-                or (mixed_start and all(place == "Inlet" for place, _ in totals))
+                or (
+                    latest.location == "Outlet"
+                    and all(place == "Inlet" for place, _ in totals)
+                )
             )
             and len(phase_samples) == 1
             and latest.highest is not None
