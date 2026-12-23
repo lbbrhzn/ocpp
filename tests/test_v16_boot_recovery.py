@@ -859,3 +859,20 @@ async def test_second_boot_preserves_stopped_total(hass):
 
     await _trigger(hass, cp, report)
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 105
+
+
+@pytest.mark.parametrize("phase", ["L1", "L1-N"])
+async def test_phase_cannot_correct_scalar_boundary(hass, phase):
+    """The latest unphased total wins over its separately reported legs."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    for sample in (
+        _reading(9, 101, phase=phase),
+        _reading(10, 105),
+        _reading(10, 34, phase=phase),
+        _reading(10, 35, phase="L2"),
+    ):
+        cp.on_meter_values(1, [sample], transaction_id=tx)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 5

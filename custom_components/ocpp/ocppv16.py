@@ -2990,10 +2990,9 @@ class ChargePoint(cp):
             and (stamp is None or new_time)
             and not (latest and latest.rejects(stamp)),
         )
-        if current and (
-            (latest and current.location == latest.location and latest.single_phase)
-            or (promoted and activity)
-        ):
+        # Only a promoted phase can be corrected by another phase at the
+        # same instant. An unphased register starts a new scalar boundary.
+        if current and promoted and activity and current.stamp == stamp:
             current = current._replace(single_phase=True)
         if (
             secondary
