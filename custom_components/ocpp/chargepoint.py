@@ -1286,9 +1286,13 @@ class ChargePoint(cp):
         # generation to non-polling entities even on an existing connection.
         self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
-            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
-            if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+            self._handle_unsolicited_boot()
+
+    def _handle_unsolicited_boot(self):
+        """Notify Home Assistant when the charger initiates a boot."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True
@@ -1555,7 +1559,13 @@ class ChargePoint(cp):
             if key in self._metrics:
                 self._metrics[key].value = 0
 
-    def process_phases(self, data: list[MeasurandValue], connector_id: int = 0):
+    def process_phases(
+        self,
+        data: list[MeasurandValue],
+        connector_id: int = 0,
+        *,
+        is_transaction: bool = False,
+    ):
         """Process per-phase MeterValues and aggregate them into per-connector metrics.
 
         Rules:
@@ -1595,9 +1605,17 @@ class ChargePoint(cp):
             if measurand not in measurand_data:
                 measurand_data[measurand] = {}
 
+            if measurand == DEFAULT_MEASURAND and unit in (None, DEFAULT_ENERGY_UNIT):
+                # Replay stores phase details in kWh. Normalize before summing
+                # so live attributes and the aggregate use the same unit.
+                value = self.get_energy_kwh(item)
+                unit = HA_ENERGY_UNIT
+
             if unit is not None:
                 measurand_data[measurand][om.unit] = unit
-                self._metrics[(target_cid, measurand)].unit = unit
+                # A deferred energy total must keep its previous unit until commit.
+                if measurand != DEFAULT_MEASURAND:
+                    self._metrics[(target_cid, measurand)].unit = unit
                 self._metrics[(target_cid, measurand)].extra_attr[om.unit] = unit
 
             measurand_data[measurand][phase] = value
@@ -1694,11 +1712,22 @@ class ChargePoint(cp):
                 metric_unit = phase_info.get(om.unit)
 
                 if metric_unit == DEFAULT_POWER_UNIT:
-                    self._metrics[(target_cid, metric)].value = metric_value / 1000
-                    self._metrics[(target_cid, metric)].unit = HA_POWER_UNIT
+                    metric_value /= 1000
+                    metric_unit = HA_POWER_UNIT
                 elif metric_unit == DEFAULT_ENERGY_UNIT:
-                    self._metrics[(target_cid, metric)].value = metric_value / 1000
-                    self._metrics[(target_cid, metric)].unit = HA_ENERGY_UNIT
+                    metric_value /= 1000
+                    metric_unit = HA_ENERGY_UNIT
+                if metric == DEFAULT_MEASURAND:
+                    # An aggregate already selected by the phase parser also
+                    # supersedes any deferred scalar write to this register.
+                    self._write_metric(
+                        target_cid,
+                        metric,
+                        metric_value,
+                        metric_unit,
+                        {key: val for key, val in phase_info.items() if key != om.unit},
+                        is_transaction,
+                    )
                 else:
                     self._metrics[(target_cid, metric)].value = metric_value
                     self._metrics[(target_cid, metric)].unit = metric_unit
@@ -1709,6 +1738,68 @@ class ChargePoint(cp):
         if (measurand_value.unit == "Wh") or (measurand_value.unit is None):
             return measurand_value.value / 1000
         return measurand_value.value
+
+    @staticmethod
+    def _best_energy_index(bucket: list[MeasurandValue], *, exclude=None) -> int | None:
+        """Choose the same energy register for the baseline and live sensors."""
+        # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
+        best_eair_idx = None
+        best_pr = -1
+        best_val = None
+        for j, sv in enumerate(bucket):
+            meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+            if meas != DEFAULT_MEASURAND:
+                continue
+            ctx = sv.context or ReadingContext.sample_periodic.value
+            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
+            if ctx == ReadingContext.transaction_begin.value:
+                continue
+            try:
+                kwh = float(
+                    ChargePoint.get_energy_kwh(
+                        MeasurandValue(
+                            meas,
+                            sv.value,
+                            sv.phase,
+                            sv.unit,
+                            ctx,
+                            sv.location,
+                        )
+                    )
+                )
+            except Exception:
+                continue
+            if kwh < 0.0 or kwh != kwh:
+                continue
+            if exclude is not None and exclude(sv, kwh, ctx):
+                continue
+            pr = 0
+            if ctx == ReadingContext.transaction_end.value:
+                pr = 3
+            elif ctx == ReadingContext.sample_periodic.value:
+                pr = 2
+            elif ctx == ReadingContext.sample_clock.value:
+                pr = 1
+            if (pr > best_pr) or (
+                pr == best_pr and (best_val is None or kwh > best_val)
+            ):
+                best_pr = pr
+                best_val = kwh
+                best_eair_idx = j
+        return best_eair_idx
+
+    def _set_session_energy(self, port, value, unit):
+        """Publish the energy from a selected transaction register."""
+        metric = self._metrics[(port, csess.session_energy)]
+        metric.value = value
+        metric.unit = unit
+
+    def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
+        """Publish a selected, normalized reading without replacing phase details."""
+        metric = self._metrics[(port, measurand)]
+        metric.value = value
+        metric.unit = unit
+        metric.extra_attr.update(attributes)
 
     def _energy_source(self, connector_id: int) -> int:
         """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
@@ -1744,87 +1835,28 @@ class ChargePoint(cp):
             }
         )
         for bucket in meter_values:
-            # Pre-scan: Count how many distinct phases are reported for the main energy register
-            eair_phases = set()
-            for v in bucket:
-                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
-                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
-                    eair_phases.add(v.phase)
+            eair_phases = {
+                v.phase
+                for v in bucket
+                if (v.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND and v.phase
+            }
 
-            # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
-            best_eair_idx = None
-            best_pr = -1
-            best_val = None
-            for j, sv in enumerate(bucket):
-                meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
-                if meas != DEFAULT_MEASURAND:
-                    continue
-                ctx = sv.context or ReadingContext.sample_periodic.value
-                # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
-                if ctx == ReadingContext.transaction_begin.value:
-                    continue
-                try:
-                    kwh = float(
-                        ChargePoint.get_energy_kwh(
-                            MeasurandValue(
-                                meas,
-                                sv.value,
-                                sv.phase,
-                                sv.unit,
-                                ctx,
-                                sv.location,
-                            )
-                        )
-                    )
-                except Exception:
-                    continue
-                if kwh < 0.0 or kwh != kwh:
-                    continue
-                # A charger can send a sample that is not attributed to the
-                # running transaction: one tagged with an id that is no longer
-                # the connector's (two StartTransactions seconds apart), or one
-                # with no id at all (#2233). On a charger that reports session
-                # energy in this measurand, it carries session energy. Below
-                # the lifetime total it cannot be the current total on any
-                # charger. Writing it would make the total_increasing sensor
-                # drop and climb back, and statistics count the whole lifetime
-                # total again on the way up. Chargers that report session
-                # energy send the lifetime total clock-aligned, so a
-                # Sample.Clock reading is always a candidate, and a
-                # clock-aligned total beside such a reading is still taken.
-                if self._eair_phase(
-                    sv.phase, eair_phases
+            def exclude(sample, kwh, context):
+                # Filter before ranking so a valid clock total can still win.
+                return self._eair_phase(
+                    sample.phase, eair_phases
                 ) is None and self._unattributed_session_energy(
                     connector_id,
                     kwh,
                     HA_ENERGY_UNIT,
-                    ctx,
+                    context,
                     is_transaction=is_transaction,
                     in_session=in_session,
-                ):
-                    _LOGGER.debug(
-                        "%s[%s]: Energy.Active.Import.Register sample %s kWh "
-                        "during a transaction it is not attributed to is below "
-                        "the lifetime total. Treating it as session energy and "
-                        "not as the lifetime total.",
-                        self.id,
-                        connector_id,
-                        kwh,
-                    )
-                    continue
-                pr = 0
-                if ctx == ReadingContext.transaction_end.value:
-                    pr = 3
-                elif ctx == ReadingContext.sample_periodic.value:
-                    pr = 2
-                elif ctx == ReadingContext.sample_clock.value:
-                    pr = 1
-                if (pr > best_pr) or (
-                    pr == best_pr and (best_val is None or kwh > best_val)
-                ):
-                    best_pr = pr
-                    best_val = kwh
-                    best_eair_idx = j
+                )
+
+            best_eair_idx = self._best_energy_index(
+                bucket, exclude=exclude if in_session and not is_transaction else None
+            )
 
             unprocessed: list[MeasurandValue] = []
 
@@ -1925,28 +1957,24 @@ class ChargePoint(cp):
                     )
 
                     if not skip_eair:
-                        # Normal write
-                        self._metrics[(target_cid, measurand)].value = value
-                        self._metrics[(target_cid, measurand)].unit = unit
+                        attributes = {om.context: context}
                         if location is not None:
-                            self._metrics[(target_cid, measurand)].extra_attr[
-                                om.location
-                            ] = location
-                        self._metrics[(target_cid, measurand)].extra_attr[
-                            om.context
-                        ] = context
+                            attributes[om.location] = location
+                        self._write_metric(
+                            target_cid,
+                            measurand,
+                            value,
+                            unit,
+                            attributes,
+                            is_transaction,
+                        )
 
                     # Session handling, only for EAIR during a transaction (per-connector)
                     if is_transaction and is_eair:
                         if source in self._session_energy_sources:
                             # Charger reports session energy directly; ignore Transaction.Begin.
                             if context != ReadingContext.transaction_begin.value:
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = value
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
+                                self._set_session_energy(target_cid, value, unit)
                                 self._metrics[
                                     (target_cid, csess.session_energy)
                                 ].extra_attr[cstat.id_tag.name] = self._metrics[
@@ -1958,26 +1986,23 @@ class ChargePoint(cp):
                             if ms_metric.value is None:
                                 ms_metric.value = value
                                 ms_metric.unit = unit
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = 0.0
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
+                                self._set_session_energy(target_cid, 0.0, unit)
                             elif ms_metric.unit == unit:
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = max(
-                                    0.0, round(1000 * (value - ms_metric.value)) / 1000
+                                self._set_session_energy(
+                                    target_cid,
+                                    max(
+                                        0.0,
+                                        round(1000 * (value - ms_metric.value)) / 1000,
+                                    ),
+                                    unit,
                                 )
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
                 else:
                     unprocessed.append(sampled_value)
 
             try:
-                self.process_phases(unprocessed, connector_id)
+                self.process_phases(
+                    unprocessed, connector_id, is_transaction=is_transaction
+                )
             except TypeError:
                 self.process_phases(unprocessed)
 

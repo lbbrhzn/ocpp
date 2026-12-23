@@ -2,12 +2,16 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import logging
 import math
+import re
 
 import time
+from typing import NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -46,6 +50,7 @@ from ocpp.v16.enums import (
 )
 
 from .chargepoint import (
+    SESSION_ENERGY_DETECT_TOLERANCE,
     OcppVersion,
     MeasurandValue,
     SetVariableResult,
@@ -158,6 +163,57 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     return supports_amps, supports_watts
 
 
+class _Register(NamedTuple):
+    """Keep the original reading at the time boundary through clock rollback."""
+
+    stamp: tuple[datetime, str] | None
+    original: Decimal | None
+    highest: Decimal | None
+    location: str
+    evidence_stamp: tuple[datetime, str] | None = None
+    rejected: tuple[tuple[datetime, str], ...] = ()
+    single_phase: bool = False
+    phase_boundary: bool = False
+
+    def rejects(self, stamp):
+        """Include discarded timestamps compacted into the history boundary."""
+        return stamp is not None and (
+            stamp in self.rejected
+            or (self.rejected_until is not None and stamp <= self.rejected_until)
+        )
+
+    rejected_until: tuple[datetime, str] | None = None
+    clock_resolved: bool = False
+
+
+@dataclass
+class _BootMeter:
+    """Bound the tentative new clock to one summary per existing connector."""
+
+    register: _Register | None = None
+    baseline: float | None = None
+    # At most three observations per port, ordered by arrival across ports.
+    lifetime: tuple[int, MeasurandValue] | None = None
+    independent_location: str | None = None
+    independent_sequence: int = -1
+    live_phase_location: str | None = None
+    clock_location: str | None = None
+    deferred_phases: dict[str, dict[str, float]] = field(default_factory=dict)
+    replay_phase_location: str | None = None
+    first_direct: tuple[int, MeasurandValue] | None = None
+    latest: tuple[int, MeasurandValue] | None = None
+    multiphase: set[str] = field(default_factory=set)
+    phases: dict[str, float] = field(default_factory=dict)
+    has_activity: bool = False
+    confirmed_while_held: bool = False
+    direct: bool = False
+    mixed_start: bool = False
+    direct_before_boot: bool = field(init=False)
+
+    def __post_init__(self):
+        self.direct_before_boot = self.direct
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -181,6 +237,17 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._multiphase_locations: dict[int, set[str]] = {}
+        self._last_register: dict[int, _Register] = {}
+        self._pending_totals: (
+            dict[int, tuple[_BootMeter, float, str | None, dict]] | None
+        ) = None
+        self._mixed_start: set[int] = set()
+        self._stopped_energy: dict[int, tuple[float, bool]] = {}
+        self._boot_registers: dict[int, _BootMeter] = {}
+        self._boot_lock = asyncio.Lock()
+        self._boot_report_deadline = 0.0
+        self._pending_boot_generation: int | None = None
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
@@ -359,6 +426,7 @@ class ChargePoint(cp):
 
     def _reset_energy_mode(self, connector_id: int) -> None:
         """Forget only the mode inferred from this connector's previous baseline."""
+        self._mixed_start.discard(connector_id)
         self._session_energy_sources.discard(connector_id)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
@@ -469,7 +537,7 @@ class ChargePoint(cp):
 
     def _clear_transaction_state(
         self, connector_id: int, transaction_id: int, stop_reason=None
-    ) -> None:
+    ) -> _BootMeter | None:
         """Forget the connector's transaction: the per-connector part of a stop."""
         if int(self._active_tx.get(connector_id, 0) or 0) <= int(transaction_id or 0):
             # A stop can be the first to name the session after a restart, and
@@ -487,17 +555,26 @@ class ChargePoint(cp):
             self._persisted_meter_start.pop(connector_id, None)
         self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
+        self._multiphase_locations.pop(connector_id, None)
+        self._last_register.pop(connector_id, None)
+        meter = self._retire_boot_meter(connector_id)
         self._tx_indeterminate.discard(connector_id)
         self._metrics[(connector_id, cstat.id_tag)].value = ""
         self._metrics[(connector_id, csess.transaction_id)].value = 0
         self._metrics[(connector_id, cstat.stop_reason)].value = stop_reason
 
-    def _apply_stop_energy(self, connector_id: int, meter_stop) -> None:
+        return meter
+
+    def _apply_stop_energy(self, connector_id: int, meter_stop, meter=None) -> None:
         """Set the session's energy from the meter reading at its stop."""
         ms_key = (connector_id, csess.meter_start)
-        if (
-            self._metrics[ms_key].value is None
-            or connector_id in self._session_energy_sources
+        if self._metrics[ms_key].value is None or (
+            connector_id in self._session_energy_sources
+            and (
+                meter is None
+                or meter.direct_before_boot
+                or not self._metrics[ms_key].value
+            )
         ):
             return
         try:
@@ -509,6 +586,20 @@ class ChargePoint(cp):
         # so keep the session value already derived instead of publishing a
         # negative or the raw register.
         if session_kwh < 0:
+            # Keep the last attributable observation, never its mode.
+            if meter and meter.latest and meter.baseline is not None:
+                value = meter.latest[1].value
+                # A raw direct value may be an older cumulative reading.
+                # Only replay it if the alternate clock is validated.
+                tentative = (
+                    meter.direct and connector_id not in self._session_energy_sources
+                )
+                energy = (
+                    value
+                    if meter.direct
+                    else max(0.0, round(value - meter.baseline, 3))
+                )
+                self._stopped_energy[connector_id] = (energy, tentative)
             return
         self._metrics[(connector_id, csess.session_energy)].value = session_kwh
 
@@ -625,13 +716,13 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "sent its own closing meter values"
                 )
-            self._clear_transaction_state(
+            meter = self._clear_transaction_state(
                 connector_id,
                 self._active_tx.get(connector_id, 0),
                 pending.get("reason") if pending else None,
             )
             if pending is not None:
-                self._apply_stop_energy(connector_id, pending.get("meter_stop"))
+                self._apply_stop_energy(connector_id, pending.get("meter_stop"), meter)
             self._zero_flow_measurands(connector_id)
         self._schedule_tx_store_save()
 
@@ -903,17 +994,948 @@ class ChargePoint(cp):
                 )
         return features
 
-    async def trigger_boot_notification(self):
-        """Trigger a boot notification."""
-        req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
-            self.triggered_boot_notification = True
+    def _set_session_energy(self, port, value, unit):
+        """Only an actual energy update supersedes the closing fallback."""
+        self._stopped_energy.pop(port, None)
+        super()._set_session_energy(port, value, unit)
+
+    def _retire_boot_meter(self, port, *, closing=False):
+        """Discard provisional mode evidence with the transaction that supplied it."""
+        if not closing:
+            self._stopped_energy.pop(port, None)
+        meter = self._boot_registers.pop(port, None)
+        if meter and self._pending_totals and port in self._pending_totals:
+            # The lifetime write outlives the transaction that supplied it.
+            owner, _, _, attributes = self._pending_totals[port]
+            if owner is meter:
+                location = attributes.get(om.location) or "Outlet"
+                attributes.update(meter.deferred_phases.get(location, {}))
+
+        return meter
+
+    def _reset_protocol_generation_state(self) -> None:
+        """Expire boot requests on reconnect without discarding meter history."""
+        self.triggered_boot_notification = False
+        self._pending_boot_generation = None
+        # A silent reconnect retains the live register and rejects duplicates.
+        self._finish_boot_window()
+
+    def _finish_boot_window(self):
+        """Keep live totals and confirmed activity when another boot takes over."""
+        self._settle_boot_totals(accepted=True)
+        # Activity after an unattributed stop can identify a running transaction
+        # even though its provisional meter clock cannot survive reconnect.
+        for port, meter in self._boot_registers.items():
+            if meter.confirmed_while_held and self._active_tx.get(port):
+                self._resolve_indeterminate(port, running=True)
+        self._boot_registers.clear()
+
+    def _handle_unsolicited_boot(self):
+        """Reset the meter clock only on a spontaneous boot."""
+        self._finish_boot_window()
+        self._multiphase_locations.clear()
+        self._last_register.clear()
+        super()._handle_unsolicited_boot()
+
+    def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
+        """Hold only lifetime writes that could be session energy on the new clock."""
+        pending = self._pending_totals
+        meter = (
+            self._boot_registers.get(port) if measurand == DEFAULT_MEASURAND else None
+        )
+        if meter and meter.clock_location and om.context not in attributes:
+            # The generic phase aggregator supplies only the phase values.
+            attributes = {
+                **attributes,
+                om.location: meter.clock_location,
+                om.context: "Sample.Clock",
+            }
+        if pending is None:
+            if meter and meter.independent_location:
+                # Replay still needs the old reading for session calculations,
+                # but an independent total arrived after that reading.
+                return
+        elif measurand == DEFAULT_MEASURAND:
+            if meter and not is_transaction:
+                phases = {
+                    key: val
+                    for key, val in attributes.items()
+                    if key not in (om.context, om.location)
+                }
+                meter.phases.update(phases)
+                # A phase detail is not evidence that the earlier total was
+                # superseded. Scalar writes always carry a reading context.
+                if om.context not in attributes and phases.keys() not in (
+                    {"L1", "L2", "L3"},
+                    {"L1-N", "L2-N", "L3-N"},
+                ):
+                    return
+                meter.independent_location = attributes.get(om.location) or "Outlet"
+                attributes = {**attributes, om.location: meter.independent_location}
+                meter.independent_sequence = self._boot_sequence
+            if (
+                is_transaction
+                and meter
+                and (meter.direct or meter.independent_location)
+            ):
+                # The lifetime sensor outlives StopTransaction. Keep one write
+                # per port and leave phase updates on the live metric.
+                pending[port] = (
+                    meter,
+                    value,
+                    unit,
+                    {
+                        key: val
+                        for key, val in attributes.items()
+                        if key in (om.context, om.location)
+                    },
+                )
+                return
+            # A newer total from the station or connector takes precedence.
+            pending.pop(port, None)
+        if meter and om.context in attributes:
+            self._select_live_phases(
+                port, meter, attributes.get(om.location) or "Outlet"
+            )
+        super()._write_metric(port, measurand, value, unit, attributes, is_transaction)
+
+    def _visible_location(self, port, meter):
+        """Use the location already visible in HA for the first boot sample."""
+        return meter.live_phase_location or self._metrics[
+            (port, DEFAULT_MEASURAND)
+        ].extra_attr.get(om.location, "Outlet")
+
+    def _select_live_phases(self, port, meter, location):
+        """Keep published phase attributes on the same meter as the total."""
+        if self._visible_location(port, meter) != location:
+            self._clear_register_phases(port)
+        meter.live_phase_location = location
+        if deferred := meter.deferred_phases.pop(location, None):
+            self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(deferred)
+
+    def _settle_boot_totals(self, accepted):
+        """Release held totals unless the new clock will replay their transaction."""
+        # A retired transaction cannot replay its final observation. The
+        # trigger reply says nothing about which boot supplied that evidence.
+        if self._stopped_energy:
+            for port, (value, tentative) in self._stopped_energy.items():
+                if accepted and tentative:
+                    continue
+                self._metrics[(port, csess.session_energy)].value = value
+            self.hass.async_create_task(self.update(self.settings.cpid))
+        self._stopped_energy.clear()
+        pending, self._pending_totals = self._pending_totals, None
+        if not accepted:
+            for meter in self._boot_registers.values():
+                meter.deferred_phases.clear()
+            # A stopped transaction has no replay record. Its last live
+            # lifetime write still belongs to the connector.
+            pending = {
+                port: write
+                for port, write in (pending or {}).items()
+                if self._boot_registers.get(port) is not write[0]
+            }
+        if pending:
+            for port, (owner, value, unit, attributes) in pending.items():
+                location = attributes.get(om.location) or "Outlet"
+                if self._boot_registers.get(port) is owner:
+                    self._select_live_phases(port, owner, location)
+                elif (
+                    self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.get(
+                        om.location, "Outlet"
+                    )
+                    != location
+                ):
+                    self._clear_register_phases(port)
+                super()._write_metric(
+                    port, DEFAULT_MEASURAND, value, unit, attributes, True
+                )
+            self.hass.async_create_task(self.update(self.settings.cpid))
+
+    @classmethod
+    def _phase_value(cls, sample):
+        """Read a raw import phase in kWh without mistaking it for a total."""
+        if sample.get("format", "Raw") != "Raw" or sample.get(om.phase) not in (
+            "L1",
+            "L2",
+            "L3",
+            "L1-N",
+            "L2-N",
+            "L3-N",
+        ):
+            return None
+        value = cls._periodic_total(
+            {**sample, om.phase: None, om.context: "Sample.Periodic"}
+        )
+        return None if value is None else float(value)
+
+    def _live_clock_samples(self, port, samples, phases, latest):
+        """Keep incomplete clock groups out of the generic phase sum."""
+        legs = [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.context) == "Sample.Clock"
+            and s.get(om.phase)
+        ]
+        if not legs:
+            return samples
+        known = self._multiphase_locations.get(port, set())
+        if self._complete_phases(legs):
+            return samples
+        excluded = set()
+        for leg in legs:
+            location = leg.get(om.location, "Outlet")
+            value = self._phase_value(leg)
+            if location in known or value is None or len(legs) > 1:
+                excluded.add(id(leg))
+                if value is not None and location == (
+                    latest.location if latest else "Outlet"
+                ):
+                    phases[leg[om.phase]] = value
+        return [s for s in samples if id(s) not in excluded]
+
+    def _boot_phase_samples(self, port, meter, samples, *, live=True, replay=True):
+        """Select one coherent phase total and retain details in arrival order."""
+        groups = {}
+        details = {}
+        unphased = []
+        count = 0
+        for sample in samples:
+            if (
+                sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or sample.get(om.phase) is None
+            ):
+                unphased.append(sample)
+                continue
+            count += 1
+            location = sample.get(om.location, "Outlet")
+            context = sample.get(om.context, "Sample.Periodic")
+            if location not in (
+                "Outlet",
+                "Inlet",
+                "EV",
+                "Body",
+                "Cable",
+            ) or not isinstance(context, str):
+                continue
+            value = self._phase_value(sample)
+            # A historical baseline can identify a multiphase meter without
+            # contributing to its live register or phase attributes.
+            if value is not None and sample[om.phase] in ("L2", "L3", "L2-N", "L3-N"):
+                if replay:
+                    meter.multiphase.add(location)
+                if live:
+                    self._multiphase_locations.setdefault(port, set()).add(location)
+
+            if context == ReadingContext.transaction_begin.value:
+                continue
+            group = groups.setdefault((location, context), [])
+            group.append((sample, value))
+            if value is not None:
+                details.setdefault(location, {})[sample[om.phase]] = value
+        if not count:
+            return samples
+
+        previous = self._last_register.get(port)
+        live_location = previous.location if previous else None
+        replay_location = (
+            meter.latest[1].location
+            if meter.latest
+            else meter.register.location
+            if meter.register
+            else live_location
+        )
+
+        if live and replay and meter.independent_location:
+            live_location = replay_location = meter.independent_location
+
+        # Only one location can own the register. A partial group must never
+        # supply a missing leg to another context or another meter.
+        totals = [
+            s
+            for s in unphased
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.context) != ReadingContext.transaction_begin.value
+            and s.get("format", "Raw") == "Raw"
+            and s.get(om.location, "Outlet")
+            in ("Outlet", "Inlet", "EV", "Body", "Cable")
+            and self._periodic_total({**s, om.context: "Sample.Periodic"}) is not None
+        ]
+        explicit_locations = [s.get(om.location, "Outlet") for s in totals]
+        for (location, context), group in groups.items():
+            keys = [sample[om.phase] for sample, value in group if value is not None]
+            if len(keys) != len(group):
+                continue
+            complete = len(keys) == 3 and set(keys) in (
+                {"L1", "L2", "L3"},
+                {"L1-N", "L2-N", "L3-N"},
+            )
+            single = (
+                count == 1
+                and not explicit_locations
+                and keys[0] in ("L1", "L1-N")
+                and location not in meter.multiphase
+                and location not in self._multiphase_locations.get(port, ())
+            )
+            if not (complete or single):
+                continue
+            if any(
+                s.get(om.location, "Outlet") == location
+                and s.get(om.context, "Sample.Periodic") == context
+                for s in totals
+            ):
+                continue
+            if not (live and replay):
+                active = live_location if live else replay_location
+                if active and location != active and location != "Outlet":
+                    continue
+                # Transaction-bound samples still need the live phase parser.
+                return [
+                    s
+                    for s in samples
+                    if s in unphased or any(s is item for item, _ in group)
+                ]
+            totals.append(
+                {
+                    om.measurand: DEFAULT_MEASURAND,
+                    om.location: location,
+                    om.context: context,
+                    om.value: str(sum(value for _, value in group)),
+                    om.unit: "kWh",
+                }
+            )
+
+        if live and replay:
+            # An independent total updates both timelines. Select its meter
+            # before comparing explicit and derived totals in each context.
+            owner = replay_location or live_location
+            if any(s.get(om.location, "Outlet") == "Outlet" for s in totals):
+                owner = "Outlet"
+            elif explicit_locations:
+                owner = explicit_locations[0]
+            elif not owner:
+                owner = next((s.get(om.location, "Outlet") for s in totals), None)
+            unphased = [
+                s
+                for s in unphased
+                if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            ]
+            unphased.extend(
+                s for s in totals if not owner or s.get(om.location, "Outlet") == owner
+            )
+            if any(
+                s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                for s in unphased
+            ):
+                live_location = replay_location = owner
+        if replay:
+            if values := details.get(replay_location or "Outlet"):
+                if meter.replay_phase_location != (replay_location or "Outlet"):
+                    meter.phases.clear()
+                meter.replay_phase_location = replay_location or "Outlet"
+                meter.phases.update(values)
+        if live:
+            attributes = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
+            if values := details.get(live_location or "Outlet"):
+                self._select_live_phases(port, meter, live_location or "Outlet")
+                attributes.update(values)
+                attributes[om.unit] = HA_ENERGY_UNIT
+        return unphased
+
+    @staticmethod
+    def _clock_phase_group(samples):
+        """Keep clock details on the timeline that selected the group."""
+        return samples and all(
+            s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                s.get(om.phase)
+                and s.get(om.context) == ReadingContext.sample_clock.value
+            )
+            for s in samples
+        )
+
+    @classmethod
+    def _complete_phases(cls, samples, context="Sample.Clock", *, exact=False):
+        """Recognize a complete raw register from one context and location."""
+        energy = [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+        ]
+        if len(energy) != 3:
+            return None
+        location = energy[0].get(om.location, "Outlet")
+        phases = {}
+        for sample in energy:
+            phase = sample.get(om.phase)
+            if (
+                sample.get(om.context, "Sample.Periodic") != context
+                or sample.get("format", "Raw") != "Raw"
+                or sample.get(om.location, "Outlet") != location
+                or not isinstance(phase, str)
+            ):
+                return None
+            value = cls._periodic_total(
+                {**sample, om.context: "Sample.Periodic", om.phase: None}
+            )
+            if value is None:
+                return None
+            phases[phase] = (
+                value if exact or context == "Sample.Periodic" else float(value)
+            )
+        if phases.keys() not in ({"L1", "L2", "L3"}, {"L1-N", "L2-N", "L3-N"}):
+            return None
+        return phases
+
+    @classmethod
+    def _raw_import_samples(cls, samples, *, allow_phases=True):
+        """Remove opaque readings before conversion loses their format."""
+
+        def group(s):
+            return (s.get(om.location, "Outlet"), s.get(om.context, "Sample.Periodic"))
+
+        signed_locations = {
+            s.get(om.location, "Outlet")
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.phase)
+            and s.get("format", "Raw") != "Raw"
+            and isinstance(s.get(om.location, "Outlet"), str)
+        }
+        # A partial group must not become a single-phase total when
+        # evidence from another context on this meter is filtered out.
+        groups = {}
+        if signed_locations:
+            for s in samples:
+                location, context = group(s)
+                if (
+                    s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    and s.get(om.phase)
+                    and isinstance(location, str)
+                    and location in signed_locations
+                    and isinstance(context, str)
+                ):
+                    groups.setdefault((location, context), []).append(s)
+        multiple = {
+            location
+            for (location, _), legs in groups.items()
+            if any(leg[om.phase] not in ("L1", "L1-N") for leg in legs)
+        }
+        excluded = {
+            id(leg)
+            for (location, context), legs in groups.items()
+            if location in multiple
+            if not cls._complete_phases(legs, context)
+            for leg in legs
+        }
+        return [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or (
+                s.get("format", "Raw") == "Raw"
+                and s.get(om.location, "Outlet")
+                in ("Outlet", "Inlet", "EV", "Body", "Cable")
+                and (allow_phases or not s.get(om.phase))
+                and id(s) not in excluded
+            )
+        ]
+
+    @staticmethod
+    def _phase_sum(legs):
+        """Keep small increments over the finite float exponent span."""
+        with localcontext() as ctx:
+            ctx.prec = max(
+                650, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
+            )
+            return sum(legs.values())
+
+    @classmethod
+    def _periodic_phase_totals(cls, samples):
+        """Give complete periodic groups the same ordering as scalar readings."""
+        groups = {}
+        explicit = set()
+        for sample in samples:
+            if (
+                sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or sample.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            ):
+                continue
+            location = sample.get(om.location, "Outlet")
+            if location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
+                continue
+            if sample.get(om.phase) is not None:
+                groups.setdefault(location, []).append(sample)
+            elif cls._periodic_total(sample) is not None:
+                explicit.add(location)
+        for location, group in groups.items():
+            if location not in explicit and (
+                legs := cls._complete_phases(group, "Sample.Periodic")
+            ):
+                total = cls._phase_sum(legs)
+                # Preserve the order relative to other telemetry. A voltage
+                # following a zero baseline can establish direct reporting.
+                samples.insert(
+                    samples.index(group[-1]) + 1,
+                    {**group[-1], om.phase: None, om.unit: "kWh", om.value: str(total)},
+                )
+
+        # Keep a secondary periodic reading for replay detection even if
+        # the aligned outlet group owns the energy sensors.
+        locations = {
+            s.get(om.location, "Outlet")
+            for s in samples
+            if s.get(om.location, "Outlet")
+            in ("Outlet", "Inlet", "EV", "Body", "Cable")
+            and cls._periodic_total(s) is not None
+        }
+        if (
+            locations
+            and "Outlet" not in locations
+            and cls._complete_phases(
+                [
+                    s
+                    for s in samples
+                    if s.get(om.context) == "Sample.Clock"
+                    and s.get(om.location, "Outlet") == "Outlet"
+                ]
+            )
+        ):
+            samples[:] = [
+                s
+                for s in samples
+                if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                or s.get(om.location, "Outlet") == "Outlet"
+                or s.get(om.context, "Sample.Periodic") != "Sample.Periodic"
+            ]
             return True
-        else:
+        return False
+
+    @classmethod
+    def _select_clock_location(cls, samples, previous):
+        """Keep both boot timelines on the same complete clock group."""
+        groups = {}
+        for sample in samples:
+            if (
+                sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and sample.get(om.phase) is not None
+                and sample.get(om.context) == "Sample.Clock"
+            ):
+                location = sample.get(om.location, "Outlet")
+                if isinstance(location, str):
+                    groups.setdefault(location, []).append(sample)
+        if len(groups) < 2:
+            return samples
+        owner = previous.location if previous else "Outlet"
+        if cls._complete_phases(groups.get("Outlet", [])):
+            owner = "Outlet"
+        elif not cls._complete_phases(groups.get(owner, [])):
+            # An incomplete group must not become an isolated L1 when the
+            # other location's legs disappear from the sample.
+            return samples
+        return [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or s.get(om.context) != "Sample.Clock"
+            or s.get(om.phase) is None
+            or s.get(om.location, "Outlet") == owner
+        ]
+
+    @classmethod
+    def _clock_evidence(cls, samples):
+        """Keep the aligned sum separate from subsequent phase details."""
+        location = None
+        # A periodic detail is independent of the aligned clock group.
+        clock = [
+            s
+            for s in samples
+            if not (
+                s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                and s.get(om.phase) is not None
+            )
+        ]
+        mixed_details = len(clock) != len(samples)
+        clock_phases = cls._complete_phases(clock, exact=True)
+        if clock_phases:
+            # Put the aggregate at the last contributing sample so following
+            # telemetry keeps its position relative to the register.
+            last = max(
+                i
+                for i, sample in enumerate(samples)
+                if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and sample.get(om.context) == "Sample.Clock"
+            )
+            location = samples[last].get(om.location, "Outlet")
+            later_details = samples[last + 1 :]
+            samples = samples.copy()
+            samples[last] = {
+                **samples[last],
+                om.phase: None,
+                om.unit: "kWh",
+                om.value: str(cls._phase_sum(clock_phases)),
+            }
+            clock_phases = {phase: float(v) for phase, v in clock_phases.items()}
+            samples = [
+                sample
+                for i, sample in enumerate(samples)
+                if i == last
+                or sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            ]
+            for detail in later_details:
+                if (
+                    detail.get(om.location, "Outlet") == location
+                    and (value := cls._phase_value(detail)) is not None
+                ):
+                    clock_phases[detail[om.phase]] = value
+        return samples, clock_phases, mixed_details, location
+
+    @staticmethod
+    def _initial_imports(samples):
+        """Historical start readings cannot compete with the first live L1."""
+        return [
+            s
+            for s in samples
+            if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+            and s.get(om.context) != "Transaction.Begin"
+        ]
+
+    def _observe_boot_meter(self, meter, samples, timestamp, port, secondary):
+        """Track an alternative first reading until the boot trigger settles."""
+        # Only decoded measurements can establish activity on a new clock.
+        samples = [s for s in samples if s.get("format", "Raw") == "Raw"]
+        raw_group = samples
+        samples, clock_phases, mixed_details, location = self._clock_evidence(samples)
+        prior = meter.register
+        initial_phase = None
+        if prior is None:
+            # Mirror the parser's single-phase normalization on a fresh clock.
+            energy = self._initial_imports(samples)
+            if (
+                len(energy) == 1
+                and energy[0].get(om.phase) in ("L1", "L1-N")
+                and energy[0].get(om.location, "Outlet") not in meter.multiphase
+            ):
+                initial_phase = energy[0][om.phase]
+                samples = [
+                    {**s, om.phase: None} if s is energy[0] else s for s in samples
+                ]
+            elif not (meter.latest and self._clock_phase_group(samples)) and not any(
+                self._periodic_total(s) is not None for s in energy
+            ):
+                if meter.latest:
+                    location = meter.latest[1].location or "Outlet"
+                    self._boot_phase_samples(
+                        port,
+                        meter,
+                        [
+                            s
+                            for s in samples
+                            if s.get(om.location, "Outlet") == location
+                        ],
+                        live=False,
+                    )
+                # Phase details belong with a total but cannot independently
+                # establish activity on a multiphase meter.
+                samples = [
+                    s
+                    for s in samples
+                    if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+                    or s.get(om.phase) is None
+                ]
+        periodic_phases = {}
+        selected, meter.register, live, _ = self._ordered_registers(
+            samples,
+            timestamp,
+            prior,
+            periodic_phases,
+            meter.multiphase,
+            secondary,
+            baseline=None if meter.direct else meter.baseline,
+            mixed_start=meter.mixed_start,
+            boot=True,
+        )
+        if meter.register and (periodic_phases or meter.register != prior):
+            if meter.replay_phase_location != meter.register.location:
+                meter.phases.clear()
+            meter.replay_phase_location = meter.register.location
+            meter.phases.update(periodic_phases)
+        if self._clock_phase_group(selected):
+            selected = self._boot_phase_samples(port, meter, selected, live=False)
+        if live:
+            meter.has_activity = True
+            # A new clock has no watermark yet. A replay of the last known
+            # bucket cannot prove that the connector survived a later stop.
+            previous = self._last_register.get(port)
+            stamp = self._register_time(timestamp)
+            if (
+                port in self._tx_indeterminate
+                and stamp is not None
+                and (
+                    previous is None
+                    or (
+                        stamp not in (previous.stamp, previous.evidence_stamp)
+                        and not previous.rejects(stamp)
+                    )
+                )
+            ):
+                meter.confirmed_while_held = True
+        if meter.register:
+            if initial_phase and meter.register.highest is not None:
+                meter.register = meter.register._replace(
+                    single_phase=True, phase_boundary=True
+                )
+                meter.phases[initial_phase] = float(meter.register.highest)
+            if prior and prior.location != meter.register.location:
+                meter.first_direct = meter.latest = meter.lifetime = None
+                meter.direct = False
+                meter.mixed_start = False
+
+        # A clock sample may establish direct reporting before or after a
+        # periodic total. Preserve its order relative to other connectors.
+        # A recovered transaction may establish its baseline in this very
+        # message, before the live parser has processed any of its buckets.
+        if meter.baseline is None:
+            meter.baseline = self._metrics[(port, csess.meter_start)].value
+        start = meter.baseline
+        if start == 0 and selected:
+            # The live parser checks zero starts even for non-energy telemetry.
+            meter.direct = True
+        if meter.mixed_start:
+            selected = self._without_registers(selected, "Outlet")
+        reading, followed = self._boot_energy_evidence(selected)
+        if reading is None or (meter.mixed_start and reading.location != "Outlet"):
+            return
+        if (
+            meter.replay_phase_location
+            and meter.replay_phase_location != reading.location
+        ):
+            meter.phases.clear()
+        meter.replay_phase_location = reading.location
+        if clock_phases:
+            if isinstance(location, str):
+                meter.multiphase.add(location)
+            meter.phases.update(clock_phases)
+        if start is None:
+            meter.baseline = reading.value
+        self._boot_sequence += 1
+        meter.latest = (self._boot_sequence, reading)
+        # A low Outlet reading paired with a cumulative Inlet is ambiguous
+        # on a provisional clock. A later cumulative Outlet resolves it.
+        if (
+            meter.mixed_start
+            and reading.context in ("Sample.Periodic", "Sample.Clock")
+            and start is not None
+            and self._reaches_meter_start(reading.value, start)
+        ):
+            if reading.context == "Sample.Clock":
+                meter.register = self._clock_register(
+                    meter.register,
+                    self._register_time(timestamp),
+                    reading.value,
+                    raw_group,
+                )
+            meter.first_direct = None
+            meter.direct = meter.mixed_start = False
+        if meter.first_direct is None:
+            if start == 0 or (
+                start is not None
+                and reading.value < float(start) - SESSION_ENERGY_DETECT_TOLERANCE
+            ):
+                meter.mixed_start = meter.mixed_start or (
+                    not meter.direct
+                    and reading.location == "Outlet"
+                    and start != 0
+                    and any(
+                        s.get(om.location) == "Inlet"
+                        and (total := self._periodic_total(s)) is not None
+                        and total >= Decimal(str(start))
+                        for s in samples
+                    )
+                )
+                meter.first_direct = meter.latest
+                meter.direct = True
+            elif not meter.direct:
+                meter.lifetime = meter.latest
+                # A mixed group still has live phase details pending. Keep
+                # its independent owner visible until boot settlement.
+                if not clock_phases or not mixed_details:
+                    meter.independent_location = None
+        # The sample following a newly established zero start activates
+        # direct mode, even within the same group of sampled values.
+        if start is None and reading.value == 0 and followed:
+            meter.direct = True
+
+    @classmethod
+    def _boot_energy_evidence(cls, samples):
+        """Use the live parser's ranking without advancing the periodic watermark."""
+        bucket = []
+        positions = []
+        for position, sample in enumerate(samples):
+            value = cls._periodic_total(
+                {
+                    **sample,
+                    om.context: ReadingContext.sample_periodic.value,
+                    om.phase: None,
+                }
+            )
+            if value is not None:
+                positions.append(position)
+                bucket.append(
+                    MeasurandValue(
+                        DEFAULT_MEASURAND,
+                        float(value),
+                        sample.get(om.phase),
+                        "kWh",
+                        sample.get(om.context),
+                        sample.get(om.location),
+                    )
+                )
+        index = cls._best_energy_index(bucket)
+        if index is None:
+            return None, False
+        phase = bucket[index].phase
+        if phase and (
+            phase not in ("L1", "L1-N")
+            or any(v.phase and v.phase != phase for v in bucket)
+        ):
+            return None, False
+        reading = bucket[index]
+        return MeasurandValue(
+            DEFAULT_MEASURAND,
+            reading.value,
+            None,
+            "kWh",
+            reading.context or "Sample.Periodic",
+            reading.location or "Outlet",
+        ), positions[index] < len(samples) - 1
+
+    def _clear_register_phases(self, port):
+        """Remove only the phase readings belonging to the previous meter."""
+        attrs = self._metrics[(port, DEFAULT_MEASURAND)].extra_attr
+        for phase in ("L1", "L2", "L3", "L1-N", "L2-N", "L3-N"):
+            attrs.pop(phase, None)
+
+    def _new_boot_meter(self, port):
+        """Keep an unresolved meter choice across a clock change."""
+        return _BootMeter(
+            direct=port in self._session_energy_sources,
+            mixed_start=port in self._mixed_start,
+        )
+
+    def _accept_new_clock(self):
+        """Apply the latest post-boot total if the trigger was not accepted."""
+        super()._handle_unsolicited_boot()
+        replay = {}
+        for port, meter in self._boot_registers.items():
+            self._last_register.pop(port, None)
+            self._multiphase_locations[port] = meter.multiphase
+            register = meter.register
+            if meter.has_activity:
+                if meter.confirmed_while_held and port in self._tx_indeterminate:
+                    self._resolve_indeterminate(port, running=True)
+                if port not in self._tx_indeterminate:
+                    self._update_session_time(port, self._active_tx[port])
+            if register is not None:
+                self._last_register[port] = register
+            if meter.latest is None:
+                continue
+            if meter.lifetime and meter.lifetime[0] > meter.independent_sequence:
+                meter.independent_location = None
+            self._clear_register_phases(port)
+            for event in (meter.lifetime, meter.first_direct, meter.latest):
+                if event is not None and event[0] not in replay:
+                    replay[event[0]] = (port, event[1], event is not meter.lifetime)
+
+        # Only the new clock's accepted readings determine its reporting mode.
+        # The live parser may have processed a low value rejected on this clock.
+        for order in sorted(replay):
+            port, reading, direct = replay[order]
+            if direct:
+                self._session_energy_sources.add(port)
+            else:
+                self._session_energy_sources.discard(port)
+            self.process_measurands([[reading]], True, port)
+        for port, meter in self._boot_registers.items():
+            if meter.direct:
+                self._session_energy_sources.add(port)
+            if meter.mixed_start:
+                self._mixed_start.add(port)
+            elif meter.latest is not None:
+                self._mixed_start.discard(port)
+        for port, meter in self._boot_registers.items():
+            if meter.latest is not None:
+                owner = meter.independent_location or meter.latest[1].location
+                if meter.replay_phase_location in (None, owner):
+                    self._metrics[(port, DEFAULT_MEASURAND)].extra_attr.update(
+                        meter.phases
+                    )
+        self.hass.async_create_task(self.update(self.settings.cpid))
+
+    def _awaiting_boot_report(self) -> bool:
+        """Bound the wait for a single report after an accepted request."""
+        return (
+            self.triggered_boot_notification
+            and self.hass.loop.time() < self._boot_report_deadline
+        )
+
+    async def trigger_boot_notification(self):
+        """Allow the requested boot to arrive before the trigger reply resumes."""
+        connection = self._connection
+        async with self._boot_lock:
+            if self._awaiting_boot_report():
+                return True
             self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+
+            def mark_sent():
+                # Only arm after schema validation and the OCPP call queue.
+                if connection is not self._connection:
+                    raise HomeAssistantError(
+                        "Charger connection changed during boot request"
+                    )
+                self._pending_boot_generation = self.charger_generation
+
+            task = asyncio.current_task()
+            self._send_checks[task] = mark_sent
+            accepted = False
+            try:
+                req = call.TriggerMessage(
+                    requested_message=MessageTrigger.boot_notification
+                )
+                resp = await self.call(req)
+                generation = self._pending_boot_generation
+                if connection is not self._connection or (
+                    generation is not None and self.charger_generation > generation + 1
+                ):
+                    return False
+                accepted = (
+                    resp is not None and resp.status == TriggerMessageStatus.accepted
+                )
+                if not accepted:
+                    _LOGGER.warning("Boot notification request was not accepted")
+                elif generation is None or self.charger_generation == generation:
+                    self.triggered_boot_notification = True
+                    self._boot_report_deadline = (
+                        self.hass.loop.time() + self._response_timeout
+                    )
+                return accepted
+            finally:
+                if accepted:
+                    self._finish_boot_window()
+                else:
+                    self._settle_boot_totals(False)
+                del self._send_checks[task]
+                pending = self._pending_boot_generation
+                self._pending_boot_generation = None
+                if (
+                    not accepted
+                    and pending is not None
+                    and self.charger_generation == pending + 1
+                ):
+                    self._accept_new_clock()
+                self._boot_registers.clear()
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -957,6 +1979,9 @@ class ChargePoint(cp):
         if trig is None:
             _LOGGER.warning("Unsupported TriggerMessage: %s", requested_message)
             return False
+
+        if trig == MessageTrigger.boot_notification:
+            return await self.trigger_boot_notification()
 
         req = call.TriggerMessage(requested_message=trig)
         resp = await self.call(req)
@@ -1889,6 +2914,511 @@ class ChargePoint(cp):
 
         return SetVariableResult.accepted
 
+    @staticmethod
+    def _periodic_total(sample):
+        """Read an unphased periodic import register in kWh, including defaults."""
+        if (
+            sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.phase) is not None
+            or sample.get(om.context, ReadingContext.sample_periodic.value)
+            != ReadingContext.sample_periodic.value
+            or sample.get(om.unit, "Wh") not in ("Wh", "kWh")
+        ):
+            return None
+        try:
+            raw = str(sample.get(om.value))
+            if "_" in raw:
+                return None
+            value = Decimal(raw)
+        except InvalidOperation:
+            return None
+        if not value.is_finite() or not math.isfinite(float(value)) or value < 0:
+            return None
+        if sample.get(om.unit) == "kWh":
+            return value
+        # Shift the decimal point without rounding a long Wh reading.
+        sign, digits, exponent = value.as_tuple()
+        return Decimal((sign, digits, int(exponent) - 3))
+
+    @staticmethod
+    def _register_time(timestamp):
+        """Keep fractional digits that datetime truncates after microseconds."""
+        try:
+            stamp = datetime.fromisoformat(timestamp)
+        except (ValueError, TypeError):
+            return None
+        if stamp.tzinfo is None:
+            return None
+        fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", timestamp)
+        return stamp, fraction[1][6:].rstrip("0") if fraction else ""
+
+    def _ordered_registers(
+        self,
+        samples,
+        timestamp,
+        latest,
+        phases,
+        multiphase,
+        secondary=False,
+        *,
+        baseline=None,
+        mixed_start=False,
+        boot=False,
+    ):
+        """Select comparable registers independently of whether time is known."""
+        stamp = self._register_time(timestamp)
+        previous = latest.stamp if latest else None
+        # Telemetry at the same instant as a repeated register is not new
+        # activity, even when sent in a separate group or message.
+        fresh = previous is None or stamp is None or stamp > previous
+        # A malformed clock total must not overwrite provisional Outlet
+        # energy. Keep the usual clock fallback outside mixed starts.
+        contexts = (
+            ("Sample.Periodic", "Sample.Clock") if mixed_start else ("Sample.Periodic",)
+        )
+        samples = [
+            sample
+            for sample in samples
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.context, "Sample.Periodic") not in contexts
+            or sample.get(om.phase) is not None
+            or (
+                sample.get("format", "Raw") == "Raw"
+                and self._periodic_total({**sample, om.context: "Sample.Periodic"})
+                is not None
+            )
+        ]
+        # Mirror first-L1 normalization before selecting the periodic
+        # register so that delayed scalar and phase reports share its time.
+        promoted = False
+        phase_owner = None
+        phase_detail = None
+        energy = self._initial_imports(samples)
+        if (mixed_start and latest is None) or (latest and latest.highest is None):
+            # Inlet activity cannot initialize a periodic Outlet register.
+            # Retain the original samples for clock and replay checks.
+            energy = [s for s in energy if s.get(om.location, "Outlet") == "Outlet"]
+        if len(energy) == 1 and energy[0].get(om.phase) is not None:
+            leg = energy[0]
+            detail = self._phase_value(leg)
+            location = leg.get(om.location, "Outlet")
+            clock = leg.get(om.context) == "Sample.Clock"
+            if (
+                detail is not None
+                and leg[om.phase] in ("L1", "L1-N")
+                and (
+                    latest is None
+                    or (latest.location != "Outlet" and location == "Outlet")
+                    or (mixed_start and latest.highest is None and location == "Outlet")
+                )
+                and location not in multiphase
+                and leg.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+            ):
+                samples[samples.index(leg)] = {**leg, om.phase: None}
+                phase_detail = (leg[om.phase], detail)
+                promoted = True
+            elif (
+                location in multiphase
+                and (latest is None or clock)
+                and not (boot and clock)
+            ):
+                # A lone leg cannot replace a known multiphase total.
+                # During boot the clock parser retains details for replay.
+                samples.remove(leg)
+                if detail is not None and (
+                    latest is None or (latest.location == location and fresh)
+                ):
+                    phase_owner = location
+                    phases[leg[om.phase]] = detail
+        # HA has one session energy sensor per connector. Prefer the
+        # outlet (also the OCPP default) over the station inlet. Never use
+        # an inlet time or register as the boundary for an outlet sample.
+        totals = [
+            (sample.get(om.location, "Outlet"), value)
+            for sample in samples
+            if (value := self._periodic_total(sample)) is not None
+        ]
+        # Never pass phases alongside a periodic total to the aggregator.
+        # It could overwrite the total with a partial sum or promote a lone L1.
+        ordered = samples
+        phase_samples = []
+        if totals or latest:
+            phase_samples = [
+                sample
+                for sample in samples
+                if sample.get(om.phase) is not None
+                and sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and (
+                    sample.get(om.context, "Sample.Periodic") == "Sample.Periodic"
+                    # A selected periodic total outranks clock phases even
+                    # when the phase parser runs after scalar publication.
+                    or (totals and sample.get(om.context) == "Sample.Clock")
+                )
+            ]
+            if phase_samples:
+                samples = [sample for sample in samples if sample not in phase_samples]
+        # A single-phase charger can switch from an unphased register to
+        # L1 or L1-N (#2213). A lower phase reading is not itself a total.
+        if (
+            phase_samples
+            and latest
+            and fresh
+            and any(
+                s.get(om.context) == "Sample.Clock"
+                and s.get(om.location, "Outlet") == latest.location
+                and s.get(om.phase) in ("L2", "L3", "L2-N", "L3-N")
+                and self._phase_value(s) is not None
+                for s in samples
+            )
+        ):
+            multiphase.add(latest.location)
+        if (
+            latest is not None
+            and (
+                not totals
+                or (
+                    latest.location == "Outlet"
+                    and all(place == "Inlet" for place, _ in totals)
+                )
+            )
+            and len(phase_samples) == 1
+            and latest.highest is not None
+            and (fresh or latest.single_phase)
+            and (stamp is None or stamp != previous or latest.phase_boundary)
+            and isinstance(latest.location, str)
+            and latest.location not in multiphase
+        ):
+            phase = phase_samples[0]
+            candidate = {**phase, om.phase: None}
+            value = self._periodic_total(candidate)
+            if (
+                phase[om.phase] in ("L1", "L1-N")
+                and phase.get("format", "Raw") == "Raw"
+                and phase.get(om.location, "Outlet") == latest.location
+                and value is not None
+                and (
+                    value > latest.highest
+                    or (latest.single_phase and value == latest.highest)
+                    or (
+                        latest.phase_boundary
+                        and stamp is not None
+                        and stamp == previous
+                    )
+                )
+            ):
+                promoted = True
+                samples.append(candidate)
+                totals.append((latest.location, value))
+        # Keep the Inlet activity boundary independent of the selected meter.
+        # Rejected Outlet timestamps must not suppress later live telemetry.
+        evidence_stamp = latest.evidence_stamp if latest else None
+        new_time = stamp is not None and (
+            evidence_stamp is None or stamp > evidence_stamp
+        )
+        selected, current, activity = self._select_register(
+            samples,
+            totals,
+            stamp,
+            latest,
+            fresh
+            and (stamp is None or new_time)
+            and not (latest and latest.rejects(stamp)),
+            baseline,
+            mixed_start=mixed_start,
+        )
+        # Only a promoted phase can be corrected by another phase at the
+        # same instant. An unphased register starts a new scalar boundary.
+        if current:
+            if latest and latest.location == current.location and latest.single_phase:
+                current = current._replace(single_phase=True)
+            if promoted and activity:
+                current = current._replace(
+                    single_phase=True, phase_boundary=current.stamp == stamp
+                )
+            elif (
+                not promoted
+                and current.stamp == stamp
+                and any(place == current.location for place, _ in totals)
+            ):
+                # A duplicate scalar still establishes who owns this boundary.
+                current = current._replace(phase_boundary=False)
+        if (
+            secondary
+            and (current is None or current.location != "Outlet")
+            and any(
+                s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.context) == "Sample.Clock"
+                and s.get(om.location, "Outlet") == "Outlet"
+                for s in selected
+            )
+        ):
+            # The outlet owns the clock sum, but has no periodic value
+            # yet. Keep only the activity boundary from the other meter.
+            current = _Register(
+                None,
+                None,
+                None,
+                "Outlet",
+                evidence_stamp=stamp if new_time else evidence_stamp,
+            )
+        elif (
+            current
+            and new_time
+            and (secondary or any(place == "Inlet" for place, _ in totals))
+        ):
+            current = current._replace(evidence_stamp=stamp)
+        if current and latest and current.location != latest.location:
+            phases.clear()
+        if phase_detail and activity:
+            phases[phase_detail[0]] = phase_detail[1]
+        if phase_samples and (
+            (stamp is not None and (current.stamp == stamp or (not totals and fresh)))
+            or (
+                totals
+                and activity
+                and any(self._periodic_total(s) is not None for s in selected)
+            )
+        ):
+            # A clock detail interleaved with periodic details belongs at its
+            # original position. A complete clock total still goes to the parser.
+            clock = [
+                s
+                for s in selected
+                if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                and s.get(om.phase) is not None
+                and s.get(om.context) == "Sample.Clock"
+            ]
+            if clock:
+                if self._complete_phases(clock) is None:
+                    selected = [s for s in selected if s not in clock]
+                elif clock[0].get(om.location, "Outlet") == current.location:
+                    phase_owner = current.location
+                phase_samples = [s for s in ordered if s in clock or s in phase_samples]
+            for sample in phase_samples:
+                if sample.get(om.location, "Outlet") == current.location:
+                    value = self._phase_value(sample)
+                    if value is not None:
+                        if sample[om.phase] in ("L2", "L3", "L2-N", "L3-N"):
+                            multiphase.add(current.location)
+                        phases[sample[om.phase]] = value
+        return selected, current, activity, phase_owner
+
+    @staticmethod
+    def _reaches_meter_start(value, start):
+        """Allow rounding from converting and adding three phase readings."""
+        return value >= start or math.isclose(
+            value, start, rel_tol=0, abs_tol=2 * math.ulp(start)
+        )
+
+    def _clock_register(self, latest, stamp, value, raw_group):
+        """Compare subsequent single phases against the resolved Outlet total."""
+        # Session detection uses HA floats. Compare subsequent periodic
+        # readings with the original decimal register instead.
+        clock = [
+            s
+            for s in raw_group
+            if s.get(om.context) == "Sample.Clock"
+            and s.get(om.location, "Outlet") == "Outlet"
+            and s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+        ]
+        legs = self._complete_phases(clock, exact=True)
+        if legs:
+            total = self._phase_sum(legs)
+        else:
+            # Rank as the parser does (first wins a float tie), but retain
+            # the original decimal reading for the periodic comparison.
+            candidates = (
+                self._periodic_total(
+                    {**s, om.context: "Sample.Periodic", om.phase: None}
+                )
+                for s in clock
+                if s.get(om.phase) in (None, "L1", "L1-N")
+            )
+            total = max(
+                (raw for raw in candidates if raw is not None),
+                key=float,
+                default=Decimal(str(value)),
+            )
+        if latest is None:
+            return _Register(stamp, total, total, "Outlet")
+        # A clock-aligned total resolves the mode, but cannot end rollback
+        # protection before the periodic register catches up.
+        recovering = latest.highest is not None and latest.highest > latest.original
+        return latest._replace(
+            stamp=stamp or latest.stamp,
+            original=latest.original if recovering else total,
+            clock_resolved=recovering,
+            highest=total,
+            phase_boundary=False,
+            single_phase=False,
+        )
+
+    def _check_mixed_start(self, port, raw_group, selected, pending):
+        """Keep a low Outlet provisional when the same group has a cumulative Inlet."""
+        start = self._session_meter_start(port)
+        if not start:
+            return
+        mixed = port in self._mixed_start
+        if not mixed and not any(
+            s.get(om.location) == "Inlet"
+            and (v := self._periodic_total(s)) is not None
+            and v >= Decimal(str(start))
+            for s in raw_group
+        ):
+            return
+        # Restrict both ranking and publication to the same meter.
+        if mixed:
+            selected[:] = self._without_registers(selected, "Outlet")
+        reading, _ = self._boot_energy_evidence(selected)
+        if (
+            reading is None
+            or reading.location != "Outlet"
+            or reading.context not in ("Sample.Periodic", "Sample.Clock")
+        ):
+            return
+        if mixed:
+            if not self._reaches_meter_start(reading.value, start):
+                return
+            if pending:
+                self.process_measurands(pending, True, port)
+                pending.clear()
+            self._reset_energy_mode(port)
+            if reading.context == "Sample.Clock":
+                return reading.value
+        elif reading.value < start - SESSION_ENERGY_DETECT_TOLERANCE:
+            if pending:
+                self.process_measurands(pending, True, port)
+                pending.clear()
+            if port not in self._session_energy_sources:
+                self._mixed_start.add(port)
+
+    def _select_register(
+        self, samples, totals, stamp, latest, fresh, baseline=None, *, mixed_start=False
+    ):
+        """Keep energy selection independent of evidence for a running session."""
+        previous = latest.stamp if latest else None
+        if not totals:
+            # An isolated L1 or clock sample can otherwise become the session
+            # total when sent separately from a discarded periodic register.
+            if not fresh:
+                return self._without_registers(samples), latest, False
+            # After a clock rollback the old timeline can overtake our last
+            # timestamp. Wait for a comparable total before trusting telemetry.
+            recovering = (
+                latest
+                and latest.highest is not None
+                and latest.highest > latest.original
+            )
+            if recovering and latest.clock_resolved:
+                # A queued clock reading must not switch a cumulative session
+                # back to direct reporting before periodic readings catch up.
+                samples = self._without_registers(samples, latest.location)
+                normalized, _, _, _ = self._clock_evidence(samples)
+                reading, _ = self._boot_energy_evidence(normalized)
+                if reading and reading.context == "Sample.Clock":
+                    aligned = self._clock_register(
+                        latest, stamp, reading.value, samples
+                    )
+                    if aligned.highest < latest.highest:
+                        return self._without_registers(samples), latest, False
+                    latest = aligned
+            return samples, latest, bool(samples) and not recovering
+        location = latest.location if latest else totals[0][0]
+        if mixed_start or any(place == "Outlet" for place, _ in totals):
+            location = "Outlet"
+        highest = max((v for place, v in totals if place == location), default=None)
+        if highest is None:
+            # New Inlet telemetry can prove that charging continues without
+            # becoming an Outlet total. Replays are not new evidence.
+            # Keep a simultaneous Outlet clock reading after phase validation.
+            keep = "Outlet" if mixed_start and fresh else None
+            other = self._without_registers(samples, keep)
+            if mixed_start and latest is None:
+                latest = _Register(None, None, None, "Outlet")
+            inlet = stamp is not None and any(p == "Inlet" for p, _ in totals)
+            return other, latest, fresh and (inlet or bool(other))
+        selected = self._without_registers(samples, location)
+        if latest and latest.location == location and latest.highest is not None:
+            if stamp is None:
+                if highest <= latest.highest:
+                    return self._without_registers(samples), latest, False
+                # Keep the last comparable timestamp and any increase in energy.
+                return (
+                    selected,
+                    latest._replace(highest=highest),
+                    True,
+                )
+            if highest <= latest.highest and latest.rejects(stamp):
+                return self._without_registers(samples), latest, False
+            # After an advance on an older or unknown clock, queued reports
+            # can cross the old time boundary before the meter catches up.
+            if latest.highest > latest.original and highest < latest.highest:
+                # A split voltage report can arrive after the clock recovers.
+                # Reject only the matching times, not every intervening sample.
+                if fresh and stamp not in latest.rejected:
+                    rejected = (*latest.rejected, stamp)
+                    if len(rejected) > 32:
+                        # Bound memory without accepting a replay of an evicted
+                        # time. Require fresh telemetry beyond the oldest time.
+                        oldest = min(rejected)
+                        latest = latest._replace(
+                            rejected_until=max(oldest, latest.rejected_until or oldest)
+                        )
+                        rejected = tuple(t for t in rejected if t != oldest)
+                    latest = latest._replace(rejected=rejected)
+                return self._without_registers(samples), latest, False
+            if stamp == previous and (
+                highest in (latest.original, latest.highest)
+                # Allow same-time corrections within the same reporting mode.
+                or (
+                    not latest.phase_boundary
+                    and baseline is not None
+                    and float(highest) < baseline - SESSION_ENERGY_DETECT_TOLERANCE
+                    and latest.highest >= Decimal(str(baseline))
+                )
+            ):
+                return self._without_registers(samples), latest, False
+            if previous is not None and stamp < previous:
+                # Compare decimal energy across units without a tolerance
+                # that could turn a real increase into a duplicate.
+                if highest <= latest.highest:
+                    return self._without_registers(samples), latest, False
+                return selected, latest._replace(highest=highest), True
+        evidence_stamp = latest.evidence_stamp if latest else None
+        rejected = ()
+        rejected_until = None
+        if latest and latest.location == location and stamp is not None:
+            rejected = tuple(t for t in latest.rejected if t >= stamp)
+            rejected_until = latest.rejected_until
+        return (
+            selected,
+            _Register(
+                stamp,
+                highest,
+                highest,
+                location,
+                evidence_stamp,
+                rejected,
+                rejected_until=rejected_until,
+            ),
+            True,
+        )
+
+    @staticmethod
+    def _without_registers(samples, keep=None):
+        """Keep unrelated telemetry without promoting a secondary energy sample."""
+        return [
+            sample
+            for sample in samples
+            if sample.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
+            or sample.get(om.context)
+            in (
+                ReadingContext.transaction_begin.value,
+                ReadingContext.transaction_end.value,
+            )
+            or (keep is not None and sample.get(om.location, "Outlet") == keep)
+        ]
+
     async def async_update_device_info_v16(self, boot_info: dict):
         """Update device info asynchronuously."""
 
@@ -1926,7 +3456,6 @@ class ChargePoint(cp):
         # Restore missing per-connector meter_start / active_transaction_id from HA if possible.
         ms_key = (connector_id, csess.meter_start)
         tx_key = (connector_id, csess.transaction_id)
-        session_key = (connector_id, csess.session_time)
 
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if (
@@ -2007,6 +3536,9 @@ class ChargePoint(cp):
             # lower id, as ids are allocated in rising order.
             self._session_tokens[connector_id] = object()
             self._tx_started_at.pop(connector_id, None)
+            self._multiphase_locations.pop(connector_id, None)
+            self._last_register.pop(connector_id, None)
+            self._retire_boot_meter(connector_id)
             self._active_tx[connector_id] = active_tx = 0
             self._metrics[tx_key].value = recorded_tx = 0
             self._metrics[ms_key].value = None
@@ -2041,6 +3573,7 @@ class ChargePoint(cp):
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
+            self._stopped_energy.pop(connector_id, None)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -2089,11 +3622,172 @@ class ChargePoint(cp):
                 active_tx,
             )
 
+        # Connector zero is the main meter and can reflect any running session.
+        running = (
+            self._active_tx.get(connector_id)
+            if connector_id > 0
+            else any(self._active_tx.values())
+        )
+        in_session = bool(transaction_matches or transaction_id or running)
+        track_register = bool(transaction_id and transaction_id == active_tx)
+        processed = False
+        latest = self._last_register.get(connector_id)
+        has_activity = False
+        phases = {}
+        port = connector_id or (1 if self.num_connectors == 1 else 0)
+        if track_register or not transaction_id:
+            # Look ahead for split phases, but never let Inlet or an earlier
+            # transaction's sensor attributes classify the current Outlet.
+            multiphase = self._multiphase_locations.setdefault(port, set())
+            locations = {
+                sample.get(om.location, "Outlet")
+                for bucket in meter_value
+                for sample in bucket.get(om.sampled_value.name, [])
+                if sample.get(om.phase) in ("L2", "L3", "L2-N", "L3-N")
+                and sample.get(om.location, "Outlet")
+                in ("Outlet", "Inlet", "EV", "Cable", "Body")
+                and sample.get("format", "Raw") == "Raw"
+                and self._phase_value(sample) is not None
+            }
+            multiphase.update(locations)
+            if track_register and self._pending_totals is not None:
+                # A connector can first report while the trigger is pending.
+                if connector_id not in self._boot_registers:
+                    self._boot_registers[connector_id] = self._new_boot_meter(
+                        connector_id
+                    )
+            if pending_meter := self._boot_registers.get(port):
+                pending_meter.multiphase.update(locations)
         meter_values: list[list[MeasurandValue]] = []
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
-            for sampled_value in bucket.get(om.sampled_value.name, []):
-                measurand = sampled_value.get(om.measurand, None)
+            clock_location = None
+            visible = None
+            samples = self._raw_import_samples(
+                bucket.get(om.sampled_value.name, []),
+                allow_phases=transaction_matches or not transaction_id,
+            )
+            if track_register:
+                secondary = self._periodic_phase_totals(samples)
+            samples = self._select_clock_location(samples, latest)
+            if not transaction_matches and (meter := self._boot_registers.get(port)):
+                if meter_values:
+                    self.process_measurands(
+                        meter_values, False, connector_id, in_session=in_session
+                    )
+                    meter_values = []
+                samples = self._boot_phase_samples(port, meter, samples)
+            if track_register:
+                if meter := self._boot_registers.get(connector_id):
+                    # A later bucket can switch reporting mode. Commit earlier
+                    # buckets under their own classification, just as if sent
+                    # in separate MeterValues messages.
+                    if meter_values:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                        processed = True
+                        meter_values = []
+                    self._observe_boot_meter(
+                        meter, samples, bucket.get("timestamp"), connector_id, secondary
+                    )
+                elif (
+                    meter_values
+                    and latest
+                    and latest.stamp is not None
+                    and latest.stamp == self._register_time(bucket.get("timestamp"))
+                ):
+                    # A correction must see the mode established by earlier
+                    # buckets, just as it would in a separate message.
+                    self.process_measurands(meter_values, True, connector_id)
+                    processed = True
+                    meter_values = []
+                raw_group = samples
+                previous = latest
+                samples, latest, activity, phase_owner = self._ordered_registers(
+                    samples,
+                    bucket.get("timestamp"),
+                    latest,
+                    phases,
+                    multiphase,
+                    secondary,
+                    baseline=(
+                        None
+                        if connector_id in self._session_energy_sources
+                        else self._session_meter_start(connector_id)
+                    ),
+                    mixed_start=connector_id in self._mixed_start,
+                    boot=meter is not None,
+                )
+                if previous and latest and previous.location != latest.location:
+                    # Finish the inlet groups before detecting how the outlet
+                    # reports energy. This also covers both locations in one call.
+                    if meter_values:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                        meter_values = []
+                    self._clear_register_phases(connector_id)
+                    self._reset_energy_mode(connector_id)
+                has_activity |= activity
+                # A clock total can settle the reporting mode during rollback
+                # without proving that an uncertain transaction is still live.
+                mixed = connector_id in self._mixed_start
+                if mixed or (latest and latest.clock_resolved):
+                    outlet = self._without_registers(samples, "Outlet")
+                    normalized, values, _, owner = self._clock_evidence(outlet)
+                    if values:
+                        samples = normalized
+                        multiphase.add(owner)
+                        # An interleaved periodic leg has already been applied
+                        # in sample order. Otherwise replace older bucket details.
+                        if phase_owner != owner:
+                            phases.update(values)
+                        clock_location = owner
+                if activity or mixed:
+                    resolved = self._check_mixed_start(
+                        connector_id, raw_group, samples, meter_values
+                    )
+                    if resolved is not None:
+                        latest = self._clock_register(
+                            latest,
+                            self._register_time(bucket.get("timestamp")),
+                            resolved,
+                            raw_group,
+                        )
+
+                if latest is None:
+                    # No periodic watermark yet: never send a mixed group
+                    # to the generic phase parser as a single register.
+                    normalized, values, combined, owner = self._clock_evidence(samples)
+                    if combined and values:
+                        multiphase.add(owner)
+                        samples, phases, clock_location = normalized, values, owner
+                if meter and self._clock_phase_group(samples):
+                    processed = True
+                    samples = self._boot_phase_samples(
+                        port, meter, samples, replay=False
+                    )
+                if phase_owner is not None:
+                    clock_location = phase_owner
+                elif meter and (clock_values := self._complete_phases(samples)):
+                    clock_location = next(
+                        s.get(om.location, "Outlet")
+                        for s in samples
+                        if s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                    )
+                    # A separate clock group owns only its own meter details.
+                    phases = clock_values
+            if port not in self._boot_registers:
+                samples = self._live_clock_samples(port, samples, phases, latest)
+            for sampled_value in samples:
+                measurand = sampled_value.get(om.measurand)
+                if sampled_value.get(om.phase) and (
+                    port in self._boot_registers
+                    or clock_location is not None
+                    or sampled_value.get(om.context) == "Sample.Clock"
+                ):
+                    measurand = sampled_value.get(om.measurand, DEFAULT_MEASURAND)
                 value = sampled_value.get(om.value, None)
                 # Where an empty string is supplied convert to 0
                 try:
@@ -2103,29 +3797,70 @@ class ChargePoint(cp):
                 unit = sampled_value.get(om.unit, None)
                 phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
+                if (
+                    track_register
+                    and location is None
+                    and self._periodic_total(sampled_value) is not None
+                ):
+                    location = "Outlet"
                 context = sampled_value.get(om.context, None)
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
-            meter_values.append(measurands)
+            if measurands:
+                meter_values.append(measurands)
+                # Preserve the clock sum, then publish details in sample order.
+                if clock_location is not None:
+                    # The generic phase parser writes attributes eagerly, even
+                    # when the lifetime write is held until the trigger reply.
+                    attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+                    visible = dict(attrs)
+                    if meter:
+                        meter.clock_location = clock_location
+                    try:
+                        self.process_measurands(
+                            meter_values, transaction_matches, connector_id
+                        )
+                    finally:
+                        if meter:
+                            meter.clock_location = None
+                    meter_values = []
+                    processed = True
+            if track_register and phases and (meter or clock_location is not None):
+                # Defer details from a different location until its total is
+                # visible, including when a complete clock group supplied it.
+                location = clock_location or latest.location
+                if meter and self._visible_location(connector_id, meter) != location:
+                    if visible is not None:
+                        attrs.clear()
+                        attrs.update(visible)
+                    meter.deferred_phases.setdefault(location, {}).update(phases)
+                else:
+                    self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(
+                        phases
+                    )
+                phases.clear()
+                processed = True
 
-        # Values tagged with any transaction id, or sent while one runs on
-        # their connector, may carry session energy even when they are not
-        # this transaction's. Connector 0, the main meter, has no transaction of
-        # its own and is in a session while any connector is.
-        if connector_id > 0:
-            running = bool(self._active_tx.get(connector_id, 0))
-        else:
-            running = any(tx for tx in self._active_tx.values())
-        in_session = transaction_matches or bool(transaction_id) or running
-        self.process_measurands(
-            meter_values, transaction_matches, connector_id, in_session=in_session
-        )
+        if track_register and latest is not None:
+            self._last_register[connector_id] = latest
+        if phases:
+            self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(phases)
+        if track_register and not (
+            processed or meter_values or tx_ended or has_activity or phases
+        ):
+            # Discarded samples cannot confirm that a held connector is running.
+            return call_result.MeterValues()
+        if meter_values:
+            self.process_measurands(
+                meter_values, transaction_matches, connector_id, in_session=in_session
+            )
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
         if tx_ended:
+            self._retire_boot_meter(connector_id, closing=True)
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
@@ -2135,21 +3870,24 @@ class ChargePoint(cp):
                 # The connector's own transaction is over, which is evidence
                 # of how it ended; an unattributed stop is not claimed here.
                 self._resolve_indeterminate(connector_id, running=False, claim=False)
-            elif transaction_matches:
+            elif transaction_matches and has_activity:
                 self._resolve_indeterminate(connector_id, running=True)
 
         # Session time comes from the recorded start, never from the id. The
         # closing values leave the final figure alone. A held connector only
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
-        if tx_has_id and transaction_matches and not tx_ended:
-            started_at = self._ensure_session_start(connector_id, transaction_id)
-            self._metrics[session_key].value = max(
-                0, round((time.time() - started_at) / 60)
-            )
-            self._metrics[session_key].unit = UnitOfTime.MINUTES
+        if tx_has_id and transaction_matches and not tx_ended and has_activity:
+            self._update_session_time(connector_id, transaction_id)
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.MeterValues()
+
+    def _update_session_time(self, connector_id: int, transaction_id: int):
+        """Refresh the timer only for confirmed activity on this connector."""
+        started_at = self._ensure_session_start(connector_id, transaction_id)
+        metric = self._metrics[(connector_id, csess.session_time)]
+        metric.value = max(0, round((time.time() - started_at) / 60))
+        metric.unit = UnitOfTime.MINUTES
 
     @on(Action.boot_notification)
     def on_boot_notification(self, **kwargs):
@@ -2159,12 +3897,26 @@ class ChargePoint(cp):
             interval=3600,
             status=RegistrationStatus.accepted.value,
         )
+        # Only the first report during a trigger is provisionally requested.
+        self.triggered_boot_notification = (
+            self._awaiting_boot_report()
+            or self._pending_boot_generation == self.charger_generation
+        )
+        if self._pending_boot_generation == self.charger_generation:
+            # One alternate clock per existing session, no raw message queue.
+            self._pending_totals = {}
+            self._boot_sequence = 0
+            self._boot_registers = {
+                port: self._new_boot_meter(port) for port in self._last_register
+            }
         self.received_boot_notification = True
         _LOGGER.debug("Received boot notification for %s: %s", self.id, kwargs)
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
         self._register_boot_notification()
+        # The trigger applies only to this report. A later boot may reset the clock.
+        self.triggered_boot_notification = False
         return resp
 
     @on(Action.status_notification)
@@ -2261,6 +4013,9 @@ class ChargePoint(cp):
                 self._invalidate_pending_stops(
                     connector_id, "started a new transaction"
                 )
+            self._multiphase_locations.pop(connector_id, None)
+            self._last_register.pop(connector_id, None)
+            self._retire_boot_meter(connector_id)
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)
@@ -2316,6 +4071,10 @@ class ChargePoint(cp):
             live = self._live_connectors()
             if live:
                 self._tx_indeterminate.update(live)
+                # A deferred report can settle only stops it followed.
+                for port in live:
+                    if meter := self._boot_registers.get(port):
+                        meter.confirmed_while_held = False
                 # Keep the stop's payload for whichever of them ended.
                 self._pending_stops.append(
                     {
@@ -2350,11 +4109,11 @@ class ChargePoint(cp):
         # duplicate of this one, so it is discarded rather than left for
         # another connector to claim.
         self._invalidate_pending_stops(conn, "received its own StopTransaction")
-        self._clear_transaction_state(
+        meter = self._clear_transaction_state(
             conn, transaction_id, kwargs.get(om.reason.name, None)
         )
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
+        self._apply_stop_energy(conn, meter_stop, meter)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()
