@@ -135,7 +135,6 @@ class ChargePoint(cp):
         )
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
-        self._direct_energy_ports: set[int] = set()
         self._global_to_evse: dict[int, tuple[int, int]] = {}
         self._evse_to_global: dict[tuple[int, int], int] = {}
         self._pending_status_notifications: list[tuple[str, str, int, int]] = []
@@ -1290,7 +1289,7 @@ class ChargePoint(cp):
     def on_boot_notification(self, charging_station, reason, **kwargs):
         """Perform OCPP callback."""
         resp = call_result.BootNotification(
-            current_time=datetime.now(tz=UTC).isoformat(),
+            current_time=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             interval=10,
             status="Accepted",
         )
@@ -1308,7 +1307,7 @@ class ChargePoint(cp):
         # a boot. Ordering history from the preceding charger generation must
         # not reject the new transaction as a replay.
         self._tx_event_state.clear()
-        self._direct_energy_ports.clear()
+        self._session_energy_sources.clear()
         connector_ids = set(self._tx_start_time) | set(self._tx_last_seen)
         for connector_id in self._global_to_evse:
             transaction = self._metrics.get((connector_id, csess.transaction_id))
@@ -1351,10 +1350,9 @@ class ChargePoint(cp):
         now = datetime.now(tz=UTC)
         self._metrics[(0, cstat.heartbeat)].value = now
         self._async_refresh_metric_entities([cstat.heartbeat])
-        # Deliberately not mirrored: 1.6 replies with whole seconds
-        # (strftime %H:%M:%SZ); 2.0.1 keeps its pre-existing isoformat
-        # reply, microseconds and all - both are valid RFC 3339.
-        return call_result.Heartbeat(current_time=now.isoformat())
+        # Whole seconds, like the 1.6 handler: OCPP 2.0.1 allows at most three
+        # decimals in a dateTime, and isoformat() sends six.
+        return call_result.Heartbeat(current_time=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     def _report_evse_status(
         self,
@@ -1679,7 +1677,7 @@ class ChargePoint(cp):
 
         start = self._metrics[(global_idx, csess.meter_start)]
         if tx_event_type == TransactionEventEnumType.started.value:
-            self._direct_energy_ports.discard(global_idx)
+            self._session_energy_sources.discard(global_idx)
             # Partial phase evidence must not inherit a previous session.
             start.value = None
             self._metrics[(global_idx, csess.session_energy)].value = None
@@ -1752,12 +1750,9 @@ class ChargePoint(cp):
                         ]
 
         # Session detection belongs to the current transaction on this connector.
-        self._charger_reports_session_energy = global_idx in self._direct_energy_ports
         self.process_measurands(
             converted_values, applies_to_current_transaction, global_idx
         )
-        if self._charger_reports_session_energy:
-            self._direct_energy_ports.add(global_idx)
 
         if (
             applies_to_current_transaction
@@ -1980,7 +1975,7 @@ class ChargePoint(cp):
             self._metrics[(global_idx, csess.transaction_id)].value = ""
             self._metrics[(global_idx, cstat.id_tag)].value = ""
             self._metrics[(global_idx, csess.meter_start)].value = None
-            self._direct_energy_ports.discard(global_idx)
+            self._session_energy_sources.discard(global_idx)
             self._metrics[(global_idx, csess.session_energy)].value = None
             self._metrics[(global_idx, csess.session_time)].value = None
             if not is_ended:
