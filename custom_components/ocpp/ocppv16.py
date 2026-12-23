@@ -3168,24 +3168,6 @@ class ChargePoint(cp):
                     self._reset_energy_mode(connector_id)
                 if activity:
                     has_activity = True
-                if meter and phases and not mixed:
-                    # Commit periodic details before processing the next group.
-                    if (
-                        latest
-                        and self._visible_location(connector_id, meter)
-                        != latest.location
-                    ):
-                        # Only a published total may switch the visible meter.
-                        # Hold details from the other location until that write.
-                        meter.deferred_phases.setdefault(latest.location, {}).update(
-                            phases
-                        )
-                    else:
-                        self._metrics[
-                            (connector_id, DEFAULT_MEASURAND)
-                        ].extra_attr.update(phases)
-                    phases.clear()
-                    processed = True
                 if meter and self._clock_phase_group(samples):
                     processed = True
                     samples = self._boot_phase_samples(
@@ -3195,7 +3177,7 @@ class ChargePoint(cp):
                 measurand = sampled_value.get(om.measurand, None)
                 if (
                     measurand is None
-                    and port in self._boot_registers
+                    and (port in self._boot_registers or (track_register and mixed))
                     and sampled_value.get(om.phase)
                 ):
                     measurand = DEFAULT_MEASURAND
@@ -3227,15 +3209,33 @@ class ChargePoint(cp):
                 meter_values.append(measurands)
                 # Preserve the clock sum, then publish details in sample order.
                 if track_register and mixed:
+                    # The generic phase parser writes attributes eagerly, even
+                    # when the lifetime write is held until the trigger reply.
+                    attrs = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+                    visible = dict(attrs)
                     self.process_measurands(
                         meter_values, transaction_matches, connector_id
                     )
                     meter_values = []
+                    processed = True
+            if track_register and phases and (meter or mixed):
+                # Defer details from a different location until its total is
+                # visible, including when a complete clock group supplied it.
+                if (
+                    meter
+                    and latest
+                    and self._visible_location(connector_id, meter) != latest.location
+                ):
+                    if mixed:
+                        attrs.clear()
+                        attrs.update(visible)
+                    meter.deferred_phases.setdefault(latest.location, {}).update(phases)
+                else:
                     self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr.update(
                         phases
                     )
-                    phases.clear()
-                    processed = True
+                phases.clear()
+                processed = True
 
         if track_register and latest is not None:
             self._last_register[connector_id] = latest
