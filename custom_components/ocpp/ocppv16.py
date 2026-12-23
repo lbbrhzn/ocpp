@@ -1067,8 +1067,6 @@ class ChargePoint(cp):
     def _below_floor(self, port, location, value):
         """Apply the same tolerance at candidate selection and publication."""
         location = location or "Outlet"
-        if not isinstance(location, str):
-            return True
         # Pending writes must not block a later independent reading.
         # Only settlement commits their floor to the current generation.
         floor = self._location_floors(port).get(location)
@@ -1487,6 +1485,11 @@ class ChargePoint(cp):
             if sample.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
                 phase = sample.get(om.phase)
                 location = sample.get(om.location, "Outlet")
+                # Reject malformed meter keys before grouping by location and context.
+                if not isinstance(location, str) or not isinstance(
+                    sample.get(om.context, "Sample.Periodic"), str
+                ):
+                    continue
                 if phase and (
                     not learn_topology
                     or location not in ("Outlet", "Inlet", "EV", "Body", "Cable")

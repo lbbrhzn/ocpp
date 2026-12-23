@@ -1186,3 +1186,29 @@ async def test_boot_independent_supersedes_provisional_floor(hass):
     assert cp._metrics[(1, REGISTER)].value == 101.6
     _report(cp, [_sample(101.4)])
     assert cp._metrics[(1, REGISTER)].value == 101.6
+
+
+@pytest.mark.parametrize("field", ["context", "location"])
+async def test_malformed_independent_meter_key(hass, field):
+    """Malformed meter keys cannot mask a valid independent reading."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(120)])
+    cp.on_start_transaction(1, "A", 120000)
+    _report(cp, [_sample(155, **{field: ["invalid"]}), _sample(121)])
+    assert cp._metrics[(1, REGISTER)].value == 121
+    await hass.async_block_till_done()
+
+
+async def test_independent_phase_sum_without_v16_floor(hass):
+    """The shared parser keeps independent phase totals on other protocols."""
+    from custom_components.ocpp.chargepoint import MeasurandValue
+
+    cp = _mk_cp201(hass)
+    phases = [
+        MeasurandValue(REGISTER, 35, phase, "kWh", "Sample.Periodic", "Outlet")
+        for phase in ("L1", "L2", "L3")
+    ]
+    cp.process_measurands([phases], False, 1)
+    assert cp._metrics[(1, REGISTER)].value == 105
+    await hass.async_block_till_done()
