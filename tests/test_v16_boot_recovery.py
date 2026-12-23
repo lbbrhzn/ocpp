@@ -393,8 +393,13 @@ async def test_begin_identifies_multiphase_meter_without_publishing_baseline(
     assert register.extra_attr["L1"] == 35
 
 
-@pytest.mark.parametrize("independent", ["before", "after", None])
-async def test_peer_reclassified_after_provisional_source_stops(hass, independent):
+@pytest.mark.parametrize(
+    ("independent", "expected"),
+    [("before", 202), ("after", 202), ("higher", 202.5), (None, 202)],
+)
+async def test_peer_reclassified_after_provisional_source_stops(
+    hass, independent, expected
+):
     """Pending peer totals must use the surviving transaction's baseline."""
     cp, tx = await _station(hass)
     peer = cp._active_tx[2]
@@ -407,13 +412,14 @@ async def test_peer_reclassified_after_provisional_source_stops(hass, independen
         cp.on_meter_values(2, [_reading(4, 202)], transaction_id=peer)
         if independent == "after":
             cp.on_meter_values(2, [_reading(5, 201.5)])
+        if independent == "higher":
+            cp.on_meter_values(2, [_reading(5, 202.5)])
         cp.on_stop_transaction(101000, "2026-12-19T17:04:56Z", tx)
 
     await _trigger(hass, cp, report)
     assert energy.value == 2
-    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == (
-        201.5 if independent == "after" else 202
-    )
+    # An untagged periodic reading can advance the total but cannot lower it.
+    assert cp._metrics[(2, "Energy.Active.Import.Register")].value == expected
     cp.on_meter_values(2, [_reading(58, 203)], transaction_id=peer)
     assert energy.value == 3
 
