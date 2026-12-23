@@ -176,20 +176,24 @@ async def test_signed_clock_and_raw_periodic(hass, complete):
     assert cp._metrics[(1, REGISTER)].value == (105 if complete else 101)
 
 
-def test_invalid_phase_location():
+@pytest.mark.parametrize("location", [[], "invalid"])
+def test_invalid_phase_location(location):
     """Malformed locations cannot form a group with validation disabled."""
     samples = [
-        {"location": [], "phase": p, "value": "35000"} for p in ("L1", "L2", "L3")
+        {"location": location, "phase": p, "value": "35000"} for p in ("L1", "L2", "L3")
     ]
     ChargePoint._periodic_phase_totals(samples)
     assert len(samples) == 3
 
 
-async def test_rollback_phase_details(hass):
+@pytest.mark.parametrize("untimed", [False, True])
+async def test_rollback_phase_details(hass, untimed):
     """Accepted energy advances update the corresponding phase attributes."""
     cp, tx = await _station(hass)
     for second, value in [(56, 35), (3, 36)]:
         bucket = _reading(second, 0)
+        if untimed:
+            bucket["timestamp"] = bucket["timestamp"][:-1]
         bucket["sampled_value"] = [
             {"phase": p, "unit": "kWh", "value": str(value)} for p in ("L1", "L2", "L3")
         ]
@@ -215,8 +219,36 @@ async def test_first_mixed_clock(hass):
             "measurand": REGISTER,
         }
         for p in ("L1", "L2", "L3")
-    ] + _reading(57, 36, phase="L2", measurand=REGISTER)["sampled_value"]
+    ] + _reading(57, 36, phase="L1", measurand=REGISTER)["sampled_value"]
     cp.on_meter_values(1, [bucket], transaction_id=tx)
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
-    assert cp._metrics[(1, REGISTER)].extra_attr["L2"] == 36
+    assert cp._metrics[(1, REGISTER)].extra_attr["L1"] == 36
+
+
+async def test_single_phase_with_signed_clock(hass):
+    """An opaque aligned reading does not hide a raw periodic update."""
+    cp, tx = await _station(hass)
+    cp.on_meter_values(1, [_reading(56, 102, phase="L1")], transaction_id=tx)
+    bucket = _reading(57, 103, phase="L1")
+    bucket["sampled_value"] += _reading(
+        57, 700, phase="L1", context="Sample.Clock", format="SignedData"
+    )["sampled_value"]
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 103
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+async def test_unknown_location_cannot_advance_meter(hass):
+    """A malformed location cannot establish an energy total."""
+    cp, tx = await _station(hass)
+    bucket = _reading(56, 0)
+    bucket["sampled_value"] = [
+        {"phase": p, "unit": "kWh", "value": "35", "location": "invalid"}
+        for p in ("L1", "L2", "L3")
+    ]
+    cp.on_meter_values(1, [bucket], transaction_id=tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 101
+    assert cp._metrics[(1, Session.session_energy)].value == 1

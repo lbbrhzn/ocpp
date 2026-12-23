@@ -1363,9 +1363,15 @@ class ChargePoint(cp):
                     and isinstance(context, str)
                 ):
                     groups.setdefault((location, context), []).append(s)
+        multiple = {
+            location
+            for (location, _), legs in groups.items()
+            if any(leg[om.phase] not in ("L1", "L1-N") for leg in legs)
+        }
         excluded = {
             id(leg)
-            for (_, context), legs in groups.items()
+            for (location, context), legs in groups.items()
+            if location in multiple
             if not cls._complete_phases(legs, context)
             for leg in legs
             # The phase-aware parser can retain raw L2/L3 details without
@@ -1376,7 +1382,15 @@ class ChargePoint(cp):
             s
             for s in samples
             if s.get(om.measurand, DEFAULT_MEASURAND) != DEFAULT_MEASURAND
-            or (s.get("format", "Raw") == "Raw" and id(s) not in excluded)
+            or (
+                s.get("format", "Raw") == "Raw"
+                and (
+                    not s.get(om.phase)
+                    or s.get(om.location, "Outlet")
+                    in ("Outlet", "Inlet", "EV", "Body", "Cable")
+                )
+                and id(s) not in excluded
+            )
         ]
 
     @classmethod
@@ -1391,7 +1405,7 @@ class ChargePoint(cp):
             ):
                 continue
             location = sample.get(om.location, "Outlet")
-            if not isinstance(location, str):
+            if location not in ("Outlet", "Inlet", "EV", "Body", "Cable"):
                 continue
             if sample.get(om.phase) is not None:
                 groups.setdefault(location, []).append(sample)
@@ -1402,10 +1416,11 @@ class ChargePoint(cp):
                 legs := cls._complete_phases(group, "Sample.Periodic")
             ):
                 # Preserve small increments past the default 28 digits.
-                # Bound precision even for extreme exponents on the wire.
+                # Cover the full finite float exponent span without allocating
+                # arbitrary precision for out-of-range negative exponents.
                 with localcontext() as ctx:
                     ctx.prec = max(
-                        80, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
+                        650, sum(len(v.as_tuple().digits) for v in legs.values()) + 2
                     )
                     total = sum(legs.values())
                 samples.append(
@@ -2906,14 +2921,12 @@ class ChargePoint(cp):
         if new_time and any(place == "Inlet" for place, _ in totals):
             current = current._replace(evidence_stamp=stamp)
         mixed = False
-        if (
-            phase_samples
-            and stamp is not None
-            and (
-                current.stamp == stamp
-                or (not totals and fresh)
-                or (totals and activity and latest and current.highest > latest.highest)
-                or (promoted and activity)
+        if phase_samples and (
+            (stamp is not None and (current.stamp == stamp or (not totals and fresh)))
+            or (
+                totals
+                and activity
+                and any(self._periodic_total(s) is not None for s in selected)
             )
         ):
             # A clock detail interleaved with periodic details belongs at its
@@ -3313,6 +3326,7 @@ class ChargePoint(cp):
                     # to the generic phase parser as a single register.
                     normalized, values, combined, owner = self._clock_evidence(samples)
                     if combined and values:
+                        multiphase.add(owner)
                         samples, phases, clock_location = normalized, values, owner
                 if meter and self._clock_phase_group(samples):
                     processed = True
