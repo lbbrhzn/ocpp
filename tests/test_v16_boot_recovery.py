@@ -14,15 +14,17 @@ from .test_v16_delayed_register import _reading
 from .test_v16_transaction_identity import _mk_cp, _settle
 
 
-async def _station(hass):
-    cp = _mk_cp(hass, connectors=2)
+async def _station(hass, start=100000, connectors=2):
+    cp = _mk_cp(hass, connectors=connectors)
     await _settle(hass, cp)
     cp.notify_ha = AsyncMock()
     cp.post_connect_success = True
-    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
-    peer = cp.on_start_transaction(2, "B", 200000).transaction_id
+    tx = cp.on_start_transaction(1, "A", start).transaction_id
+
     cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
-    cp.on_meter_values(2, [_reading(55, 201)], transaction_id=peer)
+    if connectors == 2:
+        peer = cp.on_start_transaction(2, "B", 200000).transaction_id
+        cp.on_meter_values(2, [_reading(55, 201)], transaction_id=peer)
     return cp, tx
 
 
@@ -746,17 +748,20 @@ async def test_same_time_leg_correction(hass, phase):
     assert cp._metrics[(1, Session.session_energy)].value == 4
 
 
-async def test_mixed_boot_delta(hass):
+@pytest.mark.parametrize(
+    "start,inlet,expected", [(100000, 102, 3), (100200, 100.2, 2.8)]
+)
+async def test_mixed_boot_delta(hass, start, inlet, expected):
     """A low provisional Outlet cannot turn a later register into session energy."""
-    cp, tx = await _station(hass)
+    cp, tx = await _station(hass, start)
 
     async def report():
         mixed = _reading(3, 0.2, location="Outlet")
-        mixed["sampled_value"] += _reading(3, 102, location="Inlet")["sampled_value"]
+        mixed["sampled_value"] += _reading(3, inlet, location="Inlet")["sampled_value"]
         cp.on_meter_values(1, [mixed, _reading(57, 103)], transaction_id=tx)
 
     await _trigger(hass, cp, report)
-    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, Session.session_energy)].value == expected
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
 
 
@@ -791,15 +796,33 @@ async def test_second_boot_activity(hass):
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 101
 
 
-@pytest.mark.parametrize("next_event", ["timeout", "closing", "successor"])
+@pytest.mark.parametrize(
+    "next_event", ["timeout", "closing", "successor", "power", "restored"]
+)
 async def test_stopped_fallback_ownership(hass, next_event):
     """A timeout settles the fallback unless a close or successor took over."""
-    cp, tx = await _station(hass)
+    cp, tx = await _station(hass, connectors=1)
 
     async def send(message):
         cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
         cp.on_meter_values(1, [_reading(3, 100.2)], transaction_id=tx)
         cp.on_stop_transaction(0, "2026-12-19T17:04:58Z", tx)
+        if next_event == "power":
+            cp.on_meter_values(
+                1,
+                [
+                    _reading(
+                        58,
+                        0,
+                        context="Transaction.End",
+                        measurand="Power.Active.Import",
+                        unit="W",
+                    )
+                ],
+                transaction_id=tx,
+            )
+        if next_event == "restored":
+            cp.on_meter_values(1, [_reading(59, 104)], transaction_id=tx + 20)
         if next_event == "closing":
             cp.on_meter_values(
                 1, [_reading(58, 104, context="Transaction.End")], transaction_id=tx
@@ -814,7 +837,7 @@ async def test_stopped_fallback_ownership(hass, next_event):
         await cp.trigger_boot_notification()
     await hass.async_block_till_done()
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(
-        0.2 if next_event == "timeout" else 4
+        0.2 if next_event in ("timeout", "power") else 4
     )
 
 

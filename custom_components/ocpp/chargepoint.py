@@ -1780,6 +1780,12 @@ class ChargePoint(cp):
                 best_eair_idx = j
         return best_eair_idx
 
+    def _set_session_energy(self, port, value, unit):
+        """Publish the energy from a selected transaction register."""
+        metric = self._metrics[(port, csess.session_energy)]
+        metric.value = value
+        metric.unit = unit
+
     def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
         """Publish a selected, normalized reading without replacing phase details."""
         metric = self._metrics[(port, measurand)]
@@ -1958,12 +1964,7 @@ class ChargePoint(cp):
                         if source in self._session_energy_sources:
                             # Charger reports session energy directly; ignore Transaction.Begin.
                             if context != ReadingContext.transaction_begin.value:
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = value
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
+                                self._set_session_energy(target_cid, value, unit)
                                 self._metrics[
                                     (target_cid, csess.session_energy)
                                 ].extra_attr[cstat.id_tag.name] = self._metrics[
@@ -1975,21 +1976,16 @@ class ChargePoint(cp):
                             if ms_metric.value is None:
                                 ms_metric.value = value
                                 ms_metric.unit = unit
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = 0.0
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
+                                self._set_session_energy(target_cid, 0.0, unit)
                             elif ms_metric.unit == unit:
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].value = max(
-                                    0.0, round(1000 * (value - ms_metric.value)) / 1000
+                                self._set_session_energy(
+                                    target_cid,
+                                    max(
+                                        0.0,
+                                        round(1000 * (value - ms_metric.value)) / 1000,
+                                    ),
+                                    unit,
                                 )
-                                self._metrics[
-                                    (target_cid, csess.session_energy)
-                                ].unit = unit
                 else:
                     unprocessed.append(sampled_value)
 
