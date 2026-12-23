@@ -1368,15 +1368,18 @@ class ChargePoint(cp):
             for (location, _), legs in groups.items()
             if any(leg[om.phase] not in ("L1", "L1-N") for leg in legs)
         }
+        # A valid raw L2/L3 prevents the phase-aware parser from
+        # promoting L1. Keep all raw details from that group.
         excluded = {
             id(leg)
-            for (location, context), legs in groups.items()
+            for (location, _), legs in groups.items()
             if location in multiple
-            if not cls._complete_phases(legs, context)
+            and not any(
+                item[om.phase] in ("L2", "L3", "L2-N", "L3-N")
+                and cls._phase_value(item) is not None
+                for item in legs
+            )
             for leg in legs
-            # The phase-aware parser can retain raw L2/L3 details without
-            # promoting them to totals. They establish the meter topology.
-            if leg.get(om.phase) not in ("L2", "L3", "L2-N", "L3-N")
         }
         return [
             s
