@@ -231,6 +231,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._meter_origin: dict[int, tuple[datetime, str]] = {}
         self._last_register: dict[int, _Register] = {}
         self._pending_totals: (
             dict[int, tuple[_BootMeter, float, str | None, dict]] | None
@@ -546,6 +547,7 @@ class ChargePoint(cp):
             self._persisted_meter_start.pop(connector_id, None)
         self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
+        self._meter_origin.pop(connector_id, None)
         self._multiphase_locations.pop(connector_id, None)
         self._last_register.pop(connector_id, None)
         meter = self._retire_boot_meter(connector_id)
@@ -1010,11 +1012,29 @@ class ChargePoint(cp):
         """Reset the meter clock only on a spontaneous boot."""
         self._finish_boot_window()
         self._multiphase_locations.clear()
+        self._meter_origin.clear()
         self._last_register.clear()
         super()._handle_unsolicited_boot()
 
     def _write_metric(self, port, measurand, value, unit, attributes, is_transaction):
         """Hold only lifetime writes that could be session energy on the new clock."""
+        if (
+            not is_transaction
+            and measurand == DEFAULT_MEASURAND
+            and self._active_tx.get(port)
+            and unit == HA_ENERGY_UNIT
+        ):
+            # An unattributed session total cannot replace a cumulative
+            # register. Independent cumulative readings remain publishable.
+            start = self._session_meter_start(port)
+            if start == 0 or port in self._session_energy_sources:
+                previous = self._metrics[(port, DEFAULT_MEASURAND)]
+                if previous.unit == HA_ENERGY_UNIT and isinstance(
+                    previous.value, (float, int)
+                ):
+                    start = previous.value
+            if start is not None and value < start - SESSION_ENERGY_DETECT_TOLERANCE:
+                return
         pending = self._pending_totals
         meter = (
             self._boot_registers.get(port) if measurand == DEFAULT_MEASURAND else None
@@ -1712,6 +1732,7 @@ class ChargePoint(cp):
     def _accept_new_clock(self):
         """Apply the latest post-boot total if the trigger was not accepted."""
         super()._handle_unsolicited_boot()
+        self._meter_origin.clear()
         replay = {}
         for port, meter in self._boot_registers.items():
             self._last_register.pop(port, None)
@@ -3240,6 +3261,7 @@ class ChargePoint(cp):
             self._session_tokens[connector_id] = object()
             self._tx_started_at.pop(connector_id, None)
             self._multiphase_locations.pop(connector_id, None)
+            self._meter_origin.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
             self._retire_boot_meter(connector_id)
             self._active_tx[connector_id] = active_tx = 0
@@ -3363,6 +3385,19 @@ class ChargePoint(cp):
                 learn_topology=transaction_matches or not transaction_id,
             )
             if track_register:
+                # Compare charger timestamps only. The HA session timer uses
+                # a different clock and cannot date historical phase groups.
+                origin = self._meter_origin.get(port)
+                stamp = self._register_time(bucket.get("timestamp"))
+                if origin and stamp and stamp < origin:
+                    samples = [
+                        s
+                        for s in samples
+                        if not (
+                            s.get(om.measurand, DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                            and s.get(om.context) == "Sample.Clock"
+                        )
+                    ]
                 secondary = self._periodic_phase_totals(samples)
                 samples = self._select_clock_location(samples, latest)
             if not transaction_matches and (meter := self._boot_registers.get(port)):
@@ -3665,8 +3700,11 @@ class ChargePoint(cp):
                     connector_id, "started a new transaction"
                 )
             self._multiphase_locations.pop(connector_id, None)
+            self._meter_origin.pop(connector_id, None)
             self._last_register.pop(connector_id, None)
             self._retire_boot_meter(connector_id)
+            if stamp := self._register_time(kwargs.get("timestamp")):
+                self._meter_origin[connector_id] = stamp
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)

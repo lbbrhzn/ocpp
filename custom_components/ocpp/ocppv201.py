@@ -133,6 +133,7 @@ class ChargePoint(cp):
             central,
             charger,
         )
+        self._meter_origin: dict[int, str] = {}
         self._tx_start_time = {}
         self._tx_last_seen: dict[int, datetime] = {}
         self._global_to_evse: dict[int, tuple[int, int]] = {}
@@ -1321,6 +1322,7 @@ class ChargePoint(cp):
         # values. Keep the id available for a remote stop, but do not attach
         # the preceding generation's timer, token or meter baseline to the next
         # online event carrying that same id.
+        self._meter_origin.clear()
         self._tx_start_time.clear()
         for connector_id in connector_ids:
             for measurand in {
@@ -1639,6 +1641,42 @@ class ChargePoint(cp):
             self.fire_authorization_event(token, status)
         return call_result.Authorize(id_token_info={"status": status})
 
+    def _filter_clock_history(self, buckets, reports, port, locations, new_baseline):
+        """Compare aligned totals with the meter's own clock across events."""
+        origin = self._meter_origin.get(port)
+        start = self._metrics[(port, csess.meter_start)].value
+
+        def aligned(item):
+            return (
+                item.measurand == MeasurandEnumType.energy_active_import_register.value
+                and item.context == ReadingContextEnumType.sample_clock.value
+            )
+
+        for bucket, report in zip(buckets, reports, strict=True):
+            if not any(map(aligned, bucket)):
+                continue
+            try:
+                delta = (
+                    datetime.fromisoformat(report["timestamp"])
+                    - datetime.fromisoformat(origin)
+                ).total_seconds()
+            except (KeyError, ValueError, TypeError):
+                delta = None
+            if (delta is None and not new_baseline) or (
+                delta is not None and delta > 0
+            ):
+                continue
+            clocks = [
+                item
+                for item in self._import_register_totals(bucket, multiphase=locations)
+                if aligned(item)
+            ]
+            if clocks and (
+                (delta is not None and delta < 0)
+                or all(cp.get_energy_kwh(item) < start for item in clocks)
+            ):
+                bucket[:] = [item for item in bucket if not aligned(item)]
+
     def _set_meter_values(
         self,
         tx_event_type: str,
@@ -1692,7 +1730,10 @@ class ChargePoint(cp):
             and item.phase in ("L2", "L3", "L2-N", "L3-N")
             and isinstance(item.location or "Outlet", str)
         )
-        if start.value is None and tx_event_type in (
+        new_baseline = start.value is None
+        if new_baseline:
+            self._meter_origin.pop(global_idx, None)
+        if new_baseline and tx_event_type in (
             TransactionEventEnumType.started.value,
             TransactionEventEnumType.updated.value,
         ):
@@ -1703,6 +1744,17 @@ class ChargePoint(cp):
                     bucket, baseline=True, multiphase=locations
                 )
             ]
+            # A Begin at another meter cannot anchor the live register.
+            live = self._best_energy_index([item for _, item in candidates])
+            if live is not None:
+                reading = candidates[live][1]
+                if reading.context != ReadingContextEnumType.sample_clock.value:
+                    location = reading.location or "Outlet"
+                    candidates = [
+                        pair
+                        for pair in candidates
+                        if (pair[1].location or "Outlet") == location
+                    ]
             index = self._best_energy_index(
                 [item for _, item in candidates], baseline=True
             )
@@ -1711,44 +1763,20 @@ class ChargePoint(cp):
                 start.value = cp.get_energy_kwh(initial)
                 start.unit = HA_ENERGY_UNIT
                 if initial.context != ReadingContextEnumType.sample_clock.value:
-                    # An aligned reading in the same event can predate the start.
-                    for position, bucket in enumerate(converted_values):
-                        try:
-                            delta = datetime.fromisoformat(
-                                meter_values[position]["timestamp"]
-                            ) - datetime.fromisoformat(
-                                meter_values[origin]["timestamp"]
-                            )
-                        except (KeyError, ValueError, TypeError):
-                            delta = None
-                        if delta is not None and delta.total_seconds() > 0:
-                            continue
-                        clocks = [
-                            item
-                            for item in self._import_register_totals(bucket)
-                            if item.measurand
-                            == MeasurandEnumType.energy_active_import_register.value
-                            and item.context
-                            == ReadingContextEnumType.sample_clock.value
-                        ]
-                        if not clocks or (
-                            (delta is None or not delta)
-                            and any(
-                                cp.get_energy_kwh(item) >= start.value
-                                for item in clocks
-                            )
-                        ):
-                            continue
-                        bucket[:] = [
-                            item
-                            for item in bucket
-                            if not (
-                                item.measurand
-                                == MeasurandEnumType.energy_active_import_register.value
-                                and item.context
-                                == ReadingContextEnumType.sample_clock.value
-                            )
-                        ]
+                    stamp = meter_values[origin].get("timestamp")
+                    if isinstance(stamp, str):
+                        self._meter_origin[global_idx] = stamp
+                    self._filter_clock_history(
+                        converted_values,
+                        meter_values,
+                        global_idx,
+                        locations,
+                        new_baseline,
+                    )
+        elif not new_baseline and global_idx in self._meter_origin:
+            self._filter_clock_history(
+                converted_values, meter_values, global_idx, locations, new_baseline
+            )
 
         # Session detection belongs to the current transaction on this connector.
         self.process_measurands(

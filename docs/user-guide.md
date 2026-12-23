@@ -26,6 +26,8 @@ On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy i
 
 If a boot request times out or is rejected, a matching reading on the corrected clock can supply the final session energy when the stop reading is below the starting value. A valid closing reading takes precedence.
 
+Home Assistant compares clock-aligned readings with the charger’s reported start time when available. On OCPP 1.6, an unassigned reading below the starting register is excluded from the lifetime total during charging. With a zero start, this check uses the last known lifetime total. On OCPP 2.0.1, the starting reading and the live total must refer to the same meter.
+
 ## Removing a charge point
 
 If you decommission a charger — or it was added by mistake — you can remove its device from Home Assistant: **Settings → Devices**, select the charger's device, open the menu (⋮) and choose **Delete**.

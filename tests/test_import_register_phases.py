@@ -579,3 +579,115 @@ async def test_existing_baseline_uses_all_phases_in_update(hass):
     await hass.async_block_till_done()
     assert cp._metrics[(1, REGISTER)].value == 105
     assert cp._metrics[(1, Session.session_energy)].value == 5
+
+
+def _timed(second, samples):
+    return {"timestamp": f"2026-01-01T10:00:{second:02d}Z", "sampled_value": samples}
+
+
+@pytest.mark.parametrize("second,expected", [(10, 1), (35, 101)])
+async def test_v201_clock_across_events(hass, second, expected):
+    """Only historical totals must be excluded from direct reporting."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [_timed(30, [{"value": 100000, "context": "Transaction.Begin"}])],
+        1,
+        1,
+    )
+    phases = [dict(s, context="Sample.Clock") for s in _phases(33000)]
+    cp._set_meter_values("Updated", [_timed(second, phases)], 1, 1)
+    cp._set_meter_values("Updated", [_timed(40, [{"value": 101000}])], 1, 1)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == expected
+    assert cp._metrics[(1, REGISTER)].value == (101 if second < 30 else None)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("live,other", [("Outlet", "Inlet"), ("Inlet", "Outlet")])
+async def test_v201_meter_location_before_context(hass, reverse, live, other):
+    """A Begin reading from another meter cannot anchor the live session."""
+    cp = _mk_cp201(hass)
+    samples = [
+        {"context": "Transaction.Begin", "location": other, "value": 100000},
+        {"phase": "L1", "location": live, "value": 105000},
+    ]
+    cp._set_meter_values(
+        "Started", [_timed(30, samples[::-1] if reverse else samples)], 1, 1
+    )
+    cp._set_meter_values(
+        "Updated",
+        [_timed(40, [{"phase": "L1", "value": 106000, "location": live}])],
+        1,
+        1,
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.meter_start)].value == 105
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_v201_retained_topology_clock_detail(hass):
+    """A lone clock leg on a known three-phase meter remains a detail."""
+    cp = _mk_cp201(hass)
+    cp._set_meter_values(
+        "Started",
+        [
+            _timed(
+                30,
+                [
+                    {"value": 100000, "context": "Transaction.Begin"},
+                    {"phase": "L2", "value": 34000},
+                ],
+            ),
+            _timed(10, [{"phase": "L1", "value": 33000, "context": "Sample.Clock"}]),
+        ],
+        1,
+        1,
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].extra_attr["L1"] == 33
+    assert cp._metrics[(1, Session.meter_start)].value == 100
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_v16_early_or_unbound_phases(hass, bound):
+    """Protect the register from session totals and stale clock groups."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(100)])
+    tx = cp.on_start_transaction(
+        1, "A", 100000, timestamp="2026-01-01T10:00:30Z"
+    ).transaction_id
+    phases = [
+        dict(s, context="Sample.Clock" if bound else "Sample.Periodic")
+        for s in _phases(33000 if bound else 1000)
+    ]
+    if bound:
+        phases.append({"phase": "L2", "value": "32000", "context": "Sample.Periodic"})
+    cp.on_meter_values(
+        1,
+        [_timed(10 if bound else 35, phases)],
+        **({"transaction_id": tx} if bound else {}),
+    )
+    if bound:
+        cp.on_meter_values(1, [_timed(40, [_sample(105)])], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 5
+    else:
+        assert cp._metrics[(1, REGISTER)].value == 100
+        _report(cp, _phases(35000))
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, REGISTER)].value == 105
+
+
+@pytest.mark.parametrize("port", [0, 1])
+async def test_v16_zero_start_unbound_phases(hass, port):
+    """Preserve the known lifetime meter while still allowing a later total."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    _report(cp, [_sample(7959.117)])
+    cp.on_start_transaction(1, "A", 0)
+    _report(cp, _phases(1000), port=port)
+    assert cp._metrics[(1, REGISTER)].value == 7959.117
+    _report(cp, [_sample(7959.675, context="Sample.Clock")], port=port)
+    assert cp._metrics[(1, REGISTER)].value == 7959.675
+    await hass.async_block_till_done()
