@@ -1368,6 +1368,9 @@ class ChargePoint(cp):
             for (_, context), legs in groups.items()
             if not cls._complete_phases(legs, context)
             for leg in legs
+            # The phase-aware parser can retain raw L2/L3 details without
+            # promoting them to totals. They establish the meter topology.
+            if leg.get(om.phase) not in ("L2", "L3", "L2-N", "L3-N")
         }
         return [
             s
