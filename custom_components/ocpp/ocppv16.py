@@ -205,6 +205,8 @@ class ChargePoint(cp):
         self._periodic_registers: dict[int, dict[str, _Register]] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
+        # Connectors whose last session ended without its own StopTransaction
+        self._stop_outstanding: set[int] = set()
         # Transaction identity and timing (#2123). The id was int(time.time())
         # and doubled as the session start epoch: two connectors starting in
         # the same second collided, and a charger-supplied id adopted by the
@@ -482,7 +484,7 @@ class ChargePoint(cp):
         ended = [
             c for c, t in self._ended_tx.items() if t and t == tx and c not in live
         ]
-        if live and len(ended) == 1:
+        if len(ended) == 1:
             return ended[0]
         if len(live) == 1:
             _LOGGER.info(
@@ -504,11 +506,10 @@ class ChargePoint(cp):
             # its final energy counts from that session's own start. A late one
             # for an earlier session leaves the running one's start alone.
             self._restore_meter_start(connector_id, transaction_id)
-        if not transaction_id or self._ended_tx.get(connector_id) != transaction_id:
-            # A status can have ended, and reported, this session already.
-            self._report_transaction_end(connector_id, transaction_id)
+        self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
+        self._stop_outstanding.discard(connector_id)
         self._active_tx[connector_id] = 0
         self._periodic_registers.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
@@ -661,6 +662,7 @@ class ChargePoint(cp):
                 self._active_tx.get(connector_id, 0),
                 pending.get("reason") if pending else None,
             )
+            self._stop_outstanding.add(connector_id)
             if pending is not None:
                 self._apply_stop_energy(connector_id, pending.get("meter_stop"))
             self._zero_flow_measurands(connector_id)
@@ -2479,6 +2481,24 @@ class ChargePoint(cp):
                     self.id,
                     transaction_id,
                 )
+            self.hass.async_create_task(self.update(self.settings.cpid))
+            return call_result.StopTransaction(
+                id_tag_info={om.status: AuthorizationStatus.accepted.value}
+            )
+
+        if (
+            self._ended_tx.get(conn) == transaction_id
+            and conn not in self._live_connectors()
+        ):
+            # The session is over. Only the final figures can be new, and only
+            # if the charger's report ended it before its own stop arrived.
+            if conn in self._stop_outstanding:
+                self._stop_outstanding.discard(conn)
+                self._metrics[(conn, cstat.stop_reason)].value = kwargs.get(
+                    om.reason.name, None
+                )
+                self._apply_stop_energy(conn, meter_stop)
+                self._zero_flow_measurands(conn)
             self.hass.async_create_task(self.update(self.settings.cpid))
             return call_result.StopTransaction(
                 id_tag_info={om.status: AuthorizationStatus.accepted.value}

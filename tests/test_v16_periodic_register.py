@@ -470,3 +470,44 @@ async def test_late_stop_does_not_end_a_newer_session(hass):
     cp.on_meter_values(1, [_reading(10, 102)], transaction_id=newer)
     cp.on_stop_transaction(101000, "2026-12-19T17:04:01Z", tx)
     assert (cp._active_tx[1], cp._active_tx[2]) == (newer, other)
+    # Which session it ends is unknown, so both are held.
+    assert cp._tx_indeterminate == {1, 2}
+
+
+@pytest.mark.parametrize("repeats", [1, 2])
+async def test_late_stop_when_every_session_has_ended(hass, repeats):
+    """The final reading and the reason still belong to the ended session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
+    cp.on_status_notification(1, "NoError", "Finishing")
+    cp.on_stop_transaction(201000, "2026-12-19T17:04:53Z", other, reason="Remote")
+    token = cp._session_tokens[1]
+    current = _reading(54, 8, measurand="Current.Import", unit="A")
+    cp.on_meter_values(1, [current])
+    cp.on_stop_transaction(106000, "2026-12-19T17:04:55Z", tx, reason="Local")
+    assert cp._metrics[(1, "Current.Import")].value == 0
+    if repeats == 2:
+        cp.on_stop_transaction(101000, "2026-12-19T17:04:56Z", tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+    assert cp._metrics[(1, "Stop.Reason")].value == "Local"
+    assert cp._metrics[(2, Session.session_energy)].value == 1
+    assert cp._metrics[(2, "Stop.Reason")].value == "Remote"
+    # Nothing changed for a remote start that waits to be sent.
+    assert cp._session_tokens[1] is token
+
+
+async def test_repeated_stop_does_not_end_another_session(hass):
+    """A session that has received its stop takes no other one."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    cp.on_stop_transaction(106000, "2026-12-19T17:04:51Z", tx, reason="Local")
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:52Z", tx)
+    assert cp._active_tx[2] == other
+    assert not cp._tx_indeterminate
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+    assert cp._metrics[(1, "Stop.Reason")].value == "Local"
