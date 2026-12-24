@@ -5,7 +5,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
-from enum import Enum, auto
 import hashlib
 import logging
 import math
@@ -160,12 +159,6 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     if not supports_amps and not supports_watts:
         return True, False
     return supports_amps, supports_watts
-
-
-class _Selection(Enum):
-    OTHER = auto()
-    DISCARDED = auto()
-    ACCEPTED = auto()
 
 
 @dataclass(frozen=True)
@@ -1965,7 +1958,7 @@ class ChargePoint(cp):
 
     def _select_register(
         self, registers, transaction_id, bucket, readings, stamp
-    ) -> _Selection:
+    ) -> None:
         """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
         # promote a phase or a clock sample. Leave mixed groups unchanged.
@@ -1975,7 +1968,7 @@ class ChargePoint(cp):
             if reading.measurand in (None, DEFAULT_MEASURAND)
         ]
         if len(indices) != 1:
-            return _Selection.OTHER
+            return
         index = indices[0]
         sample = readings[index]
         raw = bucket[om.sampled_value.name][index]
@@ -1986,23 +1979,22 @@ class ChargePoint(cp):
             or location not in ("Outlet", "Inlet", "Body", "Cable", "EV")
             or raw.get("format", "Raw") != "Raw"
         ):
-            return _Selection.OTHER
+            return
         kwh = self._periodic_kwh(raw.get(om.value), sample)
         if kwh is None:
             readings.pop(index)
-            return _Selection.DISCARDED
+            return
         if stamp is None or sample.unit not in (None, "Wh", "kWh"):
-            return _Selection.OTHER
+            return
         previous = registers.get(location)
         if previous is not None and previous.transaction_id == transaction_id:
             if stamp < previous.stamp:
                 if kwh <= previous.kwh:
                     readings.pop(index)
-                    return _Selection.DISCARDED
+                    return
                 # Accept the advance without reopening the replay window.
                 stamp = previous.stamp
         registers[location] = _Register(transaction_id, stamp, kwh)
-        return _Selection.ACCEPTED
 
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
@@ -2196,9 +2188,6 @@ class ChargePoint(cp):
         meter_values: list[list[MeasurandValue]] = []
         # Stage ordering changes until the whole batch has been processed.
         registers = self._periodic_registers.get(connector_id, {}).copy()
-        accepted = False
-        activity = set()
-        discarded = set()
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
@@ -2218,23 +2207,11 @@ class ChargePoint(cp):
                 )
             if transaction_matches and not tx_ended:
                 stamp = self._register_time(bucket.get("timestamp"))
-                selection = self._select_register(
+                self._select_register(
                     registers, transaction_id, bucket, measurands, stamp
                 )
-                # Buckets without a usable instant only belong together when
-                # their timestamps are identical.
-                moment = stamp or str(bucket.get("timestamp"))
-                if selection is _Selection.ACCEPTED:
-                    accepted = True
-                elif selection is _Selection.DISCARDED:
-                    discarded.add(moment)
-                elif measurands:
-                    activity.add(moment)
             meter_values.append(measurands)
 
-        # A charger may split one sample across several buckets in either
-        # order. Keep voltage and other telemetry without confirming activity.
-        has_activity = accepted or bool(activity - discarded)
         # Values tagged with any transaction id, or sent while one runs on
         # their connector, may carry session energy even when they are not
         # this transaction's. Connector 0, the main meter, has no transaction of
@@ -2264,14 +2241,14 @@ class ChargePoint(cp):
                 # The connector's own transaction is over, which is evidence
                 # of how it ended; an unattributed stop is not claimed here.
                 self._resolve_indeterminate(connector_id, running=False, claim=False)
-            elif transaction_matches and has_activity:
+            elif transaction_matches:
                 self._resolve_indeterminate(connector_id, running=True)
 
         # Session time comes from the recorded start, never from the id. The
         # closing values leave the final figure alone. A held connector only
         # gets here once the sample above has settled it as running, so its
         # timer stands still until the charger says something about it.
-        if tx_has_id and transaction_matches and not tx_ended and has_activity:
+        if tx_has_id and transaction_matches and not tx_ended:
             started_at = self._ensure_session_start(connector_id, transaction_id)
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)

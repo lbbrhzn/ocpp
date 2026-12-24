@@ -192,16 +192,12 @@ async def test_mixed_registers_keep_existing_priority(hass):
 
 @pytest.mark.parametrize("value", [102, "NaN", "-1", ""])
 @pytest.mark.parametrize("layout", ["alone", "together", "split", "reversed"])
-async def test_stale_bucket_cannot_confirm_activity(hass, layout, value, frozen_time):  # noqa: F811
-    """A queued energy report cannot settle an unattributed stop."""
+async def test_unusable_total_keeps_other_measurements(hass, layout, value):
+    """Only the energy total is ignored, however the sample is split."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
-    cp.on_start_transaction(2, "b", 200000)
     cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
-    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
-    assert 1 in cp._tx_indeterminate
-    frozen_time["now"] += 300
     delayed = _reading(40, value)
     reports = [delayed]
     voltage = _reading(40, 231, measurand="Voltage", unit="V")
@@ -213,12 +209,9 @@ async def test_stale_bucket_cannot_confirm_activity(hass, layout, value, frozen_
     cp.on_meter_values(1, reports, transaction_id=tx)
     if layout != "alone":
         assert cp._metrics[(1, "Voltage")].value == 231
-    assert 1 in cp._tx_indeterminate
     assert cp._metrics[(1, Session.session_energy)].value == 5
-    assert cp._metrics[(1, Session.session_time)].value == 0
     cp.on_meter_values(1, [_reading(52, 106)], transaction_id=tx)
-    assert 1 not in cp._tx_indeterminate
-    assert cp._metrics[(1, Session.session_time)].value == 5
+    assert cp._metrics[(1, Session.session_energy)].value == 6
 
 
 @pytest.mark.parametrize(
@@ -283,19 +276,15 @@ async def test_fractional_clock_order(hass):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
-    """A real advance is independent evidence even beside an older reading."""
+async def test_progress_at_replayed_time_is_accepted(hass, reverse):
+    """A real advance counts even beside an older reading."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
-    cp.on_start_transaction(2, "b", 200000)
     cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
-    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
-    assert 1 in cp._tx_indeterminate
     reports = [_reading(40, 102), _reading(40, 106)]
     cp.on_meter_values(1, reports[::-1] if reverse else reports, transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 6
-    assert 1 not in cp._tx_indeterminate
 
 
 @pytest.mark.parametrize(
@@ -342,88 +331,52 @@ async def test_zero_periodic_total_still_starts_direct_session(hass):
     assert cp._metrics[(1, Session.session_energy)].value == 101
 
 
-async def _hold_connector(hass):
-    """Leave connector 1 with a running transaction and an unattributed stop."""
+@pytest.mark.parametrize(
+    "report", [_reading(40, 102), _reading(52, 106)], ids=["old", "new"]
+)
+async def test_ignored_total_does_not_change_who_a_stop_belongs_to(hass, report):
+    """A session that reports is running, also when its total is an old one."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
-    cp.on_start_transaction(2, "b", 200000)
-    cp.on_meter_values(1, [_reading(50, "100.0003")], transaction_id=tx)
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
-    assert 1 in cp._tx_indeterminate
-    return cp, tx
+    cp.on_meter_values(1, [report], transaction_id=tx)
+    assert 1 not in cp._tx_indeterminate
+    cp.on_meter_values(2, [_reading(53, 201)], transaction_id=other)
+    cp.on_status_notification(1, "NoError", "Finishing")
+    cp.on_stop_transaction(106000, "2026-12-19T17:04:55Z", tx, reason="Local")
+    assert (cp._active_tx[1], cp._active_tx[2]) == (0, other)
+    assert cp._metrics[(1, "Stop.Reason")].value == "Local"
 
 
 @pytest.mark.parametrize("unit", ["varh", "W"])
 @pytest.mark.parametrize("value", ["", "invalid", "NaN"])
-async def test_invalid_total_in_other_unit_is_not_activity(
-    hass,
-    value,
-    unit,
-    frozen_time,  # noqa: F811
-):
-    """An unusable total cannot settle a held connector, whatever its unit."""
-    cp, tx = await _hold_connector(hass)
-    frozen_time["now"] += 300
+async def test_invalid_total_in_other_unit_is_ignored(hass, value, unit):
+    """An unusable total is not a zero, whatever its unit."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(50, "100.0003")], transaction_id=tx)
     cp.on_meter_values(1, [_reading(55, value, unit=unit)], transaction_id=tx)
-    assert 1 in cp._tx_indeterminate
-    assert cp._metrics[(1, Session.session_time)].value == 0
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 100.0003
 
 
-async def test_valid_total_in_other_unit_is_still_activity(hass):
-    """A readable value in an unsupported unit still shows a live session."""
-    cp, tx = await _hold_connector(hass)
-    cp.on_meter_values(1, [_reading(55, 5, unit="varh")], transaction_id=tx)
-    assert 1 not in cp._tx_indeterminate
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize(
-    "voltage_stamp, held",
-    [("2026-12-19T17:04:55", True), ("2026-12-19T17:04:56", False)],
-)
-async def test_invalid_total_only_hides_its_own_timestamp(
-    hass, voltage_stamp, held, reverse
-):
-    """Timestamps without an offset are unordered, but not all the same."""
-    cp, tx = await _hold_connector(hass)
-    invalid = _reading(55, "")
-    invalid["timestamp"] = "2026-12-19T17:04:55"
-    voltage = _reading(56, 231, measurand="Voltage", unit="V")
-    voltage["timestamp"] = voltage_stamp
-    reports = [invalid, voltage]
-    cp.on_meter_values(1, reports[::-1] if reverse else reports, transaction_id=tx)
-    assert cp._metrics[(1, "Voltage")].value == 231
-    assert (1 in cp._tx_indeterminate) is held
-
-
-async def test_delayed_equivalent_wh_is_not_activity(hass, frozen_time):  # noqa: F811
-    """The same delayed total in Wh is neither an advance nor activity."""
-    cp, tx = await _hold_connector(hass)
-    frozen_time["now"] += 300
-    cp.on_meter_values(1, [_reading(40, "100000.3", unit="Wh")], transaction_id=tx)
-    assert 1 in cp._tx_indeterminate
-    assert cp._metrics[(1, Session.session_time)].value == 0
-
-
 @pytest.mark.parametrize("stamp", [[], {}])
-@pytest.mark.parametrize("value, held", [("", True), ("101", False)])
+@pytest.mark.parametrize("value, session_energy", [("", 1), ("102", 2)])
 async def test_malformed_timestamp_does_not_drop_the_message(
-    hass,
-    stamp,
-    value,
-    held,
-    frozen_time,  # noqa: F811
+    hass, stamp, value, session_energy
 ):
     """Without schema validation, a timestamp can be of any type."""
-    cp, tx = await _hold_connector(hass)
-    frozen_time["now"] += 300
-    voltage = _reading(1, 231, measurand="Voltage", unit="V")
-    reports = [_reading(1, value), voltage]
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 101)], transaction_id=tx)
+    voltage = _reading(2, 231, measurand="Voltage", unit="V")
+    reports = [_reading(2, value), voltage]
     for report in reports:
         report["timestamp"] = stamp
     cp.on_meter_values(1, reports, transaction_id=tx)
     assert cp._metrics[(1, "Voltage")].value == 231
-    assert (1 in cp._tx_indeterminate) is held
-    assert cp._metrics[(1, Session.session_time)].value == (0 if held else 5)
+    assert cp._metrics[(1, Session.session_energy)].value == session_energy
