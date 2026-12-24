@@ -36,11 +36,10 @@ from .test_charge_point_v16 import wait_ready, ChargePoint
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9116, "cp_id": "CP_trig_timeout_nonzero_adjusts", "cms": "cms_trig_tnz"}],
+    [{"cp_id": "CP_trig_timeout_nonzero_adjusts", "cms": "cms_trig_tnz"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_trig_timeout_nonzero_adjusts"])
-@pytest.mark.parametrize("port", [9116])
 async def test_trigger_status_timeout_on_nonzero_adjusts_and_stops(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -85,11 +84,10 @@ async def test_trigger_status_timeout_on_nonzero_adjusts_and_stops(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9310, "cp_id": "CP_cov_conn_exc", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_conn_exc", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_conn_exc"])
-@pytest.mark.parametrize("port", [9310])
 async def test_get_number_of_connectors_exception_defaults(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -125,11 +123,10 @@ async def test_get_number_of_connectors_exception_defaults(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9311, "cp_id": "CP_cov_conn_bad", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_conn_bad", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_conn_bad"])
-@pytest.mark.parametrize("port", [9311])
 async def test_get_number_of_connectors_invalid_value_defaults(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -169,11 +166,10 @@ async def test_get_number_of_connectors_invalid_value_defaults(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9312, "cp_id": "CP_cov_auto_read", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_auto_read", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_auto_read"])
-@pytest.mark.parametrize("port", [9312])
 async def test_autodetect_measurands_reads_without_writing(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -232,11 +228,10 @@ async def test_autodetect_measurands_reads_without_writing(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9334, "cp_id": "CP_cov_auto_energy", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_auto_energy", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_auto_energy"])
-@pytest.mark.parametrize("port", [9334])
 async def test_autodetect_measurands_energy_only_warns(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch, caplog
 ):
@@ -331,11 +326,10 @@ async def test_autodetect_measurands_energy_only_warns(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9335, "cp_id": "CP_cov_auto_unread", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_auto_unread", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_auto_unread"])
-@pytest.mark.parametrize("port", [9335])
 async def test_autodetect_measurands_unreadable_keeps_stored_list(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch, caplog
 ):
@@ -475,11 +469,10 @@ async def test_autodetect_measurands_unreadable_keeps_stored_list(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9337, "cp_id": "CP_cov_cfg_match", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_cfg_match", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_cfg_match"])
-@pytest.mark.parametrize("port", [9337])
 async def test_get_configuration_match_key_is_opt_in(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -550,11 +543,10 @@ async def test_get_configuration_match_key_is_opt_in(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9313, "cp_id": "CP_cov_manual_ok", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_manual_ok", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_manual_ok"])
-@pytest.mark.parametrize("port", [9313])
 async def test_measurands_manual_set_accepted_configures(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -604,11 +596,10 @@ async def test_measurands_manual_set_accepted_configures(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9314, "cp_id": "CP_cov_manual_rej", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_manual_rej", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_manual_rej"])
-@pytest.mark.parametrize("port", [9314])
 async def test_measurands_manual_set_rejected_returns_empty(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -649,11 +640,10 @@ async def test_measurands_manual_set_rejected_returns_empty(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9336, "cp_id": "CP_cov_manual_blank", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_manual_blank", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_manual_blank"])
-@pytest.mark.parametrize("port", [9336])
 async def test_measurands_manual_set_rejected_blank_readback_falls_back(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -713,11 +703,10 @@ async def test_measurands_manual_set_rejected_blank_readback_falls_back(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9315, "cp_id": "CP_cov_trig_bn", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_trig_bn", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_trig_bn"])
-@pytest.mark.parametrize("port", [9315])
 async def test_trigger_boot_notification_accepts(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -751,11 +740,10 @@ async def test_trigger_boot_notification_accepts(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9316, "cp_id": "CP_cov_trig_stat_n_exc", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_trig_stat_n_exc", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_trig_stat_n_exc"])
-@pytest.mark.parametrize("port", [9316])
 async def test_trigger_status_notification_connector_count_parse_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -794,11 +782,10 @@ async def test_trigger_status_notification_connector_count_parse_exception(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9317, "cp_id": "CP_cov_trig_custom_bad", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_trig_custom_bad", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_trig_custom_bad"])
-@pytest.mark.parametrize("port", [9317])
 async def test_trigger_custom_message_unsupported_name(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -825,11 +812,10 @@ async def test_trigger_custom_message_unsupported_name(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9319, "cp_id": "CP_cov_stop_tx_early", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_stop_tx_early", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_stop_tx_early"])
-@pytest.mark.parametrize("port", [9319])
 async def test_stop_transaction_early_return(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -858,11 +844,10 @@ async def test_stop_transaction_early_return(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9320, "cp_id": "CP_cov_update_fw", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_update_fw", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_update_fw"])
-@pytest.mark.parametrize("port", [9320])
 async def test_update_firmware_wait_time_invalid_falls_back(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -896,11 +881,10 @@ async def test_update_firmware_wait_time_invalid_falls_back(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9321, "cp_id": "CP_cov_getcfg_empty", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_getcfg_empty", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_getcfg_empty"])
-@pytest.mark.parametrize("port", [9321])
 async def test_get_configuration_empty_key_path(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -942,11 +926,10 @@ async def test_get_configuration_empty_key_path(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9322, "cp_id": "CP_cov_config_ro", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_config_ro", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_config_ro"])
-@pytest.mark.parametrize("port", [9322])
 async def test_configure_readonly_warns_and_notifies(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -995,11 +978,10 @@ async def test_configure_readonly_warns_and_notifies(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9323, "cp_id": "CP_cov_restore_ms", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_restore_ms", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_restore_ms"])
-@pytest.mark.parametrize("port", [9323])
 async def test_restore_meter_start_cast_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -1056,11 +1038,10 @@ async def test_restore_meter_start_cast_exception(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9324, "cp_id": "CP_cov_restore_tx", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_restore_tx", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_restore_tx"])
-@pytest.mark.parametrize("port", [9324])
 async def test_restore_transaction_id_cast_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -1115,11 +1096,10 @@ async def test_restore_transaction_id_cast_exception(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9325, "cp_id": "CP_cov_new_tx", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_new_tx", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_new_tx"])
-@pytest.mark.parametrize("port", [9325])
 async def test_new_transaction_resets_tx_bound_metrics(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1171,11 +1151,10 @@ async def test_new_transaction_resets_tx_bound_metrics(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9326, "cp_id": "CP_cov_eair_cast_exc", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_eair_cast_exc", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_eair_cast_exc"])
-@pytest.mark.parametrize("port", [9326])
 async def test_eair_get_energy_kwh_exception_ignored(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -1228,11 +1207,10 @@ async def test_eair_get_energy_kwh_exception_ignored(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9327, "cp_id": "CP_cov_num_conn_int_exc", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_num_conn_int_exc", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_num_conn_int_exc"])
-@pytest.mark.parametrize("port", [9327])
 async def test_mirror_single_connector_handles_int_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1284,11 +1262,10 @@ async def test_mirror_single_connector_handles_int_exception(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9328, "cp_id": "CP_val_coerce", "cms": "cms_services"}],
+    [{"cp_id": "CP_val_coerce", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_val_coerce"])
-@pytest.mark.parametrize("port", [9328])
 async def test_non_numeric_sampled_value_coerces_to_zero(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1350,11 +1327,10 @@ async def test_non_numeric_sampled_value_coerces_to_zero(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9329, "cp_id": "CP_ms_restore", "cms": "cms_services"}],
+    [{"cp_id": "CP_ms_restore", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_ms_restore"])
-@pytest.mark.parametrize("port", [9329])
 async def test_meter_start_restores_from_ha_state(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1422,11 +1398,10 @@ async def test_meter_start_restores_from_ha_state(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9417, "cp_id": "CP_ms_restore_bad", "cms": "cms_services"}],
+    [{"cp_id": "CP_ms_restore_bad", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_ms_restore_bad"])
-@pytest.mark.parametrize("port", [9417])
 async def test_meter_start_restore_rejects_non_numeric_state(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1496,11 +1471,10 @@ async def test_meter_start_restore_rejects_non_numeric_state(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9330, "cp_id": "CP_cov_status_suspended", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_status_suspended", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_status_suspended"])
-@pytest.mark.parametrize("port", [9330])
 async def test_status_notification_suspended_resets_metrics(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
@@ -1553,11 +1527,10 @@ async def test_status_notification_suspended_resets_metrics(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9331, "cp_id": "CP_cov_start_tx_ms_cast_exc", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_start_tx_ms_cast_exc", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_start_tx_ms_cast_exc"])
-@pytest.mark.parametrize("port", [9331])
 async def test_start_transaction_meter_start_cast_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -1598,11 +1571,10 @@ async def test_start_transaction_meter_start_cast_exception(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9332, "cp_id": "CP_cov_start_tx_denied", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_start_tx_denied", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_start_tx_denied"])
-@pytest.mark.parametrize("port", [9332])
 async def test_start_transaction_auth_denied_returns_tx0(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -1640,11 +1612,10 @@ async def test_start_transaction_auth_denied_returns_tx0(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9333, "cp_id": "CP_cov_stop_tx_paths", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_stop_tx_paths", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_stop_tx_paths"])
-@pytest.mark.parametrize("port", [9333])
 async def test_stop_transaction_misc_paths(
     hass, socket_enabled, cp_id, port, setup_config_entry
 ):
