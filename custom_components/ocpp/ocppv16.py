@@ -2015,6 +2015,9 @@ class ChargePoint(cp):
         """Keep exact register order only for totals the sensor can represent."""
         # The generic parser falls back to zero for malformed input. Limit
         # wire values to decimal notation understood by both float and Decimal.
+        # Without schema validation, a charger can also send a JSON number.
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            value = str(value)
         if not isinstance(value, str) or not re.fullmatch(
             r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
             value.strip(" \t\r\n"),
@@ -2035,7 +2038,7 @@ class ChargePoint(cp):
             return None
 
     def _select_register(
-        self, registers, transaction_id, bucket, readings, stamp
+        self, connector_id, registers, transaction_id, bucket, readings, stamp
     ) -> None:
         """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
@@ -2058,9 +2061,22 @@ class ChargePoint(cp):
             or raw.get("format", "Raw") != "Raw"
         ):
             return
+
+        def ignore(reason):
+            _LOGGER.debug(
+                "%s[%s]: Ignoring Energy.Active.Import.Register total %r %s at %s: %s",
+                self.id,
+                connector_id,
+                raw.get(om.value),
+                sample.unit,
+                bucket.get("timestamp"),
+                reason,
+            )
+            readings.pop(index)
+
         kwh = self._periodic_kwh(raw.get(om.value), sample)
         if kwh is None:
-            readings.pop(index)
+            ignore("not a usable total")
             return
         if sample.unit not in (None, "Wh", "kWh"):
             return
@@ -2071,7 +2087,7 @@ class ChargePoint(cp):
         elif stamp is not None and stamp > previous.stamp:
             # After a clock change, a queued total can have a later timestamp.
             if previous.ahead and kwh < previous.kwh:
-                readings.pop(index)
+                ignore(f"below {previous.kwh} kWh, which has no comparable time")
             else:
                 registers[location] = _Register(transaction_id, stamp, kwh)
         elif kwh > previous.kwh:
@@ -2079,7 +2095,7 @@ class ChargePoint(cp):
             ahead = previous.ahead or stamp != previous.stamp
             registers[location] = replace(previous, kwh=kwh, ahead=ahead)
         elif previous.ahead or (stamp is not None and stamp < previous.stamp):
-            readings.pop(index)
+            ignore(f"not above {previous.kwh} kWh and not known to be newer")
         elif stamp is not None:
             registers[location] = replace(previous, kwh=kwh)
 
@@ -2295,7 +2311,12 @@ class ChargePoint(cp):
             if transaction_matches and not tx_ended:
                 stamp = self._register_time(bucket.get("timestamp"))
                 self._select_register(
-                    registers, transaction_id, bucket, measurands, stamp
+                    connector_id,
+                    registers,
+                    transaction_id,
+                    bucket,
+                    measurands,
+                    stamp,
                 )
             meter_values.append(measurands)
 

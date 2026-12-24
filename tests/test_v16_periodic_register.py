@@ -507,3 +507,52 @@ async def test_clock_change_history_is_scoped(hass):
     cp.on_meter_values(1, [_reading(1, 13)], transaction_id=new)
     assert cp._metrics[(1, Session.session_energy)].value == 3
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("values", [(101.5, 101, 102.25), (101500, 101000, 102250)])
+async def test_numeric_total_is_used_and_ordered(hass, values):
+    """Without schema validation, a charger can send totals as JSON numbers."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    unit = "Wh" if isinstance(values[0], int) else "kWh"
+    # The second reading is an old one that arrives late.
+    for second, value, energy in zip((10, 5, 20), values, (1.5, 1.5, 2.25)):
+        report = _reading(second, 0, unit=unit)
+        report["sampled_value"][0]["value"] = value
+        cp.on_meter_values(1, [report], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == energy
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 100 + energy
+
+
+@pytest.mark.parametrize("value", [True, False, None, float("nan"), -1])
+async def test_unusable_value_type_is_ignored(hass, value):
+    """Neither a boolean nor an unusable number is an energy total."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(10, 101)], transaction_id=tx)
+    report = _reading(20, 0)
+    report["sampled_value"][0]["value"] = value
+    cp.on_meter_values(1, [report], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_ignored_total_is_logged(hass, caplog):
+    """A debug log explains why the energy total stands still."""
+    caplog.set_level("DEBUG", "custom_components.ocpp")
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    reports = [_reading(10, 102), _reading(5, 101), _reading(20, "bad")]
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    ignored = [m for m in caplog.messages if "Ignoring Energy" in m]
+    assert len(ignored) == 2
+    assert "[1]" in ignored[0]
+    assert ignored[0].endswith(
+        "total '101' kWh at 2026-12-19T17:04:05Z: "
+        "not above 102 kWh and not known to be newer"
+    )
+    assert ignored[1].endswith(
+        "total 'bad' kWh at 2026-12-19T17:04:20Z: not a usable total"
+    )
