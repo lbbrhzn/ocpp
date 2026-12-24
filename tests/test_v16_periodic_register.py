@@ -497,8 +497,8 @@ async def test_lower_total_without_order_is_still_shown(hass, stamp):
     cp.on_meter_values(1, [_reading(55, 103)], transaction_id=tx)
     cp.on_meter_values(1, [_at(stamp, 102)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
-    # It says nothing about time, so an older total is still discarded.
-    cp.on_meter_values(1, [_reading(50, 101)], transaction_id=tx)
+    # It says nothing about time or order, so 103 remains the limit.
+    cp.on_meter_values(1, [_reading(50, 102.5)], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 2
 
 
