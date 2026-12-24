@@ -248,7 +248,7 @@ async def test_single_phase_meter_survives_unrelated_phase(hass, other):
 
 
 @pytest.mark.parametrize("scalar", [False, True])
-@pytest.mark.parametrize("first,second", [("Inlet", None), ("Outlet", "Inlet")])
+@pytest.mark.parametrize("first,second", [("Inlet", None), ("Inlet", "Outlet")])
 async def test_total_from_another_meter_replaces_its_details(
     hass, first, second, scalar
 ):

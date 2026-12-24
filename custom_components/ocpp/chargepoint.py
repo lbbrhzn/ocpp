@@ -350,6 +350,8 @@ class ChargePoint(cp):
         self._session_energy_sources: set[int] = set()
         # Meter locations per connector that have reported a phase besides L1
         self._multiphase_registers: dict[int, set[str]] = {}
+        # OCPP 1.6 connectors whose lifetime total has been read at the outlet
+        self._outlet_registers: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -1970,6 +1972,19 @@ class ChargePoint(cp):
         for bucket in meter_values:
 
             def exclude(sv, kwh, ctx):
+                # Another physical meter has a different total. Alternating
+                # would make the total_increasing sensor drop repeatedly, and
+                # statistics count each drop as a reset.
+                if (
+                    register_cid in self._outlet_registers
+                    and (sv.location or "Outlet") != "Outlet"
+                    and not (
+                        is_transaction
+                        and sv.unit in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT)
+                        and self._is_session_energy(register_cid, kwh)
+                    )
+                ):
+                    return True
                 # A charger can send a sample that is not attributed to the
                 # running transaction: one tagged with an id that is no longer
                 # the connector's (two StartTransactions seconds apart), or one
@@ -2119,6 +2134,14 @@ class ChargePoint(cp):
                         # Normal write
                         if is_eair:
                             self._drop_other_meter_details(target_cid, location)
+                            if (
+                                self._ocpp_version == OcppVersion.V16
+                                and location == "Outlet"
+                                and unit == HA_ENERGY_UNIT
+                                and value > 0
+                                and isfinite(value)
+                            ):
+                                self._outlet_registers.add(target_cid)
                         self._metrics[(target_cid, measurand)].value = value
                         self._metrics[(target_cid, measurand)].unit = unit
                         if location is not None:
@@ -2180,6 +2203,23 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
+
+    def _is_session_energy(self, connector_id: int, kwh: float) -> bool:
+        """Return True if another meter's transaction reading is session energy.
+
+        Both meters measure the same energy, so a total is close to the start
+        of the session, while the energy since then is far below it.
+        """
+        start = self._metrics[(connector_id, csess.meter_start)]
+        return (
+            self._energy_source(connector_id) in self._session_energy_sources
+            or start.value == 0
+            or (
+                start.value is not None
+                and start.unit == HA_ENERGY_UNIT
+                and kwh < start.value / 2
+            )
+        )
 
     def _unattributed_session_energy(
         self,
