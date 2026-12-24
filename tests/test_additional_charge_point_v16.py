@@ -5,6 +5,7 @@ import contextlib
 import logging
 from datetime import datetime, UTC
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound
 import pytest
@@ -31,6 +32,18 @@ from custom_components.ocpp.enums import (
 )
 
 from .test_charge_point_v16 import wait_ready, ChargePoint
+from .test_v16_transaction_identity import _mk_cp, _settle
+
+
+async def test_configure_unknown_meter_key(hass):
+    """Do not try to write a meter key the charger explicitly rejects."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    key = "MeterValuesSampledData"
+    cp.call = AsyncMock(return_value=SimpleNamespace(unknown_key=[key]))
+
+    assert await cp.configure(key, "Power.Active.Import") == "Unknown"
+    cp.call.assert_awaited_once_with(call.GetConfiguration(key=[key]))
 
 
 @pytest.mark.timeout(10)

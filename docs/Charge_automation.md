@@ -187,6 +187,104 @@ transaction while waiting. A pause or a new meter reading alone does not
 invalidate the stop. With only a station-wide transaction ID and no connector
 evidence, a stop requires a single-connector station.
 
+### Read meter values for the current transaction
+
+Use `ocpp.get_transaction_meter_values` to check which measurements belong
+to the transaction on a particular connector. For example, just after a car
+starts charging, a power sensor may still show the previous car's last reading.
+This action reads memory in Home Assistant. It sends no OCPP request.
+
+```yaml
+- action: ocpp.get_transaction_meter_values
+  data:
+    devid: garage
+    conn_id: 1
+  response_variable: reading
+```
+
+Supply the Home Assistant charger ID or OCPP ID in `devid`. The positive
+`conn_id` defaults to 1 and uses Home Assistant's connector numbering.
+A station-wide query (`0`) is invalid. An unknown or unavailable charger
+raises an action error. A configured Home Assistant charger ID remains
+reserved while its charger is offline, even if another charger uses the
+same text as its raw OCPP ID.
+
+| Status | Meaning |
+| --- | --- |
+| `no_transaction` | No current transaction is known for this connector. |
+| `no_matching_sample` | A transaction is displayed, but no matching measurements are available or its identity is unresolved. |
+| `available` | The response includes measurements attributed to the current transaction. |
+
+Example response with one time group
+
+```yaml
+status: available
+connector_id: 1
+transaction_id: "102"
+connection_open: true
+start_observed: true
+session_key: "c23e5c4dffc4bbf9a87cb0210464db9d"
+transaction_started_at: "2026-12-17T20:00:00+00:00"
+received_at: "2026-12-17T20:01:01.123000+00:00"
+meter_values:
+  - timestamp: "2026-12-17T20:01:01Z"
+    sampled_value:
+      - measurand: Power.Active.Import
+        value: 11040.0
+        unit: W
+```
+
+The transaction ID is a string for both protocols. Compare the opaque
+`session_key` for equality only. It can be available before the first
+measurement and changes on a new session, reconnect or reboot. Unknown
+fields are null. In particular, an estimated start is reported as null.
+This includes starts restored from older versions that did not distinguish
+observed starts from estimates. They still contribute to session duration.
+Without measurements, `meter_values` is empty and `received_at` is null.
+
+`connection_open` reports the websocket state at read time. `start_observed`
+indicates an online start seen on this connection since the last reset.
+A transaction adopted after reconnect may provide measurements with
+`start_observed: false`. Use these flags when your automation requires
+an uninterrupted session.
+
+OCPP 1.6 readings require a connector in `Charging` and an explicit
+matching transaction ID in `MeterValues`. On 2.0.1 only online `TransactionEvent` measurements with
+an identifiable EVSE and connector qualify. Standalone 2.0.1 `MeterValues`
+cannot identify the transaction. An explicit non-charging state suppresses
+2.0.1 readings until the charger reports `Charging` again. Closing samples
+are excluded. A reconnect clears the readings and changes the session key.
+For a continuing transaction the timestamp cutoff and any known suspension
+survive the reconnect. On stations with multiple connectors, events without
+an EVSE can update a uniquely identified ongoing transaction but cannot
+supply new readings to this action. After a charger reboot the displayed
+ID alone cannot establish connector ownership. A transaction with an
+unknown target cannot be stopped through a specific connector until
+the charger supplies sufficient information. When only the connector
+number is missing, a unique current transaction on that EVSE can still
+be identified. A connector fault clears the current readings. An offline
+pause also suppresses readings for a continuing transaction until the
+charger reports charging again.
+
+**Test coverage:** This action has been tested with simulated OCPP 1.6 and
+2.0.1 messages. No physical OCPP 2.0.1 charger was available for validation.
+
+The action retains newly dated groups from the latest qualifying message,
+ordered by charger timestamp. Each group contains its own numeric samples.
+The 2.0.1 unit multiplier is applied to the value. An omitted unit defaults
+to Wh on 1.6 and for energy on 2.0.1. Other unitless 2.0.1 samples return
+`null` for the unit. Readings without a time
+zone, before a known start, after receipt, or no newer than the previous
+message's latest observed group are skipped. A non-numeric, signed or
+otherwise unusable sample invalidates its whole timestamp, including
+duplicates. A newer invalid group cannot refresh an older message.
+A charger clock ahead of Home Assistant can therefore prevent updates.
+
+**Check freshness separately.** An available reading may be old. Compare
+the source `timestamp` and Home Assistant's `received_at` against your
+automation's needs. Use measurements from one group when comparing phases.
+The transaction can still change after you read the response.
+
 ### Read the composite schedule
 
 Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits

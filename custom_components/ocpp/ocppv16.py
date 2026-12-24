@@ -8,6 +8,7 @@ import logging
 import math
 
 import time
+from typing import cast
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -46,6 +47,7 @@ from ocpp.v16.enums import (
 )
 
 from .chargepoint import (
+    Metric,
     OcppVersion,
     MeasurandValue,
     SetVariableResult,
@@ -194,8 +196,9 @@ class ChargePoint(cp):
         # Connectors whose transaction state could not be resolved from a
         # StopTransaction: timer frozen, settled by the next status report.
         self._tx_indeterminate: set[int] = set()
-        # connector_id -> (tx_id, started_at) as persisted before a restart
-        self._persisted_tx: dict[int, tuple[int, float]] = {}
+        self._charger_starts: dict[int, tuple[int, float]] = {}
+        # connector_id -> (tx_id, started_at, estimated) before a restart
+        self._persisted_tx: dict[int, tuple[int, float, bool]] = {}
         # connector_id -> (tx_id, meter_start kWh) as persisted before a restart
         self._persisted_meter_start: dict[int, tuple[int, float]] = {}
         # connector_id -> tx_id whose meter start is confirmed: StartTransaction's,
@@ -270,7 +273,7 @@ class ChargePoint(cp):
             return
         try:
             persisted_last = int(data.get("last_tx_id", 0) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             persisted_last = 0
         # Never hand out an id at or below one returned before the restart.
         self._last_tx_id = max(self._last_tx_id, persisted_last)
@@ -279,39 +282,50 @@ class ChargePoint(cp):
             return
         for key, item in connectors.items():
             try:
-                conn, tx, started = (
-                    int(key),
-                    int(item["tx_id"]),
-                    float(item["started_at"]),
-                )
-            except (KeyError, TypeError, ValueError):
+                conn = int(key)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            self._note_transaction_id(tx)
-            # The meter reading the session started from. Without it, a restart
-            # mid-session restored meter start from Home Assistant state, which
-            # can be another session's, or took the next sample as the start,
-            # and the session's energy was wrong until the next transaction.
-            try:
-                meter_start = float(item["meter_start"])
-            except (KeyError, TypeError, ValueError):
-                meter_start = None
-            if meter_start is not None and math.isfinite(meter_start):
-                # Held until a sample names this transaction: a stale file can
-                # still describe a session that has since been replaced.
-                self._persisted_meter_start[conn] = (tx, meter_start)
-            # NaN and infinities parse as floats but would make every later
-            # session-time calculation raise; treat them as no start at all,
-            # which leaves the session with an estimated start instead.
-            if not math.isfinite(started) or started <= 0:
-                continue
-            self._persisted_tx[conn] = (tx, started)
-            # A session adopted before this finished settled on an estimated
-            # start; if it is the persisted one, give it its real start.
-            metric = self._metrics[(conn, csess.session_time)]
-            if self._active_tx.get(conn) == tx and metric.extra_attr.get(
-                "start_time_estimated"
-            ):
-                self._set_session_start(conn, started, estimated=False)
+            if isinstance(item, dict):
+                self._restore_session_start(conn, item)
+
+    @staticmethod
+    def _stored_time(value: object) -> float | None:
+        """Only finite numeric epochs within datetime's range are usable."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if 0 < value < 253402300800 else None
+
+    def _restore_session_start(self, conn: int, item: dict) -> None:
+        """Restore duration independently of the evidence for a sample cutoff."""
+        tx = item.get("tx_id")
+        if type(tx) is not int or tx <= 0 or conn <= 0:
+            return
+        self._note_transaction_id(tx)
+        # A local start or stop while loading supersedes even a matching ID.
+        if conn in self._session_tokens:
+            return
+        try:
+            meter_start = float(item["meter_start"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            meter_start = None
+        if meter_start is not None and math.isfinite(meter_start):
+            self._persisted_meter_start[conn] = (tx, meter_start)
+        started = self._stored_time(item.get("started_at"))
+        if started is None:
+            return
+        # Older stores wrote first sightings without provenance.
+        estimated = item.get("start_confirmed") is not True
+        self._persisted_tx[conn] = (tx, started, estimated)
+        source = self._stored_time(item.get("charger_started_at"))
+        if source is not None:
+            self._charger_starts.setdefault(conn, (tx, source))
+        metric = cast(Metric, self._metrics[(conn, csess.session_time)])
+        if self._active_tx.get(conn) == tx and metric.extra_attr.get(
+            "start_time_estimated"
+        ):
+            self._set_session_start(conn, started, estimated=estimated)
+            if conn not in self._tx_indeterminate:
+                metric.value = max(0, round((time.time() - started) / 60))
 
     def _note_transaction_id(self, transaction_id) -> None:
         """Keep allocations clear of an id that is live on some connector.
@@ -329,16 +343,27 @@ class ChargePoint(cp):
 
     def _tx_store_snapshot(self) -> dict:
         """Serialise what a restart needs: the last id and running sessions."""
+        # A write for another connector can precede this one's first report.
+        # Retain its start as a hint only, never as evidence of a live owner.
+        rows = dict(self._persisted_tx)
+        for conn, started in self._tx_started_at.items():
+            tx = self._active_tx.get(conn)
+            if tx:
+                rows[conn] = (tx, started, self._meter_session_start(conn) is None)
         connectors = {}
-        for conn, tx in self._active_tx.items():
-            if not tx or conn not in self._tx_started_at:
-                continue
-            item = {"tx_id": int(tx), "started_at": float(self._tx_started_at[conn])}
-            meter_start = (
-                self._session_meter_start(conn)
-                if self._confirmed_meter_start.get(conn) == int(tx)
-                else None
-            )
+        for conn, (tx, started, estimated) in rows.items():
+            item = {
+                "tx_id": int(tx),
+                "started_at": float(started),
+                "start_confirmed": not estimated,
+            }
+            if conn in self._charger_starts and self._charger_starts[conn][0] == tx:
+                item["charger_started_at"] = self._charger_starts[conn][1]
+            if self._confirmed_meter_start.get(conn) == tx:
+                meter_start = self._session_meter_start(conn)
+            else:
+                stored = self._persisted_meter_start.get(conn)
+                meter_start = stored[1] if stored and stored[0] == tx else None
             if meter_start is not None:
                 item["meter_start"] = meter_start
             connectors[str(conn)] = item
@@ -405,7 +430,8 @@ class ChargePoint(cp):
 
         A transaction learned from MeterValues rather than StartTransaction has
         no recorded start. If it is the one persisted before a restart, its
-        real start is used; otherwise the first observation is, and the
+        saved start and its provenance are used. Otherwise the first
+        observation is an estimate, and the
         session-time sensor says so with `start_time_estimated`.
         """
         started = self._tx_started_at.get(connector_id)
@@ -413,7 +439,7 @@ class ChargePoint(cp):
             return started
         persisted = self._persisted_tx.get(connector_id)
         if persisted is not None and persisted[0] == int(transaction_id or 0):
-            self._set_session_start(connector_id, persisted[1], estimated=False)
+            self._set_session_start(connector_id, persisted[1], estimated=persisted[2])
         else:
             self._set_session_start(connector_id, time.time(), estimated=True)
         return self._tx_started_at[connector_id]
@@ -479,12 +505,20 @@ class ChargePoint(cp):
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
+        # HA can be one session behind. Keep the next session's timing
+        # and meter baseline together until the charger confirms its id.
+        through = max(
+            int(transaction_id or 0),
+            self._active_tx.get(connector_id) or self._metric_transaction(connector_id),
+        )
         self._active_tx[connector_id] = 0
-        persisted_ms = self._persisted_meter_start.get(connector_id)
-        if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
-            # One for a later transaction is kept: HA can be a session behind,
-            # and this stop then ends the earlier one.
-            self._persisted_meter_start.pop(connector_id, None)
+        for hints in (
+            self._persisted_meter_start,
+            self._persisted_tx,
+            self._charger_starts,
+        ):
+            if connector_id in hints and hints[connector_id][0] <= through:
+                hints.pop(connector_id)
         self._confirmed_meter_start.pop(connector_id, None)
         self._tx_started_at.pop(connector_id, None)
         self._tx_indeterminate.discard(connector_id)
@@ -1900,10 +1934,21 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
+    def _meter_session_start(self, connector_id: int) -> float | None:
+        """Exclude estimated starts based on first sighting after a restart."""
+        metric = cast(Metric, self._metrics[(connector_id, csess.session_time)])
+        if metric.extra_attr.get("start_time_estimated"):
+            return None
+        source = self._charger_starts.get(connector_id)
+        if source and source[0] == self._active_tx.get(connector_id):
+            return source[1]
+        return self._tx_started_at.get(connector_id)
+
     @on(Action.meter_values)
-    def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
+    def on_meter_values(self, connector_id: int, meter_value: list[dict], **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
 
+        received_at = time.time()
         self._ensure_tx_store_loaded()
         transaction_id: int = int(kwargs.get(om.transaction_id.name, 0) or 0)
         if transaction_id:
@@ -1998,7 +2043,8 @@ class ChargePoint(cp):
         if (
             transaction_id > active_tx > 0
             and not tx_end_context
-            and transaction_id == self._persisted_tx.get(connector_id, (0, 0.0))[0]
+            and transaction_id
+            == self._persisted_tx.get(connector_id, (0, 0.0, True))[0]
         ):
             # HA's sensors can be a session behind after an unclean shutdown.
             # The store and the charger agree on a later transaction, so forget
@@ -2144,6 +2190,15 @@ class ChargePoint(cp):
         # timer stands still until the charger says something about it.
         if tx_has_id and transaction_matches and not tx_ended:
             started_at = self._ensure_session_start(connector_id, transaction_id)
+            session = self._meter_session(connector_id, str(transaction_id))
+            status = cast(Metric, self._metrics[(connector_id, cstat.status_connector)])
+            session.suspended = status.value != ChargePointStatus.charging.value
+            self._record_transaction_meter_values(
+                connector_id,
+                transaction_id,
+                meter_value,
+                received_at=received_at,
+            )
             self._metrics[session_key].value = max(
                 0, round((time.time() - started_at) / 60)
             )
@@ -2185,6 +2240,10 @@ class ChargePoint(cp):
         else:
             self._metrics[(connector_id, cstat.status_connector)].value = status
             self._metrics[(connector_id, cstat.error_code_connector)].value = error_code
+
+            if status != ChargePointStatus.charging.value:
+                if current := self._transaction_meter_values.get(connector_id):
+                    current.clear_samples()
 
             if status in (
                 ChargePointStatus.suspended_ev.value,
@@ -2264,6 +2323,18 @@ class ChargePoint(cp):
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)
+            # Keep HA elapsed time independent of the station's clock.
+            self._persisted_tx.pop(connector_id, None)
+            self._charger_starts.pop(connector_id, None)
+            if kwargs.get("timestamp"):
+                try:
+                    stamp = datetime.fromisoformat(kwargs["timestamp"])
+                    if stamp.utcoffset() is not None:
+                        source = stamp.astimezone(UTC).timestamp()
+                        if 0 < source < 253402300800:
+                            self._charger_starts[connector_id] = (tx_id, source)
+                except (TypeError, ValueError, OverflowError, OSError):
+                    pass
             self._metrics[(connector_id, cstat.id_tag)].value = id_tag
             # StartTransaction is not always preceded by Authorize (local
             # authorization / cache). The HA IdTag sensor is charger-level

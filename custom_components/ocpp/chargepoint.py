@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
@@ -47,6 +47,7 @@ from ocpp.v201 import call_result as call_resultv201
 from ocpp.messages import CallError
 from ocpp.exceptions import NotImplementedError
 
+from .transaction_meter import TransactionMeterValues
 from .enums import (
     HAChargerDetails as cdet,
     HAChargerSession as csess,
@@ -361,6 +362,7 @@ class ChargePoint(cp):
         # Measurands seen in meter values, so each is checked once per load
         self._received_measurands: set[str] = set()
         self.session_controller = None
+        self._transaction_meter_values: dict[int, TransactionMeterValues] = {}
         # Counts BootNotifications. A rebooted charger may reuse transaction
         # ids, so anything keyed on an id alone must also carry this number.
         self.charger_generation: int = 0
@@ -709,6 +711,66 @@ class ChargePoint(cp):
         """Return the transaction id displayed for the connector, or None."""
         value = self._metrics[(int(connector_id), csess.transaction_id)].value
         return None if value in (None, "", 0) else str(value)
+
+    def _meter_session_start(self, connector_id: int) -> float | None:
+        """Return a known transaction start, or None for an adopted session."""
+        return None
+
+    def _meter_session(self, connector_id: int, tx: str) -> TransactionMeterValues:
+        """Create a new key when a connector adopts another transaction."""
+        current = self._transaction_meter_values.get(connector_id)
+        if current is None or current.transaction_id != tx:
+            current = self._transaction_meter_values[connector_id] = (
+                TransactionMeterValues(tx)
+            )
+        return current
+
+    def _record_transaction_meter_values(
+        self,
+        connector_id: int,
+        transaction_id: int | str,
+        meter_values: list[dict],
+        *,
+        received_at: float,
+    ) -> None:
+        """Accept only explicitly tagged data for the current transaction."""
+        tx = str(transaction_id)
+        if (
+            not connector_id
+            or not transaction_id
+            or self.session_transaction_id(connector_id) != tx
+        ):
+            return
+        self._meter_session(connector_id, tx).record(
+            meter_values,
+            received_at,
+            self._meter_session_start(connector_id),
+            legacy=self._ocpp_version == "1.6",
+        )
+
+    def get_transaction_meter_values(self, connector_id: int) -> dict:
+        """Read a connector's transaction measurements without polling the charger."""
+        tx = (
+            self.session_transaction_id(connector_id)
+            if (connector_id, csess.transaction_id) in self._metrics
+            else None
+        )
+        connection_open = getattr(self._connection, "state", None) is State.OPEN
+        if tx is not None and not self.transaction_is_unsafe(connector_id):
+            return self._meter_session(connector_id, tx).response(
+                connector_id, self._meter_session_start(connector_id), connection_open
+            )
+        return {
+            "status": "no_transaction" if tx is None else "no_matching_sample",
+            "connector_id": connector_id,
+            "transaction_id": tx,
+            "session_key": None,
+            "connection_open": connection_open,
+            "start_observed": False,
+            "transaction_started_at": None,
+            "received_at": None,
+            "meter_values": [],
+        }
 
     async def prepare_session_limit(
         self,
@@ -1219,6 +1281,17 @@ class ChargePoint(cp):
         Protocol ordering guards therefore survive it and are reset only by a
         subsequent BootNotification.
         """
+        # No sample or start evidence crosses sockets. A continuing
+        # transaction still owns its suspension and replay cutoff.
+        self._transaction_meter_values = {
+            connector: TransactionMeterValues(
+                previous.transaction_id,
+                suspended=previous.suspended,
+                latest=previous.latest,
+            )
+            for connector, previous in self._transaction_meter_values.items()
+            if self.session_transaction_id(connector) == previous.transaction_id
+        }
 
     def _report_transaction_start(
         self, connector_id: int, transaction_id: int | str, target=None
@@ -1229,6 +1302,9 @@ class ChargePoint(cp):
         logged and must not turn the charger's request into an error reply
         or skip the state changes that follow.
         """
+        self._transaction_meter_values[connector_id] = TransactionMeterValues(
+            str(transaction_id), start_observed=True
+        )
         if self.session_controller is None:
             return
         try:
@@ -1247,6 +1323,7 @@ class ChargePoint(cp):
         self, connector_id: int, transaction_id: int | str
     ) -> None:
         """Tell the optional session hook that a transaction ended."""
+        self._transaction_meter_values.pop(connector_id, None)
         if self.session_controller is None:
             return
         try:
@@ -1281,6 +1358,7 @@ class ChargePoint(cp):
         )
 
     def _register_boot_notification(self):
+        self._transaction_meter_values.clear()
         self.charger_generation += 1
         # A reboot may leave connector status unchanged. Push the new
         # generation to non-polling entities even on an existing connection.
@@ -1543,6 +1621,8 @@ class ChargePoint(cp):
 
     def _zero_flow_measurands(self, connector_id: int) -> None:
         """Clear the readings that only have meaning while current is flowing."""
+        if current := self._transaction_meter_values.get(connector_id):
+            current.clear_samples()
         for meas in [
             Measurand.current_import.value,
             Measurand.power_active_import.value,
@@ -1710,6 +1790,66 @@ class ChargePoint(cp):
             return measurand_value.value / 1000
         return measurand_value.value
 
+    @staticmethod
+    def _best_energy_index(
+        bucket: list[MeasurandValue],
+        excluded: Callable[[MeasurandValue, float, str], bool] | None = None,
+    ) -> int | None:
+        """Choose the same energy register for the baseline and live sensors.
+
+        excluded gets each valid sample, its kWh and its context, and tells if
+        the sample cannot be the register.
+        """
+        # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
+        best_eair_idx = None
+        best_pr = -1
+        best_val = None
+        for j, sv in enumerate(bucket):
+            meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+            if meas != DEFAULT_MEASURAND:
+                continue
+            ctx = sv.context or ReadingContext.sample_periodic.value
+            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
+            if ctx == ReadingContext.transaction_begin.value:
+                continue
+            try:
+                kwh = float(
+                    ChargePoint.get_energy_kwh(
+                        MeasurandValue(
+                            meas,
+                            sv.value,
+                            sv.phase,
+                            sv.unit,
+                            ctx,
+                            sv.location,
+                        )
+                    )
+                )
+            except Exception:
+                continue
+            if kwh < 0.0 or kwh != kwh:
+                continue
+            if excluded is not None and excluded(sv, kwh, ctx):
+                continue
+            pr = 0
+            if ctx == ReadingContext.transaction_end.value:
+                pr = 3
+            elif ctx == ReadingContext.sample_periodic.value:
+                pr = 2
+            elif ctx == ReadingContext.sample_clock.value:
+                pr = 1
+            # A total represents the connector. A different sampling
+            # context cannot make a single phase a better total.
+            if not sv.phase:
+                pr += 4
+            if (pr > best_pr) or (
+                pr == best_pr and (best_val is None or kwh > best_val)
+            ):
+                best_pr = pr
+                best_val = kwh
+                best_eair_idx = j
+        return best_eair_idx
+
     def _energy_source(self, connector_id: int) -> int:
         """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
         return connector_id if self._ocpp_version == OcppVersion.V16 else 0
@@ -1751,35 +1891,9 @@ class ChargePoint(cp):
                 if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
                     eair_phases.add(v.phase)
 
-            # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
-            best_eair_idx = None
-            best_pr = -1
-            best_val = None
-            for j, sv in enumerate(bucket):
-                meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
-                if meas != DEFAULT_MEASURAND:
-                    continue
-                ctx = sv.context or ReadingContext.sample_periodic.value
-                # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
-                if ctx == ReadingContext.transaction_begin.value:
-                    continue
-                try:
-                    kwh = float(
-                        ChargePoint.get_energy_kwh(
-                            MeasurandValue(
-                                meas,
-                                sv.value,
-                                sv.phase,
-                                sv.unit,
-                                ctx,
-                                sv.location,
-                            )
-                        )
-                    )
-                except Exception:
-                    continue
-                if kwh < 0.0 or kwh != kwh:
-                    continue
+            def session_energy(
+                sv: MeasurandValue, kwh: float, ctx: str, phases=eair_phases
+            ) -> bool:
                 # A charger can send a sample that is not attributed to the
                 # running transaction: one tagged with an id that is no longer
                 # the connector's (two StartTransactions seconds apart), or one
@@ -1793,8 +1907,8 @@ class ChargePoint(cp):
                 # Sample.Clock reading is always a candidate, and a
                 # clock-aligned total beside such a reading is still taken.
                 if self._eair_phase(
-                    sv.phase, eair_phases
-                ) is None and self._unattributed_session_energy(
+                    sv.phase, phases
+                ) is not None or not self._unattributed_session_energy(
                     connector_id,
                     kwh,
                     HA_ENERGY_UNIT,
@@ -1802,29 +1916,19 @@ class ChargePoint(cp):
                     is_transaction=is_transaction,
                     in_session=in_session,
                 ):
-                    _LOGGER.debug(
-                        "%s[%s]: Energy.Active.Import.Register sample %s kWh "
-                        "during a transaction it is not attributed to is below "
-                        "the lifetime total. Treating it as session energy and "
-                        "not as the lifetime total.",
-                        self.id,
-                        connector_id,
-                        kwh,
-                    )
-                    continue
-                pr = 0
-                if ctx == ReadingContext.transaction_end.value:
-                    pr = 3
-                elif ctx == ReadingContext.sample_periodic.value:
-                    pr = 2
-                elif ctx == ReadingContext.sample_clock.value:
-                    pr = 1
-                if (pr > best_pr) or (
-                    pr == best_pr and (best_val is None or kwh > best_val)
-                ):
-                    best_pr = pr
-                    best_val = kwh
-                    best_eair_idx = j
+                    return False
+                _LOGGER.debug(
+                    "%s[%s]: Energy.Active.Import.Register sample %s kWh "
+                    "during a transaction it is not attributed to is below "
+                    "the lifetime total. Treating it as session energy and "
+                    "not as the lifetime total.",
+                    self.id,
+                    connector_id,
+                    kwh,
+                )
+                return True
+
+            best_eair_idx = self._best_energy_index(bucket, session_energy)
 
             unprocessed: list[MeasurandValue] = []
 

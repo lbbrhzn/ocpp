@@ -105,6 +105,7 @@ async def test_meter_start_is_persisted_with_the_running_session(
     assert cp._tx_store_snapshot()["connectors"]["1"] == {
         "tx_id": tx,
         "started_at": NOW,
+        "start_confirmed": True,
         "meter_start": START_WH / 1000,
     }
     async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
@@ -302,6 +303,7 @@ async def test_a_fallback_baseline_is_not_persisted(hass, hass_storage, frozen_t
     assert cp._tx_store_snapshot()["connectors"]["1"] == {
         "tx_id": 4242,
         "started_at": NOW - 1800,
+        "start_confirmed": False,
     }
 
 
@@ -348,6 +350,7 @@ def _persisted_session(entry, hass_storage, tx_id, meter_start):
             "connectors": {
                 "1": {
                     "tx_id": tx_id,
+                    "start_confirmed": True,
                     "started_at": NOW - 3600,
                     "meter_start": meter_start,
                 }
@@ -460,6 +463,9 @@ async def test_a_late_stop_keeps_the_later_session_its_meter_start(
     """Ending the session HA still showed must not cost the stored one its start."""
     entry = _mk_entry(hass)
     _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    stored = hass_storage[_store_key(entry)]["data"]["connectors"]["1"]
+    stored["charger_started_at"] = NOW - 3602
+    expected = stored.copy()
     hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
     hass.states.async_set("sensor.test_cpid_transaction_id", "4241")
     cp = _mk_cp(hass, connectors=1, entry=entry)
@@ -467,10 +473,13 @@ async def test_a_late_stop_keeps_the_later_session_its_meter_start(
 
     cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
     cp.on_stop_transaction(START_WH - 1000, "2026-12-21T17:00:00Z", 4241)
+    assert cp._tx_store_snapshot()["connectors"]["1"] == expected
     cp.on_meter_values(**_meter_values(4242, value=str(NOW_WH)))
     await hass.async_block_till_done()
 
     assert cp._active_tx[1] == 4242
+    assert cp._metrics[(1, csess.session_time)].value == 60
+    assert cp._meter_session_start(1) == NOW - 3602
     assert cp._metrics[(1, csess.meter_start)].value == START_WH / 1000
     assert cp._metrics[(1, csess.session_energy)].value == pytest.approx(3.901)
 
@@ -534,4 +543,5 @@ async def test_an_unusable_meter_start_is_not_persisted(hass, frozen_time, value
     assert cp._tx_store_snapshot()["connectors"]["1"] == {
         "tx_id": tx,
         "started_at": NOW,
+        "start_confirmed": True,
     }
