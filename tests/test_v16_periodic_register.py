@@ -418,3 +418,111 @@ async def test_malformed_timestamp_does_not_drop_the_message(
     assert cp._metrics[(1, "Voltage")].value == 231
     assert (1 in cp._tx_indeterminate) is held
     assert cp._metrics[(1, Session.session_time)].value == (0 if held else 5)
+
+
+async def _advance_after_clock_change(hass, advance, held):
+    """Read 101 kWh at 17:04:55, then an advance without a later timestamp."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_start_transaction(2, "b", 200000)
+    cp.on_meter_values(1, [_reading(55, 101)], transaction_id=tx)
+    cp.on_meter_values(1, [advance], transaction_id=tx)
+    if held:
+        cp.on_stop_transaction(150000, "2026-12-19T17:04:59Z", 4242)
+        assert 1 in cp._tx_indeterminate
+    return cp, tx
+
+
+def _at(stamp, kwh, **fields):
+    return {**_reading(0, kwh, **fields), "timestamp": stamp}
+
+
+UNUSABLE_STAMPS = [None, "bad", "2026-12-19T17:04:56"]
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize(
+    "advance", [_reading(3, 103), *(_at(stamp, 103) for stamp in UNUSABLE_STAMPS)]
+)
+@pytest.mark.parametrize(
+    "queued",
+    [
+        _reading(55, 101),
+        _reading(55, 101000, unit="Wh"),
+        _reading(56, 102),
+        _reading(4, 102),
+        *(_at(stamp, 102) for stamp in UNUSABLE_STAMPS),
+    ],
+)
+async def test_queued_total_after_clock_change(
+    hass,
+    advance,
+    queued,
+    held,
+    frozen_time,  # noqa: F811
+):
+    """A lower total is old, whatever its time, once the clock has moved."""
+    cp, tx = await _advance_after_clock_change(hass, advance, held)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    before = cp._metrics[(1, Session.session_time)].value
+    frozen_time["now"] += 300
+    cp.on_meter_values(1, [queued], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 103
+    assert cp._metrics[(1, Session.session_time)].value == before
+    assert (1 in cp._tx_indeterminate) is held
+    cp.on_meter_values(1, [_reading(5, 104)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+    assert 1 not in cp._tx_indeterminate
+
+
+async def test_queued_totals_in_one_message(hass):
+    """Order is kept between the buckets of a single message."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    batch = [_reading(55, 101), _reading(3, 103), _reading(56, 102), _reading(55, 101)]
+    cp.on_meter_values(1, batch, transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize(
+    "repeat", [_reading(3, 103), _reading(55, 103), _at(None, 103)]
+)
+async def test_repeated_highest_total_is_not_activity(hass, repeat):
+    """Repeating the highest total neither proves activity nor reopens the window."""
+    cp, tx = await _advance_after_clock_change(hass, _reading(3, 103), True)
+    cp.on_meter_values(1, [repeat], transaction_id=tx)
+    assert 1 in cp._tx_indeterminate
+    cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+
+
+@pytest.mark.parametrize("total", [103, 104])
+async def test_later_reading_restores_normal_order(hass, total):
+    """Once the clock and the total have caught up, a correction is possible."""
+    cp, tx = await _advance_after_clock_change(hass, _reading(3, 103), False)
+    cp.on_meter_values(1, [_reading(57, total)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == total - 100
+    cp.on_meter_values(1, [_reading(58, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_clock_change_history_is_scoped(hass):
+    """Another connector, a boot and a new session do not inherit the total."""
+    cp, tx = await _advance_after_clock_change(hass, _reading(3, 103), False)
+    other = cp._active_tx[2]
+    cp.on_meter_values(2, [_reading(4, 201)], transaction_id=other)
+    assert cp._metrics[(2, Session.session_energy)].value == 1
+    cp.post_connect_success = True
+    cp.triggered_boot_notification = True
+    cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+    cp.on_meter_values(1, [_reading(4, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    cp.on_meter_values(1, [_reading(3, 103)], transaction_id=tx)
+    cp.on_stop_transaction(103000, "2026-12-19T17:04:59Z", tx)
+    new = cp.on_start_transaction(1, "c", 10000).transaction_id
+    cp.on_meter_values(1, [_reading(1, 13)], transaction_id=new)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await hass.async_block_till_done()

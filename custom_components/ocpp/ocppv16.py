@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
@@ -175,6 +175,8 @@ class _Register:
     transaction_id: int
     stamp: tuple[datetime, str]
     kwh: Decimal
+    # The total was read after stamp, but at a time that cannot be compared
+    ahead: bool = False
 
 
 class ChargePoint(cp):
@@ -1991,17 +1993,32 @@ class ChargePoint(cp):
         if kwh is None:
             readings.pop(index)
             return _Selection.DISCARDED
-        if stamp is None or sample.unit not in (None, "Wh", "kWh"):
+        if sample.unit not in (None, "Wh", "kWh"):
             return _Selection.OTHER
         previous = registers.get(location)
-        if previous is not None and previous.transaction_id == transaction_id:
-            if stamp < previous.stamp:
-                if kwh <= previous.kwh:
-                    readings.pop(index)
-                    return _Selection.DISCARDED
-                # Accept the advance without reopening the replay window.
-                stamp = previous.stamp
-        registers[location] = _Register(transaction_id, stamp, kwh)
+        if previous is None or previous.transaction_id != transaction_id:
+            if stamp is None:
+                return _Selection.OTHER
+            registers[location] = _Register(transaction_id, stamp, kwh)
+            return _Selection.ACCEPTED
+        if stamp is not None and stamp > previous.stamp:
+            # After a clock change, a queued total can have a later timestamp.
+            if previous.ahead and kwh < previous.kwh:
+                readings.pop(index)
+                return _Selection.DISCARDED
+            registers[location] = _Register(transaction_id, stamp, kwh)
+            return _Selection.ACCEPTED
+        if kwh > previous.kwh:
+            # Accept the advance without reopening the replay window.
+            ahead = previous.ahead or stamp != previous.stamp
+            registers[location] = replace(previous, kwh=kwh, ahead=ahead)
+            return _Selection.ACCEPTED
+        if previous.ahead or (stamp is not None and stamp < previous.stamp):
+            readings.pop(index)
+            return _Selection.DISCARDED
+        if stamp is None:
+            return _Selection.OTHER
+        registers[location] = replace(previous, kwh=kwh)
         return _Selection.ACCEPTED
 
     @on(Action.meter_values)
