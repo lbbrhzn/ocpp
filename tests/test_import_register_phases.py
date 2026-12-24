@@ -481,9 +481,11 @@ async def test_unusable_total_does_not_replace_phase_sum(hass, unusable, reverse
 
 async def test_unknown_locations_are_not_collected_forever(hass):
     """Without schema validation, a charger can send any location."""
-    cp, _ = await _charger(hass)
+    cp, register = await _charger(hass)
     for number in range(50):
         _report(cp, [_sample(1, "L2", location=f"Meter {number}")])
+    _report(cp, [_sample(32, "L1", location="Meter 49")])
+    assert register.value == 101
     await hass.async_block_till_done()
     assert len(cp._multiphase_registers[1]) < 20
 
@@ -512,6 +514,19 @@ async def test_v201_unused_phase_is_not_a_session_start(hass, start):
     """A phase without energy does not mean that the charger started at zero."""
     cp = _mk_cp201(hass)
     _report_v201(cp, "Started", dict(zip(PHASES, start, strict=True)))
+    assert cp._metrics[(1, Session.meter_start)].value > 0
     _report_v201(cp, "Updated", dict(zip(PHASES, (50, 53, 0), strict=True)))
     assert cp._metrics[(1, REGISTER)].value == 103
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("total", [0, 100])
+@pytest.mark.parametrize("total_first", [False, True])
+async def test_v201_session_starts_from_the_total(hass, total, total_first):
+    """Phases in the same sample cannot replace the total as the start."""
+    cp = _mk_cp201(hass)
+    phases = dict(zip(PHASES, (49, 51, 0), strict=True))
+    start = {None: total, **phases} if total_first else {**phases, None: total}
+    _report_v201(cp, "Started", start)
+    assert cp._metrics[(1, Session.meter_start)].value == total
     await hass.async_block_till_done()

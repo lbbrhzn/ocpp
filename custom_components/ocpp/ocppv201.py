@@ -1682,27 +1682,23 @@ class ChargePoint(cp):
             )
         ):
             energy_measurand = MeasurandEnumType.energy_active_import_register.value
-            # A phase that is not in use does not mean that the total was zero.
-            has_energy = any(
-                item.measurand == energy_measurand and item.value
+            energy = [
+                item
                 for meter_value in converted_values
                 for item in meter_value
-            )
-            for meter_value in converted_values:
-                for measurand_item in meter_value:
-                    if measurand_item.measurand == energy_measurand and (
-                        measurand_item.value
-                        or not measurand_item.phase
-                        or not has_energy
-                    ):
-                        energy_value = cp.get_energy_kwh(measurand_item)
-                        energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].value = energy_value
-                        self._metrics[
-                            (global_idx, csess.meter_start)
-                        ].unit = energy_unit
+                if item.measurand == energy_measurand
+            ]
+            # Prefer a total, and otherwise a phase that is in use: a phase
+            # without energy does not mean that the total was zero.
+            for measurand_item in (
+                [item for item in energy if not item.phase]
+                or [item for item in energy if item.value]
+                or energy
+            ):
+                energy_value = cp.get_energy_kwh(measurand_item)
+                energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
+                self._metrics[(global_idx, csess.meter_start)].value = energy_value
+                self._metrics[(global_idx, csess.meter_start)].unit = energy_unit
 
         self.process_measurands(
             converted_values, applies_to_current_transaction, global_idx

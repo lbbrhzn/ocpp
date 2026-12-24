@@ -280,6 +280,8 @@ class _DeferSchedule(Exception):
 _LINE_PHASES = (Phase.l1.value, Phase.l2.value, Phase.l3.value)
 _FIRST_PHASES = (Phase.l1.value, Phase.l1_n.value)
 _LINE_TO_NEUTRAL_PHASES = (Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value)
+# OCPP has fewer meter locations, but without schema validation any name gets through
+_MAX_LOCATIONS = 10
 
 
 class ChargePoint(cp):
@@ -1842,8 +1844,11 @@ class ChargePoint(cp):
                 continue
             kwh = self.get_energy_kwh(item)
             valid = isfinite(kwh) and kwh >= 0
-            if valid and item.phase not in _FIRST_PHASES and len(multiphase) < 10:
-                # OCPP has fewer locations, but other names can get through.
+            if (
+                valid
+                and item.phase not in _FIRST_PHASES
+                and len(multiphase) < _MAX_LOCATIONS
+            ):
                 multiphase.add(location)
             if context == ReadingContext.transaction_begin.value:
                 continue
@@ -1871,6 +1876,7 @@ class ChargePoint(cp):
             single = (
                 not split
                 and location not in multiphase
+                and len(multiphase) < _MAX_LOCATIONS
                 and len(named[location]) == 1
                 and phases.keys() <= set(_FIRST_PHASES)
             )
