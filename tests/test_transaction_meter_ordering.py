@@ -977,7 +977,7 @@ async def test_first_register_in_batch(hass, reverse):
         meter_value=groups,
     )
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.02)
-    assert not cp._charger_reports_session_energy
+    assert not cp._session_energy_sources
 
 
 async def test_overflow_after_scaling(hass):
@@ -1087,7 +1087,7 @@ async def test_begin_zero_with_periodic_register(hass):
     )
     assert cp._metrics[(1, Session.meter_start)].value == 100
     assert cp._metrics[(1, Session.session_energy)].value == 0
-    assert not cp._charger_reports_session_energy
+    assert not cp._session_energy_sources
 
 
 async def test_three_phase_start_register(hass):
@@ -1219,7 +1219,7 @@ async def test_consistent_phase_energy(hass, case):
         )
     assert cp._metrics[(1, Session.meter_start)].value == 100
     assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.25)
-    assert not cp._charger_reports_session_energy
+    assert not cp._session_energy_sources
 
 
 @pytest.mark.parametrize("port", [(1,), None])

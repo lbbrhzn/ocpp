@@ -1414,7 +1414,7 @@ class ChargePoint(cp):
     def on_boot_notification(self, charging_station, reason, **kwargs):
         """Perform OCPP callback."""
         resp = call_result.BootNotification(
-            current_time=datetime.now(tz=UTC).isoformat(),
+            current_time=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             interval=10,
             status="Accepted",
         )
@@ -1488,10 +1488,9 @@ class ChargePoint(cp):
         now = datetime.now(tz=UTC)
         self._metrics[(0, cstat.heartbeat)].value = now
         self._async_refresh_metric_entities([cstat.heartbeat])
-        # Deliberately not mirrored: 1.6 replies with whole seconds
-        # (strftime %H:%M:%SZ); 2.0.1 keeps its pre-existing isoformat
-        # reply, microseconds and all - both are valid RFC 3339.
-        return call_result.Heartbeat(current_time=now.isoformat())
+        # Whole seconds, like the 1.6 handler: OCPP 2.0.1 allows at most three
+        # decimals in a dateTime, and isoformat() sends six.
+        return call_result.Heartbeat(current_time=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     def _report_evse_status(
         self,
