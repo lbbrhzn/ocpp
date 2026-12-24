@@ -2159,6 +2159,9 @@ class ChargePoint(cp):
                 and (
                     explicit_evse
                     or event_type == TransactionEventEnumType.updated.value
+                    # The EVSE is optional, and a sole connector needs none.
+                    or self._partial_target(None, evse_id, raw_connector, False)
+                    == owner
                 )
                 and self._partial_target(owner, evse_id, raw_connector, explicit_evse)
                 == owner

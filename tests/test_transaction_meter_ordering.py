@@ -563,6 +563,29 @@ async def test_old_offline_end_after_boot(hass):
     assert not cp.session_transaction_id(2)
 
 
+@pytest.mark.parametrize(
+    ("counts", "seq", "second", "ended"),
+    [
+        ((1,), 2, 3, True),
+        ((1,), 2, 1, False),  # not after the latest applied event
+        ((1,), 1, 3, False),  # not after the latest sequence number
+        ((1, 1), 2, 3, False),
+        ((2,), 2, 3, False),
+    ],
+)
+async def test_offline_end_without_evse(hass, counts, seq, second, ended):
+    """An advancing end needs no EVSE when only one connector can own it."""
+    cp = _station(hass, *counts)
+    _event(cp, "T", 0, 0, "Started")
+    cp.triggered_boot_notification = True
+    cp.async_update_device_info_v201 = AsyncMock()
+    cp.on_boot_notification({}, "PowerUp")
+    _event(cp, "T", 1, 2)
+    assert cp.session_transaction_id(1) == "T"
+    _event(cp, "T", seq, second, "Ended", None, offline=True)
+    assert bool(cp.session_transaction_id(1)) != ended
+
+
 async def test_reuse_with_unknown_connector(hass):
     """With a different EVSE known after boot, the former target is stale."""
     cp = _station(hass, 2, 1)
