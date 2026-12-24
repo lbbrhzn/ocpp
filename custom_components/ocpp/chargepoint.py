@@ -1851,19 +1851,20 @@ class ChargePoint(cp):
             phases[item.phase] = kwh if valid and item.phase not in phases else None
 
         # An explicit total is chosen as if no phases were reported, whichever
-        # meter they are from.
-        explicit = {
-            self._register_group(item.location, item.context)[1]
+        # meter or context they are from.
+        explicit = any(
+            is_total(item, exclude)
+            and isinstance(item.location or "", str)
+            and isinstance(item.context or "", str)
             for item in readings
-            if is_total(item, exclude)
-        }
+        )
         reported = [item.location for item in phased]
         # Phases without an L1 may belong with the L1 of another location.
         split = any(phases.isdisjoint(_FIRST_PHASES) for phases in named.values())
         sums = []
         derived = []
         for (location, context), phases in groups.items():
-            if context in explicit or None in phases.values():
+            if explicit or None in phases.values():
                 continue
             complete = set(phases) in (set(_LINE_PHASES), set(_LINE_TO_NEUTRAL_PHASES))
             single = (
@@ -2098,9 +2099,7 @@ class ChargePoint(cp):
                     # energy with a session-only value. For all other cases (non-EAIR readings or non-transaction readings),
                     # it is safe to write the metric normally.
                     skip_eair = (
-                        is_eair
-                        and source in self._session_energy_sources
-                        and is_transaction
+                        is_eair and source in self._session_energy_sources and in_tx
                     )
 
                     if not skip_eair:

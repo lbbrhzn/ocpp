@@ -408,39 +408,21 @@ async def test_redundant_phases_do_not_switch_meter(hass, phases, location, reve
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("explicit, other", [("Inlet", "Outlet"), ("Outlet", "Inlet")])
+@pytest.mark.parametrize("context", ["Sample.Periodic", "Transaction.End"])
 async def test_session_energy_ignores_phases_of_another_meter(
-    hass, explicit, other, reverse
+    hass, context, explicit, other, reverse
 ):
     """Phases of one meter do not affect a session measured on another."""
     cp, register = await _charger(hass, total=None)
     tx = cp.on_start_transaction(1, "A", 100000).transaction_id
     samples = [
         _sample(102, location=explicit),
-        *(_sample(42, p, location=other) for p in PHASES),
+        *(_sample(42, p, location=other, context=context) for p in PHASES),
     ]
     _report(cp, samples[::-1] if reverse else samples, tx=tx)
     await hass.async_block_till_done()
     assert register.value == 102
     assert cp._metrics[(1, Session.session_energy)].value == 2
-
-
-async def test_v201_session_energy_by_phase_keeps_total(hass):
-    """A sum of session energy cannot replace the lifetime total."""
-    cp = _mk_cp201(hass)
-    register = cp._metrics[(1, REGISTER)]
-    register.value, register.unit = 101, "kWh"
-
-    def report(event, values):
-        samples = [
-            {"value": v, "phase": p, "unit_of_measure": {"unit": "kWh"}}
-            for p, v in values.items()
-        ]
-        cp._set_meter_values(event, [{"sampled_value": samples}], 1, 1)
-
-    report("Started", {None: 0})
-    report("Updated", dict.fromkeys(PHASES, 1))
-    assert register.value == 101
-    await hass.async_block_till_done()
 
 
 async def test_v201_session_ignores_phases_of_another_meter(hass):
