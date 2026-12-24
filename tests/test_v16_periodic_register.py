@@ -486,6 +486,20 @@ async def test_queued_total_after_clock_change(
     assert 1 not in cp._tx_indeterminate
 
 
+@pytest.mark.parametrize("stamp", UNUSABLE_STAMPS)
+async def test_lower_total_without_order_is_still_shown(hass, stamp):
+    """Without a clock change, a lower total that has no usable time is kept."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(55, 103)], transaction_id=tx)
+    cp.on_meter_values(1, [_at(stamp, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    # It says nothing about time, so an older total is still discarded.
+    cp.on_meter_values(1, [_reading(50, 101)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
 async def test_queued_totals_in_one_message(hass):
     """Order is kept between the buckets of a single message."""
     cp = _mk_cp(hass)
