@@ -72,6 +72,24 @@ async def test_outlet_session_energy_does_not_replace_inlet(hass):
     await hass.async_block_till_done()
 
 
+async def test_rounded_outlet_phases_select_the_outlet_once_above_start(hass):
+    """An outlet sum just below the meter start is neither shown nor followed."""
+    cp, register = await _charger(hass, total=None)
+    _report(cp, [_sample(100.01, location="Inlet")])
+    tx = cp.on_start_transaction(1, "A", 100017).transaction_id
+    session = cp._metrics[(1, Session.session_energy)]
+    for reading, shown, energy in ((33.33, 100.01, 0), (33.4, 100.2, 0.183)):
+        _report(cp, _phases(reading, location="Outlet"), tx=tx)
+        assert register.value == pytest.approx(shown)
+        assert session.value == pytest.approx(energy)
+    _report(cp, [_sample(125, location="Inlet")], tx=tx)
+    _report(cp, _phases(33.33, location="Outlet"), tx=tx)
+    assert register.value == pytest.approx(100.2)
+    assert register.extra_attr["location"] == "Outlet"
+    assert session.value == pytest.approx(0.183)
+    await hass.async_block_till_done()
+
+
 async def test_unnamed_location_does_not_fix_the_meter(hass):
     """A charger that names the location only sometimes keeps updating."""
     cp, register = await _charger(hass)
