@@ -387,3 +387,92 @@ async def test_session_energy_at_outlet_does_not_hide_inlet(
     await hass.async_block_till_done()
     assert register.value == 102
     assert register.extra_attr["location"] == "Inlet"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("location", ["Inlet", "Outlet"])
+@pytest.mark.parametrize("phases", [("L1",), ("L1", "L2"), PHASES])
+async def test_redundant_phases_do_not_switch_meter(hass, phases, location, reverse):
+    """Two explicit totals are chosen between as they are without phases."""
+    cp, register = await _charger(hass, total=None)
+    for outlet, inlet, extra in ((101, 125, ()), (102, 126, phases), (103, 127, ())):
+        samples = [
+            _sample(outlet, location="Outlet"),
+            _sample(inlet, location="Inlet"),
+            *(_sample(35, p, location=location) for p in extra),
+        ]
+        _report(cp, samples[::-1] if reverse else samples)
+        assert register.value == inlet
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("explicit, other", [("Inlet", "Outlet"), ("Outlet", "Inlet")])
+async def test_session_energy_ignores_phases_of_another_meter(
+    hass, explicit, other, reverse
+):
+    """Phases of one meter do not affect a session measured on another."""
+    cp, register = await _charger(hass, total=None)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    samples = [
+        _sample(102, location=explicit),
+        *(_sample(42, p, location=other) for p in PHASES),
+    ]
+    _report(cp, samples[::-1] if reverse else samples, tx=tx)
+    await hass.async_block_till_done()
+    assert register.value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
+async def test_v201_session_energy_by_phase_keeps_total(hass):
+    """A sum of session energy cannot replace the lifetime total."""
+    cp = _mk_cp201(hass)
+    register = cp._metrics[(1, REGISTER)]
+    register.value, register.unit = 101, "kWh"
+
+    def report(event, values):
+        samples = [
+            {"value": v, "phase": p, "unit_of_measure": {"unit": "kWh"}}
+            for p, v in values.items()
+        ]
+        cp._set_meter_values(event, [{"sampled_value": samples}], 1, 1)
+
+    report("Started", {None: 0})
+    report("Updated", dict.fromkeys(PHASES, 1))
+    assert register.value == 101
+    await hass.async_block_till_done()
+
+
+async def test_v201_session_ignores_phases_of_another_meter(hass):
+    """A higher sum elsewhere cannot hold back session energy."""
+    cp = _mk_cp201(hass)
+
+    def report(event, total, phase_kwh):
+        samples = [{"value": total, "location": "Outlet"}] + [
+            {"value": phase_kwh, "phase": p, "location": "Inlet"} for p in PHASES
+        ]
+        for sample in samples:
+            sample["unit_of_measure"] = {"unit": "kWh"}
+        cp._set_meter_values(event, [{"sampled_value": samples}], 1, 1)
+
+    cp._set_meter_values(
+        "Started",
+        [{"sampled_value": [{"value": 100, "unit_of_measure": {"unit": "kWh"}}]}],
+        1,
+        1,
+    )
+    report("Updated", 102, 42)
+    assert cp._metrics[(1, REGISTER)].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_excluded_total_does_not_hide_phase_sum(hass, reverse):
+    """Unattributed session energy cannot be the total, so the phases are."""
+    cp, register = await _charger(hass)
+    cp.on_start_transaction(1, "A", 101000)
+    samples = [_sample(3), *(_sample(35, p) for p in PHASES)]
+    _report(cp, samples[::-1] if reverse else samples)
+    await hass.async_block_till_done()
+    assert register.value == 105

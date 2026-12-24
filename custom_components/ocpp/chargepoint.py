@@ -1850,17 +1850,20 @@ class ChargePoint(cp):
             # An invalid or repeated phase leaves its group without a total.
             phases[item.phase] = kwh if valid and item.phase not in phases else None
 
+        # An explicit total is chosen as if no phases were reported, whichever
+        # meter they are from.
         explicit = {
-            self._register_group(item.location, item.context)
+            self._register_group(item.location, item.context)[1]
             for item in readings
-            if is_total(item)
+            if is_total(item, exclude)
         }
         reported = [item.location for item in phased]
         # Phases without an L1 may belong with the L1 of another location.
         split = any(phases.isdisjoint(_FIRST_PHASES) for phases in named.values())
         sums = []
+        derived = []
         for (location, context), phases in groups.items():
-            if (location, context) in explicit or None in phases.values():
+            if context in explicit or None in phases.values():
                 continue
             complete = set(phases) in (set(_LINE_PHASES), set(_LINE_TO_NEUTRAL_PHASES))
             single = (
@@ -1882,24 +1885,21 @@ class ChargePoint(cp):
                 # Only name a location that the charger sent.
                 location if location in reported else None,
             )
-            readings.append(total)
+            derived.append(total)
             if complete:
                 sums.append(total)
 
         # The outlet carries the energy delivered to the vehicle, unless its
-        # reading is excluded as session energy.
+        # sum is excluded as session energy.
         outlets = {
-            self._register_group(item.location, item.context)[1]
-            for item in readings
-            if is_total(item, exclude)
-            and self._register_group(item.location, item.context)[0] == "Outlet"
+            item.context
+            for item in derived
+            if (item.location or "Outlet") == "Outlet" and is_total(item, exclude)
         }
-        readings = [
+        readings += [
             item
-            for item in readings
-            if not is_total(item)
-            or self._register_group(item.location, item.context)[0] == "Outlet"
-            or self._register_group(item.location, item.context)[1] not in outlets
+            for item in derived
+            if (item.location or "Outlet") == "Outlet" or item.context not in outlets
         ]
         details = {
             group: {phase: kwh for phase, kwh in phases.items() if kwh is not None}
@@ -2098,7 +2098,9 @@ class ChargePoint(cp):
                     # energy with a session-only value. For all other cases (non-EAIR readings or non-transaction readings),
                     # it is safe to write the metric normally.
                     skip_eair = (
-                        is_eair and source in self._session_energy_sources and in_tx
+                        is_eair
+                        and source in self._session_energy_sources
+                        and is_transaction
                     )
 
                     if not skip_eair:
