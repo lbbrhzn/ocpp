@@ -363,6 +363,19 @@ async def test_invalid_total_in_other_unit_is_ignored(hass, value, unit):
     assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 100.0003
 
 
+async def test_total_in_other_unit_is_not_ordered(hass):
+    """A valid total that is not in kWh cannot move the order."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(50, 101)], transaction_id=tx)
+    order = dict(cp._periodic_registers[1])
+    cp.on_meter_values(1, [_reading(55, 200, unit="varh")], transaction_id=tx)
+    assert cp._periodic_registers[1] == order
+    cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+
+
 @pytest.mark.parametrize("stamp", [[], {}])
 @pytest.mark.parametrize("value, session_energy", [("", 1), ("102", 2)])
 async def test_malformed_timestamp_does_not_drop_the_message(
