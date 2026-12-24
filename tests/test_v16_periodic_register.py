@@ -380,3 +380,32 @@ async def test_malformed_timestamp_does_not_drop_the_message(
     cp.on_meter_values(1, reports, transaction_id=tx)
     assert cp._metrics[(1, "Voltage")].value == 231
     assert cp._metrics[(1, Session.session_energy)].value == session_energy
+
+
+@pytest.mark.parametrize("values", [(101.5, 101, 102.25), (101500, 101000, 102250)])
+async def test_numeric_total_is_used_and_ordered(hass, values):
+    """Without schema validation, a charger can send totals as JSON numbers."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    unit = "Wh" if isinstance(values[0], int) else "kWh"
+    # The second reading is an old one that arrives late.
+    for second, value, energy in zip((10, 5, 20), values, (1.5, 1.5, 2.25)):
+        report = _reading(second, 0, unit=unit)
+        report["sampled_value"][0]["value"] = value
+        cp.on_meter_values(1, [report], transaction_id=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == energy
+        assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 100 + energy
+
+
+@pytest.mark.parametrize("value", [True, False, None, float("nan"), -1])
+async def test_unusable_value_type_is_ignored(hass, value):
+    """Neither a boolean nor an unusable number is an energy total."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(10, 101)], transaction_id=tx)
+    report = _reading(20, 0)
+    report["sampled_value"][0]["value"] = value
+    cp.on_meter_values(1, [report], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 1

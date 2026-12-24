@@ -1937,6 +1937,9 @@ class ChargePoint(cp):
         """Keep exact register order only for totals the sensor can represent."""
         # The generic parser falls back to zero for malformed input. Limit
         # wire values to decimal notation understood by both float and Decimal.
+        # Without schema validation, a charger can also send a JSON number.
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            value = str(value)
         if not isinstance(value, str) or not re.fullmatch(
             r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
             value.strip(" \t\r\n"),
