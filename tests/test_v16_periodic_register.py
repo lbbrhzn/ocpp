@@ -459,19 +459,24 @@ async def test_stop_after_finishing_does_not_end_another_session(hass, report):
     assert cp._metrics[(2, Session.session_energy)].value == 1
 
 
-async def test_late_stop_does_not_end_a_newer_session(hass):
-    """An adopted session on the same connector is not the one that ended."""
+@pytest.mark.parametrize("peer", [False, True])
+async def test_late_stop_does_not_end_a_newer_session(hass, peer):
+    """A stop for a session that has ended leaves an adopted newer one alone."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
-    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id if peer else 0
+    ends = []
+    cp.session_controller = SimpleNamespace(
+        on_transaction_end=lambda *ended: ends.append(ended)
+    )
     cp.on_stop_transaction(101000, "2026-12-19T17:04:01Z", tx)
-    newer = other + 1
+    newer = tx + 10
     cp.on_meter_values(1, [_reading(10, 102)], transaction_id=newer)
     cp.on_stop_transaction(101000, "2026-12-19T17:04:01Z", tx)
-    assert (cp._active_tx[1], cp._active_tx[2]) == (newer, other)
-    # Which session it ends is unknown, so both are held.
-    assert cp._tx_indeterminate == {1, 2}
+    assert (cp._active_tx[1], cp._active_tx.get(2, 0)) == (newer, other)
+    assert not cp._tx_indeterminate
+    assert ends == [(1, tx)]
 
 
 @pytest.mark.parametrize("repeats", [1, 2])
