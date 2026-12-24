@@ -486,6 +486,14 @@ async def test_queued_total_after_clock_change(
     assert 1 not in cp._tx_indeterminate
 
 
+async def test_further_advance_at_the_first_timestamp_keeps_the_limit(hass):
+    """An advance at the timestamp from before the change settles nothing."""
+    cp, tx = await _advance_after_clock_change(hass, _reading(3, 103), False)
+    cp.on_meter_values(1, [_reading(55, 104)], transaction_id=tx)
+    cp.on_meter_values(1, [_reading(56, 102)], transaction_id=tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 4
+
+
 @pytest.mark.parametrize("stamp", UNUSABLE_STAMPS)
 async def test_lower_total_without_order_is_still_shown(hass, stamp):
     """Without a clock change, a lower total that has no usable time is kept."""
