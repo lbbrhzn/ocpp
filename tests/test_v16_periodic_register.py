@@ -1,5 +1,7 @@
 """Ordering of scalar periodic import energy for active OCPP 1.6 sessions."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
@@ -438,6 +440,10 @@ async def test_stop_after_finishing_does_not_end_another_session(hass, report):
     await _settle(hass, cp)
     tx = cp.on_start_transaction(1, "a", 100000).transaction_id
     other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    ends = []
+    cp.session_controller = SimpleNamespace(
+        on_transaction_end=lambda *ended: ends.append(ended)
+    )
     cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
     cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
     if report:
@@ -446,6 +452,7 @@ async def test_stop_after_finishing_does_not_end_another_session(hass, report):
     cp.on_status_notification(1, "NoError", "Finishing")
     cp.on_stop_transaction(106000, "2026-12-19T17:04:55Z", tx, reason="Local")
     assert (cp._active_tx[1], cp._active_tx[2]) == (0, other)
+    assert ends == [(1, tx)]
     assert cp._metrics[(1, "Stop.Reason")].value == "Local"
     assert cp._metrics[(2, "Stop.Reason")].value != "Local"
     assert cp._metrics[(1, Session.session_energy)].value == 6

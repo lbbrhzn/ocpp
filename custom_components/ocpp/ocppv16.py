@@ -504,7 +504,9 @@ class ChargePoint(cp):
             # its final energy counts from that session's own start. A late one
             # for an earlier session leaves the running one's start alone.
             self._restore_meter_start(connector_id, transaction_id)
-        self._report_transaction_end(connector_id, transaction_id)
+        if not transaction_id or self._ended_tx.get(connector_id) != transaction_id:
+            # A status can have ended, and reported, this session already.
+            self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
