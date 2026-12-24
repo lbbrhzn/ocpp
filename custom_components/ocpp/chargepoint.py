@@ -352,6 +352,8 @@ class ChargePoint(cp):
         self._multiphase_registers: dict[int, set[str]] = {}
         # OCPP 1.6 connectors whose lifetime total has been read at the outlet
         self._outlet_registers: set[int] = set()
+        # Highest lifetime total seen per OCPP 1.6 connector, in kWh
+        self._highest_registers: dict[int, float] = {}
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -1786,7 +1788,11 @@ class ChargePoint(cp):
         )
 
     def _import_register_totals(
-        self, bucket: list[MeasurandValue], multiphase: set[str], exclude=None
+        self,
+        bucket: list[MeasurandValue],
+        multiphase: set[str],
+        exclude=None,
+        outlet_only: bool = False,
     ) -> tuple[
         list[MeasurandValue],
         list[MeasurandValue],
@@ -1797,6 +1803,7 @@ class ChargePoint(cp):
         Three phases with one location, context and labelling add up to a
         total, and so does L1 alone on a meter that reports no other phase.
         Locations that do report one are added to multiphase.
+        With outlet_only, phases of other locations are ignored.
         Anything less is phase detail: publishing it would make the
         total_increasing sensor drop and climb back. Returns the readings to
         process, the sums among them, and the phase values in kWh by location
@@ -1836,6 +1843,8 @@ class ChargePoint(cp):
         for item in phased:
             location, context = self._register_group(item.location, item.context)
             if item.phase not in _LINE_PHASES + _LINE_TO_NEUTRAL_PHASES:
+                continue
+            if outlet_only and location != "Outlet":
                 continue
             named.setdefault(location, set()).add(item.phase)
             if (
@@ -2013,7 +2022,7 @@ class ChargePoint(cp):
                 return False
 
             bucket, phase_sums, phase_details = self._import_register_totals(
-                bucket, multiphase, exclude
+                bucket, multiphase, exclude, register_cid in self._outlet_registers
             )
             best_eair_idx = self._best_energy_index(bucket, exclude=exclude)
 
@@ -2131,21 +2140,19 @@ class ChargePoint(cp):
                             self._drop_other_meter_details(target_cid, location)
                             if (
                                 self._ocpp_version == OcppVersion.V16
-                                and location == "Outlet"
                                 and unit == HA_ENERGY_UNIT
-                                and value > 0
-                                and isfinite(value)
-                                # Session energy must not select the outlet.
-                                and (
-                                    is_transaction
-                                    or not in_session
-                                    or context == ReadingContext.sample_clock.value
-                                )
-                                and not self._below_lifetime_register(
-                                    target_cid, 2 * value, unit
-                                )
                             ):
-                                self._outlet_registers.add(target_cid)
+                                self._note_register_total(
+                                    target_cid,
+                                    value,
+                                    # Session energy must not select the outlet.
+                                    location == "Outlet"
+                                    and (
+                                        is_transaction
+                                        or not in_session
+                                        or context == ReadingContext.sample_clock.value
+                                    ),
+                                )
                         self._metrics[(target_cid, measurand)].value = value
                         self._metrics[(target_cid, measurand)].unit = unit
                         if location is not None:
@@ -2271,6 +2278,25 @@ class ChargePoint(cp):
             and stored > 0
             and value < stored - SESSION_ENERGY_DETECT_TOLERANCE
         )
+
+    def _note_register_total(
+        self, connector_id: int, kwh: float, outlet: bool = False
+    ) -> None:
+        """Follow the outlet once a total read there is credible.
+
+        A late reading of session energy can look like a total. It is far below
+        the highest total seen, and it must not lower that reference for the
+        next reading.
+        """
+        if not isfinite(kwh):
+            return
+        highest = self._highest_registers.get(connector_id, 0)
+        if outlet and kwh > 0:
+            # After a restart, the sensor's state can be the only reference.
+            highest = max(highest, self._restored_register_kwh(connector_id) or 0)
+            if 2 * kwh >= highest:
+                self._outlet_registers.add(connector_id)
+        self._highest_registers[connector_id] = max(highest, kwh)
 
     def _restored_register_kwh(self, connector_id: int) -> float | None:
         """Return the register sensor's state in Home Assistant in kWh, or None.

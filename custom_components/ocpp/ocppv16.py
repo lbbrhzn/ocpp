@@ -372,6 +372,7 @@ class ChargePoint(cp):
             return
         metric = self._metrics[(connector_id, csess.meter_start)]
         metric.value = meter_start
+        self._note_register_total(connector_id, meter_start)
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
         self._persisted_meter_start.pop(connector_id, None)
@@ -2289,6 +2290,7 @@ class ChargePoint(cp):
                 meter_start_kwh = 0.0
             self._metrics[(connector_id, csess.meter_start)].value = meter_start_kwh
             self._metrics[(connector_id, csess.meter_start)].unit = HA_ENERGY_UNIT
+            self._note_register_total(connector_id, meter_start_kwh)
             self._confirmed_meter_start[connector_id] = int(tx_id)
             self._reset_energy_mode(connector_id)
 

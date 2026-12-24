@@ -187,15 +187,77 @@ async def test_clock_aligned_outlet_total_during_a_session(hass):
     await hass.async_block_till_done()
 
 
-async def test_session_energy_after_a_stop_does_not_fix_the_meter(hass):
-    """The inlet total recovers from a last outlet reading of session energy."""
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("repeats", [1, 2])
+async def test_session_energy_after_a_stop_does_not_fix_the_meter(hass, known, repeats):
+    """The inlet total recovers from late outlet readings of session energy."""
     cp, register = await _charger(hass, total=None)
-    _report(cp, [_sample(120, location="Inlet")])
-    tx = cp.on_start_transaction(1, "A", 120000).transaction_id
+    if known:
+        _report(cp, [_sample(120, location="Inlet")])
+    # Some chargers start every transaction at zero
+    tx = cp.on_start_transaction(1, "A", 0 if known else 120000).transaction_id
     cp.on_stop_transaction(123000, "2026-12-19T18:00:00Z", tx)
-    _report(cp, [_sample(3, location="Outlet")])
+    for _ in range(repeats):
+        _report(cp, [_sample(3, location="Outlet")])
     _report(cp, [_sample(123, location="Inlet")])
     assert register.value == 123
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("source", ["sensor", "session"])
+async def test_total_from_before_a_restart_is_a_reference(hass, monkeypatch, source):
+    """A late outlet reading is compared with what was known before a restart."""
+    cp, register = await _charger(hass, total=None)
+    if source == "sensor":
+        monkeypatch.setattr(cp, "_restored_register_kwh", lambda _: 120.0)
+        tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    else:
+        tx = 7
+        cp._active_tx[1] = tx
+        cp._persisted_meter_start[1] = (tx, 120.0)
+        cp._restore_meter_start(1, tx)
+    cp.on_stop_transaction(123000, "2026-12-19T18:00:00Z", tx)
+    _report(cp, [_sample(55, location="Outlet")])
+    _report(cp, [_sample(123, location="Inlet")])
+    assert register.value == 123
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(("outlet", "followed"), [(60, True), (59, False)])
+async def test_half_of_the_highest_total_selects_the_outlet(hass, outlet, followed):
+    """The limit is the highest total, not the latest one."""
+    cp, register = await _charger(hass, total=None)
+    for total, location in [(120, "Inlet"), (50, "Inlet"), (outlet, "Outlet")]:
+        _report(cp, [_sample(total, location=location)])
+    _report(cp, [_sample(121, location="Inlet")])
+    assert register.value == (outlet if followed else 121)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("bad", [{"unit": "W"}, {"value": "1e306"}])
+async def test_ignored_phase_does_not_let_a_bad_total_through(hass, bad):
+    """A total beside phases is checked also when the phases are ignored."""
+    cp, register = await _charger(hass, total=None)
+    _report(cp, [_sample(100, location="Outlet")])
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    samples = [
+        {**_sample(1, location="Outlet"), **bad},
+        _sample(35, "L2", location="Inlet"),
+    ]
+    _report(cp, samples, tx=tx)
+    assert (register.value, register.unit) == (100, "kWh")
+    await hass.async_block_till_done()
+
+
+async def test_ignored_phase_does_not_hold_back_the_outlet(hass):
+    """Phases of the other meter say nothing about the outlet's phases."""
+    cp, register = await _charger(hass, total=None)
+    _report(cp, [_sample(100, "L1", location="Outlet")])
+    _report(
+        cp,
+        [_sample(101, "L1", location="Outlet"), _sample(35, "L2", location="Inlet")],
+    )
+    assert register.value == 101
     await hass.async_block_till_done()
 
 
