@@ -52,6 +52,15 @@ async def test_partial_energy_keeps_total(hass, port, phases):
         assert register.extra_attr[phase] == 32
 
 
+async def test_partial_energy_is_logged_once(hass, caplog):
+    """A meter with two phases explains once why its total stands still."""
+    cp, _ = await _charger(hass)
+    for value in (32, 33):
+        _report(cp, [_sample(value, p) for p in ("L1", "L2")])
+    await hass.async_block_till_done()
+    assert caplog.text.count("was reported for phases L1, L2 without a total") == 1
+
+
 @pytest.mark.parametrize("phases", [PHASES, ("L1-N", "L2-N", "L3-N")])
 @pytest.mark.parametrize(
     ("start", "reading", "expected", "energy"),
@@ -67,6 +76,46 @@ async def test_transaction_phase_sum_uses_session_rules(
     await hass.async_block_till_done()
     assert register.value == expected
     assert cp._metrics[(1, Session.session_energy)].value == energy
+
+
+@pytest.mark.parametrize(
+    ("total", "readings", "registers", "sessions"),
+    [
+        # Rounded: 3 x 33.33 is less than the meter start of 100.017.
+        (100.01, (33.33, 33.4, 35), (100.01, 100.2, 105), (0, 0.183, 4.983)),
+        (None, (33.33, 33.4, 35), (99.99, 100.2, 105), (0, 0.183, 4.983)),
+        # Delayed: 3 x 33.3 was read before the first group.
+        (100.01, (35, 33.3, 36), (105, 105, 108), (4.983, 4.983, 7.983)),
+    ],
+)
+async def test_phase_sum_just_below_start_is_not_session_energy(
+    hass, total, readings, registers, sessions
+):
+    """Rounding or delay keeps the lifetime total and the stop reading in use."""
+    cp, register = await _charger(hass, total)
+    tx = cp.on_start_transaction(1, "A", 100017).transaction_id
+    session = cp._metrics[(1, Session.session_energy)]
+    for reading, lifetime, energy in zip(readings, registers, sessions, strict=True):
+        _report(cp, [_sample(reading, p) for p in PHASES], tx=tx)
+        assert register.value == pytest.approx(lifetime)
+        assert session.value == pytest.approx(energy)
+    cp.on_stop_transaction(110017, "2026-12-19T18:04:57Z", tx)
+    await hass.async_block_till_done()
+    assert session.value == pytest.approx(10)
+
+
+async def test_phase_sum_far_below_start_is_session_energy(hass):
+    """Session energy by phase stays in session mode through the stop."""
+    cp, register = await _charger(hass)
+    tx = cp.on_start_transaction(1, "A", 100017).transaction_id
+    # Session energy passes half of the meter start only after it is recognised.
+    for reading in (0.5, 10, 20, 40):
+        _report(cp, [_sample(reading, p) for p in PHASES], tx=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 3 * reading
+        assert register.value == 101
+    cp.on_stop_transaction(220017, "2026-12-19T18:04:57Z", tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 120
 
 
 @pytest.mark.parametrize(

@@ -354,6 +354,8 @@ class ChargePoint(cp):
         self._outlet_registers: set[int] = set()
         # Highest lifetime total seen per OCPP 1.6 connector, in kWh
         self._highest_registers: dict[int, float] = {}
+        # Connectors whose phase readings without a total have been logged
+        self._partial_phases_logged: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -2030,6 +2032,22 @@ class ChargePoint(cp):
                 (sv.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
                 for sv in bucket
             ):
+                if any(phase_details.values()) and (
+                    register_cid not in self._partial_phases_logged
+                ):
+                    self._partial_phases_logged.add(register_cid)
+                    _LOGGER.warning(
+                        "%s[%s]: Energy.Active.Import.Register was reported for "
+                        "phases %s without a total or a complete set of phases. "
+                        "Such readings do not update the energy total.",
+                        self.id,
+                        register_cid,
+                        ", ".join(
+                            sorted(
+                                {p for group in phase_details.values() for p in group}
+                            )
+                        ),
+                    )
                 # Only phase detail: show it if it is from the meter on display.
                 register = self._metrics[(register_cid, DEFAULT_MEASURAND)]
                 shown = register.extra_attr.get(om.location) or "Outlet"
@@ -2085,9 +2103,9 @@ class ChargePoint(cp):
 
                     # The OCPP 2.x session baseline is not phase-aware, so a
                     # phase sum there only updates the register.
+                    is_sum = any(sampled_value is item for item in phase_sums)
                     in_tx = is_transaction and (
-                        self._ocpp_version == OcppVersion.V16
-                        or not any(sampled_value is item for item in phase_sums)
+                        self._ocpp_version == OcppVersion.V16 or not is_sum
                     )
                     source = self._energy_source(target_cid)
                     # A transaction-bound EAIR sample below meter_start cannot
@@ -2100,12 +2118,33 @@ class ChargePoint(cp):
                     # total_increasing sensor.
                     if is_eair and in_tx and source not in self._session_energy_sources:
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
-                        if (
+                        below_start = (
                             ms_metric.value is not None
                             and ms_metric.unit == unit
                             and value
                             < ms_metric.value - SESSION_ENERGY_DETECT_TOLERANCE
+                        )
+                        # Three rounded phases can add up to less than
+                        # meter_start, and so can a delayed group. Only a sum
+                        # far below it is session energy. A closer one is an
+                        # old total, which must not lower a newer one.
+                        old_total = (
+                            below_start and is_sum and 2 * value >= ms_metric.value
+                        )
+                        if old_total and self._below_lifetime_register(
+                            target_cid, value, unit
                         ):
+                            _LOGGER.debug(
+                                "%s[%s]: Ignoring a phase sum of %s %s below "
+                                "meter_start %s and the lifetime total.",
+                                self.id,
+                                target_cid,
+                                value,
+                                unit,
+                                ms_metric.value,
+                            )
+                            continue
+                        if below_start and not old_total:
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
                                 "%s %s is below meter_start %s %s. Treating the "
