@@ -300,7 +300,16 @@ async def test_progress_at_replayed_time_can_confirm_activity(hass, reverse):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "   ", "invalid", "_101", "101000\u001c", "1e-1999999999999999997", "1e-322"],
+    [
+        "",
+        "   ",
+        "invalid",
+        "_101",
+        "101000\u001c",
+        "1e-1999999999999999997",
+        "1e-322",
+        "0e99999999999999999999",
+    ],
 )
 @pytest.mark.parametrize("second", [2, 30])
 async def test_invalid_periodic_total_is_not_zero(hass, value, second):
