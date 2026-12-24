@@ -409,3 +409,23 @@ async def test_unusable_value_type_is_ignored(hass, value):
     report["sampled_value"][0]["value"] = value
     cp.on_meter_values(1, [report], transaction_id=tx)
     assert cp._metrics[(1, Session.session_energy)].value == 1
+
+
+async def test_ignored_total_is_logged(hass, caplog):
+    """A debug log explains why the energy total stands still."""
+    caplog.set_level("DEBUG", "custom_components.ocpp")
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    reports = [_reading(10, 102), _reading(5, 101), _reading(20, "bad")]
+    cp.on_meter_values(1, reports, transaction_id=tx)
+    ignored = [m for m in caplog.messages if "Ignoring Energy" in m]
+    assert len(ignored) == 2
+    assert "[1]" in ignored[0]
+    assert ignored[0].endswith(
+        "total '101' kWh at 2026-12-19T17:04:05Z: "
+        "older than the latest total and not higher"
+    )
+    assert ignored[1].endswith(
+        "total 'bad' kWh at 2026-12-19T17:04:20Z: not a usable total"
+    )

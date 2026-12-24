@@ -1960,7 +1960,7 @@ class ChargePoint(cp):
             return None
 
     def _select_register(
-        self, registers, transaction_id, bucket, readings, stamp
+        self, connector_id, registers, transaction_id, bucket, readings, stamp
     ) -> None:
         """Filter unusable or delayed periodic totals from a live session."""
         # Selecting a different energy sample after removing the winner could
@@ -1983,9 +1983,22 @@ class ChargePoint(cp):
             or raw.get("format", "Raw") != "Raw"
         ):
             return
+
+        def ignore(reason):
+            _LOGGER.debug(
+                "%s[%s]: Ignoring Energy.Active.Import.Register total %r %s at %s: %s",
+                self.id,
+                connector_id,
+                raw.get(om.value),
+                sample.unit,
+                bucket.get("timestamp"),
+                reason,
+            )
+            readings.pop(index)
+
         kwh = self._periodic_kwh(raw.get(om.value), sample)
         if kwh is None:
-            readings.pop(index)
+            ignore("not a usable total")
             return
         if stamp is None or sample.unit not in (None, "Wh", "kWh"):
             return
@@ -1993,7 +2006,7 @@ class ChargePoint(cp):
         if previous is not None and previous.transaction_id == transaction_id:
             if stamp < previous.stamp:
                 if kwh <= previous.kwh:
-                    readings.pop(index)
+                    ignore("older than the latest total and not higher")
                     return
                 # Accept the advance without reopening the replay window.
                 stamp = previous.stamp
@@ -2211,7 +2224,12 @@ class ChargePoint(cp):
             if transaction_matches and not tx_ended:
                 stamp = self._register_time(bucket.get("timestamp"))
                 self._select_register(
-                    registers, transaction_id, bucket, measurands, stamp
+                    connector_id,
+                    registers,
+                    transaction_id,
+                    bucket,
+                    measurands,
+                    stamp,
                 )
             meter_values.append(measurands)
 
