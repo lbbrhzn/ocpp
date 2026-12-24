@@ -2290,12 +2290,14 @@ class ChargePoint(cp):
         """
         if not isfinite(kwh):
             return
-        highest = self._highest_registers.get(connector_id, 0)
-        if outlet and kwh > 0:
-            # After a restart, the sensor's state can be the only reference.
-            highest = max(highest, self._restored_register_kwh(connector_id) or 0)
-            if 2 * kwh >= highest:
-                self._outlet_registers.add(connector_id)
+        # After a restart, the sensor's state can be the only reference, and
+        # only until this reading replaces it.
+        highest = max(
+            self._highest_registers.get(connector_id, 0),
+            self._restored_register_kwh(connector_id) or 0,
+        )
+        if outlet and kwh > 0 and 2 * kwh >= highest:
+            self._outlet_registers.add(connector_id)
         self._highest_registers[connector_id] = max(highest, kwh)
 
     def _restored_register_kwh(self, connector_id: int) -> float | None:

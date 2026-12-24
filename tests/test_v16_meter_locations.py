@@ -223,6 +223,21 @@ async def test_total_from_before_a_restart_is_a_reference(hass, monkeypatch, sou
     await hass.async_block_till_done()
 
 
+@pytest.mark.parametrize("first", [("Inlet", 3), ("Outlet", 0)])
+async def test_first_reading_after_a_restart_keeps_the_reference(
+    hass, monkeypatch, first
+):
+    """The state from before a restart counts after it has been overwritten."""
+    cp, register = await _charger(hass, total=None)
+    state = [120.0]
+    monkeypatch.setattr(cp, "_restored_register_kwh", lambda _: state[0])
+    for location, total in [first, ("Outlet", 3), ("Inlet", 123)]:
+        _report(cp, [_sample(total, location=location)])
+        assert register.value == total
+        state[0] = register.value
+    await hass.async_block_till_done()
+
+
 @pytest.mark.parametrize(("outlet", "followed"), [(60, True), (59, False)])
 async def test_half_of_the_highest_total_selects_the_outlet(hass, outlet, followed):
     """The limit is the highest total, not the latest one."""
