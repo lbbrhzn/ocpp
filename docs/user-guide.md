@@ -26,7 +26,7 @@ On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy i
 
 When a charger reports `Energy.Active.Import.Register` per phase, Home Assistant adds the phases up only when L1, L2 and L3 arrive together from the same meter location. Any other set of phases is shown as attributes and leaves the total unchanged, including on a meter that only reports two phases. L1 alone counts as the total until that meter location has reported another phase, which Home Assistant remembers until the integration is reloaded. On OCPP 2.0.1, a sum of phases does not update session energy.
 
-If an OCPP 1.6 charger names both an `Inlet` and an `Outlet` meter for the same connector, the energy sensor follows the outlet from the first outlet total above zero that it shows. Totals from other meter locations are then ignored until the integration is reloaded, because alternating between meters would add false consumption to the statistics.
+If an OCPP 1.6 charger names both an `Inlet` and an `Outlet` meter for the same connector, the energy sensor follows the outlet from the first outlet total that it shows, unless that total is zero or less than half of the previous one. Energy readings from other meter locations are then ignored until the integration is reloaded, because alternating between meters would add false consumption to the statistics.
 
 ## Removing a charge point
 

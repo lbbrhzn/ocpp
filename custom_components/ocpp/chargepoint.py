@@ -1978,11 +1978,6 @@ class ChargePoint(cp):
                 if (
                     register_cid in self._outlet_registers
                     and (sv.location or "Outlet") != "Outlet"
-                    and not (
-                        is_transaction
-                        and sv.unit in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT)
-                        and self._is_session_energy(register_cid, kwh)
-                    )
                 ):
                     return True
                 # A charger can send a sample that is not attributed to the
@@ -2140,6 +2135,15 @@ class ChargePoint(cp):
                                 and unit == HA_ENERGY_UNIT
                                 and value > 0
                                 and isfinite(value)
+                                # Session energy must not select the outlet.
+                                and (
+                                    is_transaction
+                                    or not in_session
+                                    or context == ReadingContext.sample_clock.value
+                                )
+                                and not self._below_lifetime_register(
+                                    target_cid, 2 * value, unit
+                                )
                             ):
                                 self._outlet_registers.add(target_cid)
                         self._metrics[(target_cid, measurand)].value = value
@@ -2203,23 +2207,6 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
-
-    def _is_session_energy(self, connector_id: int, kwh: float) -> bool:
-        """Return True if another meter's transaction reading is session energy.
-
-        Both meters measure the same energy, so a total is close to the start
-        of the session, while the energy since then is far below it.
-        """
-        start = self._metrics[(connector_id, csess.meter_start)]
-        return (
-            self._energy_source(connector_id) in self._session_energy_sources
-            or start.value == 0
-            or (
-                start.value is not None
-                and start.unit == HA_ENERGY_UNIT
-                and kwh < start.value / 2
-            )
-        )
 
     def _unattributed_session_energy(
         self,

@@ -130,19 +130,6 @@ async def test_unusable_outlet_does_not_fix_the_meter(hass, bad):
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("start", [0, 100000])
-async def test_session_energy_at_inlet_is_still_used(hass, start):
-    """Only lifetime totals of the other meter are ignored."""
-    cp, register = await _charger(hass, total=None)
-    _report(cp, [_sample(100, location="Outlet")])
-    tx = cp.on_start_transaction(1, "A", start).transaction_id
-    for energy in (3, 4):
-        _report(cp, [_sample(energy, location="Inlet")], tx=tx)
-        assert cp._metrics[(1, Session.session_energy)].value == energy
-        assert register.value == 100
-    await hass.async_block_till_done()
-
-
 async def test_lower_total_at_inlet_is_not_session_energy(hass):
     """An inlet total below the start of the session is still a total."""
     cp, register = await _charger(hass, total=None)
@@ -158,32 +145,57 @@ async def test_lower_total_at_inlet_is_not_session_energy(hass):
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("idle", [3, 8])
-@pytest.mark.parametrize("in_session", [False, True])
-async def test_session_energy_after_an_unattributed_report(hass, idle, in_session):
-    """Session energy without a transaction id does not hide the next readings."""
+@pytest.mark.parametrize("extra", [{}, {"unit": "W"}])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_inlet_does_not_disturb_a_session_at_the_outlet(hass, extra, reverse):
+    """Low readings of another meter change neither total nor session mode."""
     cp, register = await _charger(hass, total=None)
-    _report(cp, [_sample(100, location="Outlet")])
-    if not in_session:
-        _report(cp, [_sample(idle, location="Inlet")])
-    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
-    if in_session:
-        _report(cp, [_sample(idle, location="Inlet")])
-    for energy in (3, 4, 60):
-        _report(cp, [_sample(energy, location="Inlet")], tx=tx)
-        assert cp._metrics[(1, Session.session_energy)].value == energy
-        assert register.value == 100
+    session = cp._metrics[(1, Session.session_energy)]
+    _report(cp, [_sample(99, location="Outlet")])
+    tx = cp.on_start_transaction(1, "A", 99000).transaction_id
+    inlet = {**_sample(3, location="Inlet"), **extra}
+    samples = [inlet, *_phases(34, location="Outlet")]
+    _report(cp, samples[::-1] if reverse else samples, tx=tx)
+    assert (register.value, register.unit, session.value) == (102, "kWh", 3)
+    _report(cp, [inlet], tx=tx)
+    _report(cp, [_sample(103, location="Outlet")], tx=tx)
+    assert (register.value, session.value) == (103, 4)
+    assert register.extra_attr["location"] == "Outlet"
     await hass.async_block_till_done()
 
 
-async def test_wrong_unit_at_inlet_does_not_replace_the_total(hass):
-    """A value that is not energy cannot pass as session energy."""
+async def test_unattributed_outlet_reading_does_not_fix_the_meter(hass):
+    """Session energy of an older transaction says nothing about the total."""
     cp, register = await _charger(hass, total=None)
-    _report(cp, [_sample(100, location="Outlet")])
-    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
-    _report(cp, [{**_sample(1, location="Inlet"), "unit": "W"}], tx=tx)
-    assert (register.value, register.unit) == (100, "kWh")
-    assert register.extra_attr["location"] == "Outlet"
+    old = cp.on_start_transaction(1, "A", 100000).transaction_id
+    cp.on_start_transaction(1, "A", 103000)
+    _report(cp, [_sample(3, location="Outlet")], tx=old)
+    _report(cp, [_sample(104, location="Inlet")])
+    assert register.value == 104
+    await hass.async_block_till_done()
+
+
+async def test_clock_aligned_outlet_total_during_a_session(hass):
+    """A clock-aligned total needs no transaction id to select the outlet."""
+    cp, register = await _charger(hass, total=None)
+    cp.on_start_transaction(1, "A", 100000)
+    values = []
+    for location, total in [("Inlet", 120), ("Outlet", 105)] * 2:
+        _report(cp, [_sample(total, location=location, context="Sample.Clock")])
+        values.append(register.value)
+    assert values == [120, 105, 105, 105]
+    await hass.async_block_till_done()
+
+
+async def test_session_energy_after_a_stop_does_not_fix_the_meter(hass):
+    """The inlet total recovers from a last outlet reading of session energy."""
+    cp, register = await _charger(hass, total=None)
+    _report(cp, [_sample(120, location="Inlet")])
+    tx = cp.on_start_transaction(1, "A", 120000).transaction_id
+    cp.on_stop_transaction(123000, "2026-12-19T18:00:00Z", tx)
+    _report(cp, [_sample(3, location="Outlet")])
+    _report(cp, [_sample(123, location="Inlet")])
+    assert register.value == 123
     await hass.async_block_till_done()
 
 
