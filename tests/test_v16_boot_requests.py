@@ -1,0 +1,408 @@
+"""A boot notification that Home Assistant asked for is not a reboot."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from homeassistant.exceptions import HomeAssistantError
+from ocpp.exceptions import InternalError
+from ocpp.messages import CallError, CallResult, validate_payload
+import pytest
+from websockets.protocol import State
+
+from custom_components.ocpp.enums import HAChargerSession as Session
+
+from .test_v16_periodic_register import _reading
+from .test_v16_transaction_identity import _mk_cp, _settle
+
+
+def _boot(cp):
+    return cp.on_boot_notification(charge_point_vendor="A", charge_point_model="B")
+
+
+class _Charger:
+    """A charge point with one session at 101 kWh and a scripted transport."""
+
+    def __init__(self, hass, cp, tx):
+        self.hass, self.cp, self.tx = hass, cp, tx
+        self.sent = []
+        self.connect()
+
+    def connect(self):
+        """Record what is sent on the current connection."""
+
+        async def send(message):
+            self.sent.append(json.loads(message))
+
+        self.cp._connection = SimpleNamespace(
+            state=State.OPEN, send=send, close=AsyncMock()
+        )
+
+    def start(self, custom=False):
+        """Start a boot request, which may have to wait before it is sent."""
+        return asyncio.create_task(
+            self.cp.trigger_custom_message("BootNotification")
+            if custom
+            else self.cp.trigger_boot_notification()
+        )
+
+    async def is_sent(self, count=1):
+        """Wait until the charger has received this many requests."""
+        async with asyncio.timeout(5):
+            while len(self.sent) < count:
+                await asyncio.sleep(0.01)
+
+    async def request(self, custom=False):
+        """Send a boot request and wait until it is on its way."""
+        count = len(self.sent) + 1
+        task = self.start(custom)
+        await self.is_sent(count)
+        return task
+
+    def answer(self, status):
+        """Reply to the last request, with an error if there is no status."""
+        unique_id = self.sent[-1][1]
+        self.cp._response_queue.put_nowait(
+            CallResult(unique_id, {"status": status})
+            if status
+            else CallError(unique_id, "InternalError", "", {})
+        )
+
+    async def order_kept(self):
+        """Tell whether a delayed, lower total is still recognized."""
+        await self.hass.async_block_till_done()
+        self.cp.on_meter_values(1, [_reading(2, 100.5)], transaction_id=self.tx)
+        return self.cp._metrics[(1, Session.session_energy)].value == 1
+
+
+@pytest.fixture
+async def charger(hass):
+    """Return a connected charger with an active session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.notify_ha = AsyncMock()
+    cp.post_connect = AsyncMock()
+    cp.post_connect_success = True
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    cp.on_meter_values(1, [_reading(13, 101)], transaction_id=tx)
+    return _Charger(hass, cp, tx)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("report_first", [False, True])
+async def test_requested_boot_keeps_register_order(charger, custom, report_first):
+    """The report can arrive on either side of the trigger reply."""
+    cp = charger.cp
+    generation = cp.charger_generation
+    task = await charger.request(custom)
+    if report_first:
+        _boot(cp)
+    charger.answer("Accepted")
+    assert await task
+    if not report_first:
+        _boot(cp)
+    assert cp.charger_generation == generation + 1
+    assert await charger.order_kept()
+    cp.notify_ha.assert_not_awaited()
+
+    # One request covers one report. The next one is a reboot.
+    _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["Rejected", "NotImplemented", None, "timeout"])
+@pytest.mark.parametrize("report", ["before", "after"])
+async def test_unaccepted_request_leaves_a_real_boot(charger, outcome, report):
+    """Without an accepted request, the boot is the charger's own."""
+    cp = charger.cp
+    if outcome == "timeout":
+        cp._response_timeout = 0.05
+    task = await charger.request()
+    if report == "before":
+        _boot(cp)
+        cp.notify_ha.assert_not_called()
+    if outcome == "timeout":
+        with pytest.raises(TimeoutError):
+            await task
+    elif outcome is None:
+        charger.answer(outcome)
+        with pytest.raises(InternalError):
+            await task
+    else:
+        charger.answer(outcome)
+        assert not await task
+    if report == "after":
+        assert await charger.order_kept()
+        _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+async def test_readings_after_an_early_boot_keep_their_order(charger):
+    """Rejecting the request only forgets the order from before the boot."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(20, 102)], transaction_id=charger.tx)
+    charger.answer("Rejected")
+    assert not await task
+    cp.on_meter_values(1, [_reading(15, 101.5)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    await charger.hass.async_block_till_done()
+
+
+async def test_boot_before_the_request_is_sent(charger):
+    """A boot cannot answer a request that still waits for its turn."""
+    cp = charger.cp
+    async with cp._call_lock:
+        task = charger.start()
+        await asyncio.sleep(0.05)
+        assert not charger.sent
+        _boot(cp)
+        assert not await charger.order_kept()
+        cp.notify_ha.assert_awaited_once()
+    await charger.is_sent()
+    charger.answer("Accepted")
+    assert await task
+    cp.on_meter_values(1, [_reading(13, 101)], transaction_id=charger.tx)
+    _boot(cp)
+    assert await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+async def test_cancelled_request_leaves_a_real_boot(charger):
+    """The setup gives up on its request after a few seconds."""
+    task = await charger.request()
+    _boot(charger.cp)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not await charger.order_kept()
+    charger.cp.notify_ha.assert_awaited_once()
+
+
+async def test_rejected_request_does_not_skip_setup(charger):
+    """A boot during the first setup still completes that setup."""
+    charger.cp.post_connect_success = False
+    task = await charger.request()
+    _boot(charger.cp)
+    charger.answer("Rejected")
+    await task
+    await charger.hass.async_block_till_done()
+    charger.cp.post_connect.assert_awaited_once()
+
+
+async def test_report_after_the_wait_is_a_reboot(charger):
+    """An accepted request does not excuse a reboot much later."""
+    cp = charger.cp
+    for _ in range(3):
+        task = await charger.request()
+        charger.answer("Accepted")
+        assert await task
+        for request in cp._boot_requests:
+            request.deadline = 0
+    assert len(cp._boot_requests) == 1
+    _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+async def test_two_accepted_requests_cover_two_reports(charger):
+    """Each accepted request excuses a single report."""
+    cp = charger.cp
+    for custom in (False, True):
+        task = await charger.request(custom)
+        charger.answer("Accepted")
+        assert await task
+    for _ in range(2):
+        _boot(cp)
+        assert await charger.order_kept()
+    cp.notify_ha.assert_not_awaited()
+    assert not cp.triggered_boot_notification
+    _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "answers", [("Accepted", "Rejected"), ("Rejected", "Accepted")]
+)
+async def test_requests_do_not_overlap(charger, monkeypatch, answers):
+    """The next request waits until the answer to the first has been handled."""
+    cp = charger.cp
+    validated = asyncio.Event()
+
+    async def validate(message, version):
+        if isinstance(message, CallResult):
+            await validated.wait()
+        await validate_payload(message, version)
+
+    monkeypatch.setattr("ocpp.charge_point.validate_payload", validate)
+    first = await charger.request()
+    second = charger.start()
+    charger.answer(answers[0])
+    await asyncio.sleep(0.05)
+    assert len(charger.sent) == 1
+    validated.set()
+    await charger.is_sent(2)
+    # Either request can be the accepted one, and explains this report.
+    _boot(cp)
+    charger.answer(answers[1])
+    assert [await first, await second] == [answer == "Accepted" for answer in answers]
+    assert await charger.order_kept()
+    cp.notify_ha.assert_not_awaited()
+    assert not cp._boot_requests
+
+
+async def _reconnect(cp):
+    async def no_ws(tasks):
+        for task in tasks:
+            task.close()
+
+    cp.run = no_ws
+    await cp.reconnect(SimpleNamespace(state=State.CLOSED, close=AsyncMock()))
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_reconnect_forgets_the_request(charger, answered):
+    """The register order survives a reconnect, the boot request does not."""
+    cp = charger.cp
+    task = await charger.request()
+    if answered:
+        charger.answer("Accepted")
+        assert await task
+    await _reconnect(cp)
+    if not answered:
+        charger.answer("Accepted")
+        assert not await task
+    assert not cp.triggered_boot_notification
+    assert await charger.order_kept()
+    _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+async def test_waiting_request_is_not_sent_on_a_new_connection(charger):
+    """It was meant for the connection that has just gone."""
+    cp = charger.cp
+    async with cp._call_lock:
+        task = charger.start()
+        await asyncio.sleep(0.05)
+        await _reconnect(cp)
+        charger.connect()
+    with pytest.raises(HomeAssistantError, match="connection changed"):
+        await task
+    assert not charger.sent
+    _boot(cp)
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()
+
+
+async def test_reconnect_after_an_unanswered_report(charger):
+    """A boot whose request was never answered counts as a reboot."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    await _reconnect(cp)
+    cp.on_meter_values(1, [_reading(3, 100.7)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.7)
+    charger.answer("Rejected")
+    assert not await task
+    await charger.hass.async_block_till_done()
+    cp.notify_ha.assert_awaited_once()
+    # The late reply must not clear the order that this connection has built.
+    cp.on_meter_values(1, [_reading(2, 100.5)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == pytest.approx(0.7)
+
+
+async def test_reconnect_keeps_the_order_after_the_report(charger):
+    """Readings between the boot and the reconnect still have an order."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(20, 102)], transaction_id=charger.tx)
+    await _reconnect(cp)
+    cp.on_meter_values(1, [_reading(15, 101.5)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    charger.answer("Rejected")
+    assert not await task
+    await charger.hass.async_block_till_done()
+    cp.notify_ha.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "reconnect"])
+async def test_order_after_a_real_boot_that_moved_the_clock(charger, outcome):
+    """An advance after the boot keeps its own place, at the charger's new time."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(5, 102)], transaction_id=charger.tx)
+    if outcome == "reconnect":
+        await _reconnect(cp)
+    charger.answer("Rejected")
+    assert not await task
+    cp.on_meter_values(1, [_reading(4, 101.5)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    cp.on_meter_values(1, [_reading(7, 103)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await charger.hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("stamp, kwh", [(13, 101), (5, 100.5), (2, 100.8)])
+async def test_readings_after_a_real_boot_count_at_once(charger, stamp, kwh):
+    """A reading is not held back while the request is unanswered."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(stamp, kwh)], transaction_id=charger.tx)
+    charger.answer("Rejected")
+    assert not await task
+    energy = cp._metrics[(1, Session.session_energy)]
+    assert energy.value == pytest.approx(kwh - 100)
+    cp.on_meter_values(1, [_reading(1, 100.4)], transaction_id=charger.tx)
+    assert energy.value == pytest.approx(kwh - 100)
+    await charger.hass.async_block_till_done()
+
+
+async def test_order_after_a_real_boot_with_two_clock_changes(charger):
+    """The latest time since the boot is kept, also after another change."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(7, 102)], transaction_id=charger.tx)
+    cp.on_meter_values(1, [_reading(5, 103)], transaction_id=charger.tx)
+    charger.answer("Rejected")
+    assert not await task
+    for kwh in (103, 102.5):
+        cp.on_meter_values(1, [_reading(6, kwh)], transaction_id=charger.tx)
+    assert cp._metrics[(1, Session.session_energy)].value == 3
+    await charger.hass.async_block_till_done()
+
+
+async def test_readings_before_the_answer_start_a_new_order(charger):
+    """Once a reading follows the report, the order goes on from that one."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    cp.on_meter_values(1, [_reading(5, 100.5)], transaction_id=charger.tx)
+    charger.answer("Accepted")
+    assert await task
+    for stamp, kwh in ((12, 100.7), (4, 100.6)):
+        cp.on_meter_values(1, [_reading(stamp, kwh)], transaction_id=charger.tx)
+        energy = cp._metrics[(1, Session.session_energy)].value
+        assert energy == pytest.approx(0.7)
+    await charger.hass.async_block_till_done()
+
+
+async def test_a_reboot_before_the_answer_discards_the_old_order(charger):
+    """One request explains one report, so the second one is a reboot."""
+    cp = charger.cp
+    task = await charger.request()
+    _boot(cp)
+    _boot(cp)
+    charger.answer("Accepted")
+    assert await task
+    assert not await charger.order_kept()
+    cp.notify_ha.assert_awaited_once()

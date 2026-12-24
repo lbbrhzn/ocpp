@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -172,6 +172,17 @@ class _Register:
     ahead: bool = False
 
 
+@dataclass(eq=False)
+class _BootRequest:
+    """A boot notification that was asked for on the current connection."""
+
+    # Set when the charger accepts: the time until which a report is expected
+    deadline: float | None = None
+    reported: bool = False
+    # The register order when an unanswered request's report arrived
+    registers: dict[int, dict[str, _Register]] = field(default_factory=dict)
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -198,6 +209,9 @@ class ChargePoint(cp):
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._periodic_registers: dict[int, dict[str, _Register]] = {}
+        self._boot_requests: list[_BootRequest] = []
+        # One at a time, so that a report before the answer has a single owner
+        self._boot_request_lock = asyncio.Lock()
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -923,14 +937,73 @@ class ChargePoint(cp):
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
+        request = _BootRequest()
+        connection = self._connection
+        self._expected_boot()
+
+        def mark_sent():
+            # A boot before this point cannot answer the request.
+            if self._connection is not connection:
+                raise HomeAssistantError(
+                    "Charger connection changed during boot request"
+                )
+            self._boot_requests.append(request)
+
+        async with self._boot_request_lock:
+            task = asyncio.current_task()
+            self._send_checks[task] = mark_sent
+            accepted = False
+            try:
+                resp = await self.call(req)
+                if self._connection is not connection:
+                    return False
+                status = getattr(resp, "status", None)
+                accepted = status == TriggerMessageStatus.accepted
+                if not accepted:
+                    _LOGGER.warning("Failed with response: %s", status)
+                return accepted
+            finally:
+                del self._send_checks[task]
+                if self._connection is connection:
+                    self._settle_boot_request(request, accepted)
+
+    def _settle_boot_request(self, request: _BootRequest, accepted: bool) -> None:
+        """Apply the charger's answer, also to a report that came before it."""
+        if request in self._boot_requests:
+            self._boot_requests.remove(request)
+        if accepted and not request.reported:
+            self._boot_requests.append(request)
+            request.deadline = self.hass.loop.time() + self._response_timeout
             self.triggered_boot_notification = True
-            return True
-        else:
+        elif accepted:
+            # Not a reboot. Go on from the old order where nothing was read since.
+            for connector_id, registers in request.registers.items():
+                since = self._periodic_registers.get(connector_id, {})
+                self._periodic_registers[connector_id] = registers | since
+        elif request.reported:
+            self._report_reboot()
+
+    def _expected_boot(self) -> _BootRequest | None:
+        """Return the oldest request that a boot notification can answer."""
+        now = self.hass.loop.time()
+        self._boot_requests = [
+            request
+            for request in self._boot_requests
+            if request.deadline is None or now <= request.deadline
+        ]
+        waiting = [request for request in self._boot_requests if not request.reported]
+        if not any(request.deadline is not None for request in waiting):
             self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+        return waiting[0] if waiting else None
+
+    def _reset_protocol_generation_state(self) -> None:
+        """Forget boot requests that were sent on the previous connection."""
+        rebooted = [request for request in self._boot_requests if request.reported]
+        self._boot_requests.clear()
+        self.triggered_boot_notification = False
+        if rebooted:
+            # The answer that would have explained the report is lost.
+            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -974,6 +1047,9 @@ class ChargePoint(cp):
         if trig is None:
             _LOGGER.warning("Unsupported TriggerMessage: %s", requested_message)
             return False
+
+        if trig == MessageTrigger.boot_notification:
+            return await self.trigger_boot_notification()
 
         req = call.TriggerMessage(requested_message=trig)
         resp = await self.call(req)
@@ -2281,8 +2357,21 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
-        self._periodic_registers.clear()
+        request = self._expected_boot()
+        if request is not None:
+            self.triggered_boot_notification = True
+        if request is not None and request.deadline is not None:
+            self._boot_requests.remove(request)
+        elif request is not None:
+            # It was a reboot unless the charger accepts the request.
+            request.reported = True
+            request.registers, self._periodic_registers = self._periodic_registers, {}
+        else:
+            self._periodic_registers.clear()
+            for pending in self._boot_requests:
+                pending.registers = {}
         self._register_boot_notification()
+        self._expected_boot()
         return resp
 
     @on(Action.status_notification)

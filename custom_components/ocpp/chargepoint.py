@@ -1286,9 +1286,13 @@ class ChargePoint(cp):
         # generation to non-polling entities even on an existing connection.
         self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
-            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
-            if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+            self._report_reboot()
+
+    def _report_reboot(self):
+        """Tell the user about a reboot, and complete the setup if needed."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True
