@@ -2237,21 +2237,24 @@ class ChargePoint(cp):
                 and isinstance(id_token.get("id_token"), str)
                 and bool(id_token["id_token"])
             )
+            # A start button or key switch reports an empty NoAuthorization
+            # token (C02.FR.01), and it must be accepted (C02.FR.02): any other
+            # status can make the station stop charging. There is no tag to
+            # display.
+            tokenless = (
+                isinstance(id_token, dict)
+                and id_token.get("type") == "NoAuthorization"
+                and id_token.get("id_token") == ""
+            )
             response.id_token_info = {
                 "status": AuthorizationStatusEnumType.accepted
-                if valid
+                if valid or tokenless
                 else AuthorizationStatusEnumType.invalid
             }
-            if not valid:
-                # A tokenless NoAuthorization report still carries session
-                # evidence. Do not authorize or display the empty credential.
-                if not (
-                    isinstance(id_token, dict)
-                    and id_token.get("type") == "NoAuthorization"
-                    and id_token.get("id_token") == ""
-                ):
-                    return response
+            if tokenless:
                 id_token = None
+            elif not valid:
+                return response
         from_pending = bool(kwargs.pop("_from_pending_transaction_event", False))
         # Replaying a buffered message must not refresh its receipt time.
         received_at = (

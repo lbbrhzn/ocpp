@@ -760,14 +760,34 @@ async def test_offline_end_only_evse(hass, count):
     assert bool(cp.session_transaction_id(1)) == (count == 2)
 
 
-async def test_empty_token(hass):
-    """NoAuthorization may use an empty token."""
+@pytest.mark.parametrize("offline", [False, True])
+async def test_empty_token(hass, offline):
+    """Accept a start button's empty token, live or buffered (C02.FR.02)."""
     cp = _station(hass, 1)
-    reply = _event(
-        cp, "A", 0, 1, "Started", id_token={"type": "NoAuthorization", "id_token": ""}
-    )
-    assert reply.id_token_info == {"status": "Invalid"}
+    token = {"type": "NoAuthorization", "id_token": ""}
+    reply = _event(cp, "A", 0, 1, "Started", id_token=token, offline=offline)
+    assert reply.id_token_info == {"status": "Accepted"}
+    reply = _event(cp, "A", 1, 2, id_token=token)
+    assert reply.id_token_info == {"status": "Accepted"}
     assert cp.session_transaction_id(1) == "A"
+    assert not cp._metrics[(1, "Id.Tag")].value
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        {"type": "Central", "id_token": ""},
+        {"type": "NoAuthorization"},
+        {"type": "NoAuthorization", "id_token": None},
+        {"id_token": ""},
+    ],
+)
+async def test_malformed_token(hass, token):
+    """Only a well-formed tokenless report is accepted without a credential."""
+    cp = _station(hass, 1)
+    reply = _event(cp, "A", 0, 1, "Started", id_token=token)
+    assert reply.id_token_info == {"status": "Invalid"}
+    assert not cp.session_transaction_id(1)
 
 
 def _pending_station(hass, monkeypatch):
