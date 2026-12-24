@@ -2,10 +2,13 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal, InvalidOperation
 import hashlib
 import logging
 import math
+import re
 
 import time
 
@@ -158,6 +161,15 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     return supports_amps, supports_watts
 
 
+@dataclass(frozen=True)
+class _Register:
+    """Latest timestamp and accepted periodic total for one connector and meter location."""
+
+    transaction_id: int
+    stamp: tuple[datetime, str]
+    kwh: Decimal
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -183,6 +195,7 @@ class ChargePoint(cp):
         )
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
+        self._periodic_registers: dict[int, dict[str, _Register]] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -360,6 +373,7 @@ class ChargePoint(cp):
     def _reset_energy_mode(self, connector_id: int) -> None:
         """Forget only the mode inferred from this connector's previous baseline."""
         self._session_energy_sources.discard(connector_id)
+        self._periodic_registers.pop(connector_id, None)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
@@ -480,6 +494,7 @@ class ChargePoint(cp):
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
+        self._periodic_registers.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
             # One for a later transaction is kept: HA can be a session behind,
@@ -1900,6 +1915,103 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
+    @staticmethod
+    def _register_time(timestamp):
+        """Compare instants across offsets, retaining digits beyond microseconds."""
+        if not isinstance(timestamp, str):
+            return None
+        match = re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.]([0-9]+))?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])",
+            timestamp,
+        )
+        if not match:
+            return None
+        try:
+            stamp = datetime.fromisoformat(timestamp.upper())
+        except ValueError:
+            return None
+        return stamp, (match[1] or "")[6:].rstrip("0")
+
+    def _periodic_kwh(self, value, sample):
+        """Keep exact register order only for totals the sensor can represent."""
+        # The generic parser falls back to zero for malformed input. Limit
+        # wire values to decimal notation understood by both float and Decimal.
+        # Without schema validation, a charger can also send a JSON number.
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            value = str(value)
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+            value.strip(" \t\r\n"),
+        ):
+            return None
+        measured = self.get_energy_kwh(sample)
+        if not math.isfinite(measured * 1000):
+            return None
+        try:
+            kwh = Decimal(value)
+            if not kwh.is_finite() or kwh < 0 or (kwh and measured == 0):
+                return None
+            if sample.unit != "kWh" and kwh:
+                sign, digits, exponent = kwh.as_tuple()
+                kwh = Decimal((sign, digits, int(exponent) - 3))
+            return kwh
+        except InvalidOperation:
+            return None
+
+    def _select_register(
+        self, connector_id, registers, transaction_id, bucket, readings, stamp
+    ) -> None:
+        """Filter unusable or delayed periodic totals from a live session."""
+        # Selecting a different energy sample after removing the winner could
+        # promote a phase or a clock sample. Leave mixed groups unchanged.
+        indices = [
+            i
+            for i, reading in enumerate(readings)
+            if reading.measurand in (None, DEFAULT_MEASURAND)
+        ]
+        if len(indices) != 1:
+            return
+        index = indices[0]
+        sample = readings[index]
+        raw = bucket[om.sampled_value.name][index]
+        location = raw.get(om.location, "Outlet")
+        if (
+            sample.phase is not None
+            or sample.context not in (None, ReadingContext.sample_periodic.value)
+            or location not in ("Outlet", "Inlet", "Body", "Cable", "EV")
+            or raw.get("format", "Raw") != "Raw"
+        ):
+            return
+
+        def ignore(reason):
+            _LOGGER.debug(
+                "%s[%s]: Ignoring Energy.Active.Import.Register total %r %s at %s: %s",
+                self.id,
+                connector_id,
+                raw.get(om.value),
+                sample.unit,
+                bucket.get("timestamp"),
+                reason,
+            )
+            readings.pop(index)
+
+        kwh = self._periodic_kwh(raw.get(om.value), sample)
+        if kwh is None:
+            ignore("not a usable total")
+            return
+        if stamp is None or sample.unit not in (None, "Wh", "kWh"):
+            return
+        previous = registers.get(location)
+        if previous is not None and previous.transaction_id == transaction_id:
+            if stamp < previous.stamp:
+                if kwh <= previous.kwh:
+                    ignore("older than the latest total and not higher")
+                    return
+                # Accept the advance without reopening the replay window.
+                stamp = previous.stamp
+        registers[location] = _Register(transaction_id, stamp, kwh)
+
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
@@ -2090,6 +2202,8 @@ class ChargePoint(cp):
             )
 
         meter_values: list[list[MeasurandValue]] = []
+        # Stage ordering changes until the whole batch has been processed.
+        registers = self._periodic_registers.get(connector_id, {}).copy()
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
@@ -2107,6 +2221,16 @@ class ChargePoint(cp):
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
                 )
+            if transaction_matches and not tx_ended:
+                stamp = self._register_time(bucket.get("timestamp"))
+                self._select_register(
+                    connector_id,
+                    registers,
+                    transaction_id,
+                    bucket,
+                    measurands,
+                    stamp,
+                )
             meter_values.append(measurands)
 
         # Values tagged with any transaction id, or sent while one runs on
@@ -2121,6 +2245,9 @@ class ChargePoint(cp):
         self.process_measurands(
             meter_values, transaction_matches, connector_id, in_session=in_session
         )
+
+        if registers and transaction_matches and not tx_ended:
+            self._periodic_registers[connector_id] = registers
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
@@ -2164,6 +2291,7 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
+        self._periodic_registers.clear()
         self._register_boot_notification()
         return resp
 
