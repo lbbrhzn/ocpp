@@ -479,6 +479,13 @@ class ChargePoint(cp):
         if by_metric:
             return None
         live = self._live_connectors()
+        # A status can end a session before its own stop arrives. That stop
+        # must not end the session of another connector.
+        ended = [
+            c for c, t in self._ended_tx.items() if t and t == tx and c not in live
+        ]
+        if live and len(ended) == 1:
+            return ended[0]
         if len(live) == 1:
             _LOGGER.info(
                 "%s: StopTransaction for unrecorded id=%s applied to connector %s, "
@@ -499,7 +506,9 @@ class ChargePoint(cp):
             # its final energy counts from that session's own start. A late one
             # for an earlier session leaves the running one's start alone.
             self._restore_meter_start(connector_id, transaction_id)
-        self._report_transaction_end(connector_id, transaction_id)
+        if not transaction_id or self._ended_tx.get(connector_id) != transaction_id:
+            # A status can have ended, and reported, this session already.
+            self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0

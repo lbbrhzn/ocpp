@@ -1,5 +1,7 @@
 """Ordering of scalar periodic import energy for active OCPP 1.6 sessions."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from custom_components.ocpp.enums import HAChargerSession as Session
@@ -549,3 +551,44 @@ async def test_clock_change_history_is_scoped(hass):
     cp.on_meter_values(1, [_reading(1, 13)], transaction_id=new)
     assert cp._metrics[(1, Session.session_energy)].value == 3
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    "report", [None, _reading(40, 102), _reading(52, 106)], ids=["none", "old", "new"]
+)
+async def test_stop_after_finishing_does_not_end_another_session(hass, report):
+    """A stop belongs to the connector that a status has already settled."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    ends = []
+    cp.session_controller = SimpleNamespace(
+        on_transaction_end=lambda *ended: ends.append(ended)
+    )
+    cp.on_meter_values(1, [_reading(50, 105)], transaction_id=tx)
+    cp.on_stop_transaction(150000, "2026-12-19T17:04:51Z", 4242)
+    if report:
+        cp.on_meter_values(1, [report], transaction_id=tx)
+    cp.on_meter_values(2, [_reading(53, 201)], transaction_id=other)
+    cp.on_status_notification(1, "NoError", "Finishing")
+    cp.on_stop_transaction(106000, "2026-12-19T17:04:55Z", tx, reason="Local")
+    assert (cp._active_tx[1], cp._active_tx[2]) == (0, other)
+    assert ends == [(1, tx)]
+    assert cp._metrics[(1, "Stop.Reason")].value == "Local"
+    assert cp._metrics[(2, "Stop.Reason")].value != "Local"
+    assert cp._metrics[(1, Session.session_energy)].value == 6
+    assert cp._metrics[(2, Session.session_energy)].value == 1
+
+
+async def test_late_stop_does_not_end_a_newer_session(hass):
+    """An adopted session on the same connector is not the one that ended."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "a", 100000).transaction_id
+    other = cp.on_start_transaction(2, "b", 200000).transaction_id
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:01Z", tx)
+    newer = other + 1
+    cp.on_meter_values(1, [_reading(10, 102)], transaction_id=newer)
+    cp.on_stop_transaction(101000, "2026-12-19T17:04:01Z", tx)
+    assert (cp._active_tx[1], cp._active_tx[2]) == (newer, other)
