@@ -48,3 +48,18 @@ async def test_restored_zero_register_does_not_change_peer(hass):
     cp.on_meter_values(1, [_reading(5, 106)], transaction_id=nxt)
     assert cp._metrics[(1, Session.session_energy)].value == 1
     await hass.async_block_till_done()
+
+
+async def test_negative_total_does_not_outrank_a_valid_one(hass):
+    """A negative total is unusable, even in the preferred context."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "A", 100000).transaction_id
+    reading = _reading(1, -1)
+    reading["sampled_value"].append(
+        {"value": "102", "unit": "kWh", "context": "Sample.Clock"}
+    )
+    cp.on_meter_values(1, [reading], transaction_id=tx)
+    assert cp._metrics[(1, "Energy.Active.Import.Register")].value == 102
+    assert cp._metrics[(1, Session.session_energy)].value == 2
+    await hass.async_block_till_done()
