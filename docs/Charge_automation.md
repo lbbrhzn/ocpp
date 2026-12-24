@@ -187,6 +187,19 @@ transaction while waiting. A pause or a new meter reading alone does not
 invalidate the stop. With only a station-wide transaction ID and no connector
 evidence, a stop requires a single-connector station.
 
+### Commands after an OCPP 1.6 reconnect
+
+A charger that restarts reconnects first and sends its BootNotification a few
+seconds later. Some chargers may drop the connection if they receive a command
+in between. After a reconnect, the integration therefore holds commands until
+it has answered the BootNotification, or for at most 10 seconds if none
+arrives. Remote stops are not held.
+
+If the connection drops again while a command waits, the action fails and the
+command is not sent. A composite schedule read has a one-second timeout, so it
+can time out during this wait. A Session Current Limit set during the wait
+fails if the charger restarted, and has to be set again.
+
 ### Read the composite schedule
 
 Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits

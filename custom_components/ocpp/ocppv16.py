@@ -1472,14 +1472,17 @@ class ChargePoint(cp):
         """Apply an optional ID tag and TxProfile to this request only."""
 
         self._check_start_tag(id_tag)
-        # Resolving the optional profile may already await a charger reply.
-        connection = self._connection
-        reconnect = self._reconnect_token
-        generation = self.charger_generation
         # MeterValues can restore a transaction without a StartTransaction.
         # The token also catches a session that starts and ends while queued.
         session = self._session_tokens.get(connector_id)
         transaction = self.session_transaction_id(connector_id)
+        # The boot this waits for starts a new generation, so read that after.
+        if self._waiting_for_boot_reply():
+            await self._wait_for_boot_reply()
+        # Resolving the optional profile may already await a charger reply.
+        connection = self._connection
+        reconnect = self._reconnect_token
+        generation = self.charger_generation
 
         def check() -> None:
             self._check_start_tag(id_tag)

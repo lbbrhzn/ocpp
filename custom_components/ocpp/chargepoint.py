@@ -3,9 +3,12 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import Mapping, MutableMapping
+from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
+import json
 import logging
 from math import sqrt
 import secrets
@@ -89,6 +92,12 @@ _LOGGER: logging.Logger = logging.getLogger(__package__)
 # never send a boot notification. Module-level so tests can shrink it
 # without monkeypatching asyncio.sleep globally.
 MONITOR_BACKSTOP_DELAY = 10
+# Seconds a command may wait after a reconnect for the boot reply (#2319).
+# Counted from the reconnect, so a charger that only reconnected, or boots
+# late, delays commands by at most this long.
+BOOT_REPLY_WAIT = 10
+# The message id of the BootNotification the receive task is answering.
+_BOOT_REPLY_ID: ContextVar[str | None] = ContextVar("_boot_reply_id", default=None)
 _DEFAULT_LINE_VOLTAGE = 230.0
 _DEFAULT_PHASES = 1
 _PHASE_KEY_GROUPS = (
@@ -277,6 +286,18 @@ class _DeferSchedule(Exception):
     """Release the call lock before waiting for a pending control command."""
 
 
+@dataclass
+class _BootWait:
+    """A replacement connection that has not yet sent its boot reply."""
+
+    connection: object
+    token: object
+    deadline: float
+    ready: asyncio.Event
+    # The session on this connection has ended, also after the boot reply.
+    ended: bool = False
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -338,6 +359,9 @@ class ChargePoint(cp):
         self._controls_done = asyncio.Event()
         self._controls_done.set()
         self._schedule_connections = {}
+        # The wait each held-back command was released from, until it is sent.
+        self._held_commands: dict[asyncio.Task | None, _BootWait] = {}
+        self._boot_wait: _BootWait | None = None
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
         self._session_energy_sources: set[int] = set()
@@ -630,6 +654,65 @@ class ChargePoint(cp):
         pass
 
     async def call(self, payload, *args, **kwargs):
+        """Hold OCPP 1.6 commands after a reconnect until the boot reply."""
+        if isinstance(payload, callv16.RemoteStopTransaction):
+            return await self._call_now(payload, *args, **kwargs)
+        wait = self._boot_wait
+        if wait is not None and wait.ended and wait.connection is self._connection:
+            # The session ended, but its socket may not have closed yet.
+            self._check_held_command(wait)
+        if not self._waiting_for_boot_reply():
+            return await self._call_now(payload, *args, **kwargs)
+        task = asyncio.current_task()
+        self._held_commands[task] = await self._wait_for_boot_reply()
+        try:
+            return await self._call_now(payload, *args, **kwargs)
+        finally:
+            del self._held_commands[task]
+
+    def _waiting_for_boot_reply(self) -> bool:
+        """Return whether the current connection still waits for its boot."""
+        wait = self._boot_wait
+        return (
+            wait is not None
+            and not wait.ready.is_set()
+            and wait.connection is self._connection
+            and asyncio.get_running_loop().time() < wait.deadline
+        )
+
+    async def _wait_for_boot_reply(self) -> _BootWait:
+        """Wait for the boot reply or the bound, on the connection of now.
+
+        Raise if that connection was replaced, lost or stopped meanwhile: a
+        command is never sent on another connection than it was made for.
+        """
+        wait = self._boot_wait
+        with suppress(TimeoutError):
+            async with asyncio.timeout_at(wait.deadline):
+                await wait.ready.wait()
+        self._check_held_command(wait)
+        return wait
+
+    def _check_held_command(self, wait: _BootWait) -> None:
+        """Raise unless the command's session is still the live, open one."""
+        if (
+            wait.ended
+            or self._connection is not wait.connection
+            or self._reconnect_token is not wait.token
+            or getattr(wait.connection, "state", None) is not State.OPEN
+        ):
+            raise HomeAssistantError(
+                f"Connection to {self.id} changed before the command was sent"
+            )
+
+    def _release_boot_wait(self, connection, *, ended: bool = False) -> None:
+        """Send the commands held for this connection, or fail them if it ended."""
+        wait = self._boot_wait
+        if wait is not None and wait.connection is connection:
+            wait.ended = wait.ended or ended
+            wait.ready.set()
+
+    async def _call_now(self, payload, *args, **kwargs):
         """Give stops and profile changes precedence over unsent schedule reads."""
         if isinstance(
             payload,
@@ -670,6 +753,33 @@ class ChargePoint(cp):
 
     async def _send(self, message):
         """Recheck under python-ocpp's call lock before sending any read bytes."""
+        held = self._held_commands.get(asyncio.current_task())
+        if held is not None:
+            self._check_held_command(held)
+        if (
+            message.startswith("[2,")
+            and self._waiting_for_boot_reply()
+            and json.loads(message)[2] != "RemoteStopTransaction"
+        ):
+            # Queued on an earlier connection; waiting here would block a stop.
+            raise HomeAssistantError(
+                f"Connection to {self.id} changed before the command was sent"
+            )
+        reply_to = _BOOT_REPLY_ID.get()
+        if (
+            reply_to is not None
+            and message.startswith("[3,")
+            and json.loads(message)[1] == reply_to
+        ):
+            # The reply to a BootNotification: held commands may follow it.
+            connection = self._connection
+            await self._send_checked(message)
+            self._release_boot_wait(connection)
+            return
+        await self._send_checked(message)
+
+    async def _send_checked(self, message):
+        """Send, after the schedule read's own connection check."""
         target = self._schedule_connections.get(asyncio.current_task())
         if target is not None:
             connection, token = target
@@ -979,6 +1089,14 @@ class ChargePoint(cp):
                 break
 
     async def _handle_call(self, msg):
+        boot = getattr(msg, "action", None) == "BootNotification"
+        answering = _BOOT_REPLY_ID.set(msg.unique_id if boot else None)
+        try:
+            await self._handle_call_now(msg)
+        finally:
+            _BOOT_REPLY_ID.reset(answering)
+
+    async def _handle_call_now(self, msg):
         try:
             await super()._handle_call(msg)
         except NotImplementedError as e:
@@ -1117,6 +1235,8 @@ class ChargePoint(cp):
 
     async def _stop_session(self, session):
         """Share teardown and finish it even if a waiter is repeatedly cancelled."""
+        # Held commands for this connection fail now instead of at the bound.
+        self._release_boot_wait(session.get("connection"), ended=True)
         if session is self._session:
             self.status = STATE_UNAVAILABLE
             # Entities don't poll, so they only learn this from an update.
@@ -1201,9 +1321,18 @@ class ChargePoint(cp):
                 return
             self._reset_protocol_generation_state()
             self.status = STATE_OK
+            # Before the update below: an automation reacting to it can send a
+            # command at once, which must wait on the new connection.
+            self._connection = connection
+            if self._ocpp_version == OcppVersion.V16:
+                self._boot_wait = _BootWait(
+                    connection,
+                    token,
+                    asyncio.get_running_loop().time() + BOOT_REPLY_WAIT,
+                    asyncio.Event(),
+                )
             # A reconnecting charger may stay silent for a long time.
             self.hass.async_create_task(self.update(self.settings.cpid))
-            self._connection = connection
             self._metrics[(0, cstat.reconnects)].value += 1
             installed = True
             # post connect remains handled by boot notification / monitor backstop
