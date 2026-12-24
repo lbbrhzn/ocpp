@@ -350,6 +350,8 @@ class ChargePoint(cp):
         self._session_energy_sources: set[int] = set()
         # Meter locations per connector that have reported a phase besides L1
         self._multiphase_registers: dict[int, set[str]] = {}
+        # Connectors whose phase readings without a total have been logged
+        self._partial_phases_logged: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -2011,6 +2013,22 @@ class ChargePoint(cp):
                 (sv.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
                 for sv in bucket
             ):
+                if any(phase_details.values()) and (
+                    register_cid not in self._partial_phases_logged
+                ):
+                    self._partial_phases_logged.add(register_cid)
+                    _LOGGER.warning(
+                        "%s[%s]: Energy.Active.Import.Register was reported for "
+                        "phases %s without a total or a complete set of phases. "
+                        "Such readings do not update the energy total.",
+                        self.id,
+                        register_cid,
+                        ", ".join(
+                            sorted(
+                                {p for group in phase_details.values() for p in group}
+                            )
+                        ),
+                    )
                 # Only phase detail: show it if it is from the meter on display.
                 register = self._metrics[(register_cid, DEFAULT_MEASURAND)]
                 shown = register.extra_attr.get(om.location) or "Outlet"

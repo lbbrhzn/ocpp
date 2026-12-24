@@ -52,6 +52,15 @@ async def test_partial_energy_keeps_total(hass, port, phases):
         assert register.extra_attr[phase] == 32
 
 
+async def test_partial_energy_is_logged_once(hass, caplog):
+    """A meter with two phases explains once why its total stands still."""
+    cp, _ = await _charger(hass)
+    for value in (32, 33):
+        _report(cp, [_sample(value, p) for p in ("L1", "L2")])
+    await hass.async_block_till_done()
+    assert caplog.text.count("was reported for phases L1, L2 without a total") == 1
+
+
 @pytest.mark.parametrize("phases", [PHASES, ("L1-N", "L2-N", "L3-N")])
 @pytest.mark.parametrize(
     ("start", "reading", "expected", "energy"),
