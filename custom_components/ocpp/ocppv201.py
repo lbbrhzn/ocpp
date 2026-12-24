@@ -1682,9 +1682,19 @@ class ChargePoint(cp):
             )
         ):
             energy_measurand = MeasurandEnumType.energy_active_import_register.value
+            # A phase that is not in use does not mean that the total was zero.
+            has_energy = any(
+                item.measurand == energy_measurand and item.value
+                for meter_value in converted_values
+                for item in meter_value
+            )
             for meter_value in converted_values:
                 for measurand_item in meter_value:
-                    if measurand_item.measurand == energy_measurand:
+                    if measurand_item.measurand == energy_measurand and (
+                        measurand_item.value
+                        or not measurand_item.phase
+                        or not has_energy
+                    ):
                         energy_value = cp.get_energy_kwh(measurand_item)
                         energy_unit = HA_ENERGY_UNIT if measurand_item.unit else None
                         self._metrics[

@@ -458,3 +458,60 @@ async def test_excluded_total_does_not_hide_phase_sum(hass, reverse):
     _report(cp, samples[::-1] if reverse else samples)
     await hass.async_block_till_done()
     assert register.value == 105
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        [_sample(0)],
+        [_sample(0, p) for p in PHASES],
+        [_sample(200, context="Sample.Clock", location=["invalid"])],
+    ],
+    ids=["zero", "zero_phases", "malformed"],
+)
+async def test_unusable_total_does_not_replace_phase_sum(hass, unusable, reverse):
+    """Nothing but a usable total can outrank a sum in another context."""
+    cp, register = await _charger(hass)
+    samples = [*unusable, *(_sample(35, p, context="Sample.Clock") for p in PHASES)]
+    _report(cp, samples[::-1] if reverse else samples)
+    await hass.async_block_till_done()
+    assert register.value == 105
+
+
+async def test_unknown_locations_are_not_collected_forever(hass):
+    """Without schema validation, a charger can send any location."""
+    cp, _ = await _charger(hass)
+    for number in range(50):
+        _report(cp, [_sample(1, "L2", location=f"Meter {number}")])
+    await hass.async_block_till_done()
+    assert len(cp._multiphase_registers[1]) < 20
+
+
+def _report_v201(cp, event, values):
+    samples = [
+        {"value": v, "phase": p, "unit_of_measure": {"unit": "kWh"}}
+        for p, v in values.items()
+    ]
+    cp._set_meter_values(event, [{"sampled_value": samples}], 1, 1)
+
+
+async def test_v201_session_energy_by_phase_keeps_total(hass):
+    """A sum of session energy cannot replace the lifetime total."""
+    cp = _mk_cp201(hass)
+    register = cp._metrics[(1, REGISTER)]
+    register.value, register.unit = 101, "kWh"
+    _report_v201(cp, "Started", {None: 0})
+    _report_v201(cp, "Updated", dict.fromkeys(PHASES, 1))
+    assert register.value == 101
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("start", [(0, 50, 51), (50, 51, 0)])
+async def test_v201_unused_phase_is_not_a_session_start(hass, start):
+    """A phase without energy does not mean that the charger started at zero."""
+    cp = _mk_cp201(hass)
+    _report_v201(cp, "Started", dict(zip(PHASES, start, strict=True)))
+    _report_v201(cp, "Updated", dict(zip(PHASES, (50, 53, 0), strict=True)))
+    assert cp._metrics[(1, REGISTER)].value == 103
+    await hass.async_block_till_done()

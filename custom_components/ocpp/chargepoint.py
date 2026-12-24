@@ -1842,7 +1842,8 @@ class ChargePoint(cp):
                 continue
             kwh = self.get_energy_kwh(item)
             valid = isfinite(kwh) and kwh >= 0
-            if valid and item.phase not in _FIRST_PHASES:
+            if valid and item.phase not in _FIRST_PHASES and len(multiphase) < 10:
+                # OCPP has fewer locations, but other names can get through.
                 multiphase.add(location)
             if context == ReadingContext.transaction_begin.value:
                 continue
@@ -1897,6 +1898,10 @@ class ChargePoint(cp):
             for item in derived
             if (item.location or "Outlet") == "Outlet" and is_total(item, exclude)
         }
+        if any(is_total(item, exclude) for item in derived):
+            # Totals that are zero, excluded or malformed must not outrank a sum.
+            readings = [item for item in readings if not is_register(item)]
+            derived = [item for item in derived if item.value > 0]
         readings += [
             item
             for item in derived
@@ -2099,7 +2104,9 @@ class ChargePoint(cp):
                     # energy with a session-only value. For all other cases (non-EAIR readings or non-transaction readings),
                     # it is safe to write the metric normally.
                     skip_eair = (
-                        is_eair and source in self._session_energy_sources and in_tx
+                        is_eair
+                        and source in self._session_energy_sources
+                        and is_transaction
                     )
 
                     if not skip_eair:
