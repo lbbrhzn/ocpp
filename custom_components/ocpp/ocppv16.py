@@ -477,6 +477,13 @@ class ChargePoint(cp):
         if by_metric:
             return None
         live = self._live_connectors()
+        # A status can end a session before its own stop arrives. That stop
+        # must not end the session of another connector.
+        ended = [
+            c for c, t in self._ended_tx.items() if t and t == tx and c not in live
+        ]
+        if live and len(ended) == 1:
+            return ended[0]
         if len(live) == 1:
             _LOGGER.info(
                 "%s: StopTransaction for unrecorded id=%s applied to connector %s, "
