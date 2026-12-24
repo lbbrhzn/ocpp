@@ -328,6 +328,8 @@ class ChargePoint(cp):
         self.triggered_boot_notification = False
         self.received_boot_notification = False
         self.post_connect_success = False
+        # The latest setup's task, with the connection that it started on
+        self._setup: tuple[object, asyncio.Task | None] | None = None
         # Set once every sensor requested by a targeted refresh has
         # resolved; bounds the full-update fallback to the startup window.
         self._targeted_refresh_ready = False
@@ -409,6 +411,7 @@ class ChargePoint(cp):
             _LOGGER.debug("'%s' starting post connection setup", self.id)
             # What this setup started on, so a late result can be told apart
             connection = self._connection
+            self._setup = (connection, asyncio.current_task())
             self.status = STATE_OK
             await self.fetch_supported_features()
             self.num_connectors = await self.get_number_of_connectors()
@@ -1293,6 +1296,16 @@ class ChargePoint(cp):
         self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
         if not self.post_connect_success:
             self.hass.async_create_task(self.post_connect())
+
+    def _complete_setup(self):
+        """Run an incomplete setup again, unless one is running already."""
+        if self.post_connect_success:
+            return
+        if self._setup is not None:
+            connection, task = self._setup
+            if connection is self._connection and task and not task.done():
+                return
+        self.hass.async_create_task(self.post_connect())
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True

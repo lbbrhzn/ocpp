@@ -194,6 +194,82 @@ async def test_rejected_request_does_not_skip_setup(charger):
     charger.cp.post_connect.assert_awaited_once()
 
 
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("report_first", [False, True])
+async def test_requested_boot_completes_the_setup(charger, custom, report_first):
+    """A requested boot is not a reboot, but an unfinished setup is run again."""
+    cp = charger.cp
+    cp.post_connect_success = False
+    task = await charger.request(custom)
+    if report_first:
+        _boot(cp)
+        cp.post_connect.assert_not_called()
+    charger.answer("Accepted")
+    assert await task
+    if not report_first:
+        cp.post_connect.assert_not_called()
+        _boot(cp)
+    await charger.hass.async_block_till_done()
+    cp.post_connect.assert_awaited_once()
+    cp.notify_ha.assert_not_awaited()
+
+
+@pytest.mark.parametrize("report_first", [False, True])
+async def test_requested_boot_does_not_start_a_second_setup(charger, report_first):
+    """A setup that is still running is left to finish, and can run again later."""
+    cp = charger.cp
+    del cp.post_connect
+    cp.post_connect_success = False
+    finish = asyncio.Event()
+    started = 0
+
+    async def fetch():
+        nonlocal started
+        started += 1
+        await finish.wait()
+        raise TimeoutError
+
+    cp.fetch_supported_features = fetch
+
+    async def requested_boot():
+        task = await charger.request()
+        if report_first:
+            _boot(cp)
+        charger.answer("Accepted")
+        assert await task
+        if not report_first:
+            _boot(cp)
+        await asyncio.sleep(0)
+
+    await requested_boot()
+    assert started == 1
+    await requested_boot()
+    assert started == 1
+    finish.set()
+    await charger.hass.async_block_till_done()
+    await requested_boot()
+    assert started == 2
+    await charger.hass.async_block_till_done()
+    cp.notify_ha.assert_not_awaited()
+
+
+async def test_setup_on_an_old_connection_does_not_block_a_new_one(charger):
+    """A setup is not cancelled when its connection is replaced."""
+    cp = charger.cp
+    cp.post_connect_success = False
+    old_setup = asyncio.create_task(asyncio.Event().wait())
+    cp._setup = (cp._connection, old_setup)
+    await _reconnect(cp)
+    charger.connect()
+    task = await charger.request()
+    charger.answer("Accepted")
+    assert await task
+    _boot(cp)
+    await charger.hass.async_block_till_done()
+    cp.post_connect.assert_awaited_once()
+    old_setup.cancel()
+
+
 async def test_report_after_the_wait_is_a_reboot(charger):
     """An accepted request does not excuse a reboot much later."""
     cp = charger.cp

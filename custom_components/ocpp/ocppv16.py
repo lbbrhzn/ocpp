@@ -980,6 +980,7 @@ class ChargePoint(cp):
             for connector_id, registers in request.registers.items():
                 since = self._periodic_registers.get(connector_id, {})
                 self._periodic_registers[connector_id] = registers | since
+            self._complete_setup()
         elif request.reported:
             self._report_reboot()
 
@@ -2392,6 +2393,8 @@ class ChargePoint(cp):
             for pending in self._boot_requests:
                 pending.registers = {}
         self._register_boot_notification()
+        if request is not None and request.deadline is not None:
+            self._complete_setup()
         self._expected_boot()
         return resp
 
