@@ -328,6 +328,10 @@ class ChargePoint(cp):
         self.triggered_boot_notification = False
         self.received_boot_notification = False
         self.post_connect_success = False
+        # The latest setup's task, with the connection that it started on
+        self._setup: tuple[object, asyncio.Task | None] | None = None
+        # The running setup that is followed by another one if it fails
+        self._retried_setup: asyncio.Task | None = None
         # Set once every sensor requested by a targeted refresh has
         # resolved; bounds the full-update fallback to the startup window.
         self._targeted_refresh_ready = False
@@ -409,6 +413,7 @@ class ChargePoint(cp):
             _LOGGER.debug("'%s' starting post connection setup", self.id)
             # What this setup started on, so a late result can be told apart
             connection = self._connection
+            self._setup = (connection, asyncio.current_task())
             self.status = STATE_OK
             await self.fetch_supported_features()
             self.num_connectors = await self.get_number_of_connectors()
@@ -919,8 +924,7 @@ class ChargePoint(cp):
         # Add backstop to start post connect for non-compliant chargers
         # after 10s to allow for when a boot notification has not been received
         await asyncio.sleep(MONITOR_BACKSTOP_DELAY)
-        if not self.post_connect_success:
-            self.hass.async_create_task(self.post_connect())
+        self._complete_setup()
 
         while connection.state is State.OPEN:
             try:
@@ -1286,9 +1290,35 @@ class ChargePoint(cp):
         # generation to non-polling entities even on an existing connection.
         self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
-            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
-            if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+            self._report_reboot()
+
+    def _report_reboot(self):
+        """Tell the user about a reboot, and complete the setup if needed."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
+
+    def _complete_setup(self):
+        """Run an incomplete setup again, after the one that is running, if any."""
+        if self.post_connect_success:
+            return
+        if self._setup is not None:
+            connection, task = self._setup
+            if connection is self._connection and task and not task.done():
+                if self._retried_setup is not task:
+                    self._retried_setup = task
+                    task.add_done_callback(self._setup_ended)
+                return
+        self.hass.async_create_task(self.post_connect())
+
+    def _setup_ended(self, task: asyncio.Task):
+        """Try again if the setup failed and its connection is still the live one."""
+        if (
+            not task.cancelled()
+            and self._setup == (self._connection, task)
+            and self._connection.state is State.OPEN
+        ):
+            self._complete_setup()
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True
@@ -1714,6 +1744,54 @@ class ChargePoint(cp):
         """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
         return connector_id if self._ocpp_version == OcppVersion.V16 else 0
 
+    @staticmethod
+    def _best_energy_index(bucket: list[MeasurandValue], *, exclude=None) -> int | None:
+        """Rank eligible import registers by context, then by energy in kWh."""
+        best_eair_idx = None
+        best_pr = -1
+        best_val = None
+        for j, sv in enumerate(bucket):
+            meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+            if meas != DEFAULT_MEASURAND:
+                continue
+            ctx = sv.context or ReadingContext.sample_periodic.value
+            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
+            if ctx == ReadingContext.transaction_begin.value:
+                continue
+            try:
+                kwh = float(
+                    ChargePoint.get_energy_kwh(
+                        MeasurandValue(
+                            meas,
+                            sv.value,
+                            sv.phase,
+                            sv.unit,
+                            ctx,
+                            sv.location,
+                        )
+                    )
+                )
+            except Exception:
+                continue
+            if kwh < 0.0 or kwh != kwh:
+                continue
+            if exclude is not None and exclude(sv, kwh, ctx):
+                continue
+            pr = 0
+            if ctx == ReadingContext.transaction_end.value:
+                pr = 3
+            elif ctx == ReadingContext.sample_periodic.value:
+                pr = 2
+            elif ctx == ReadingContext.sample_clock.value:
+                pr = 1
+            if (pr > best_pr) or (
+                pr == best_pr and (best_val is None or kwh > best_val)
+            ):
+                best_pr = pr
+                best_val = kwh
+                best_eair_idx = j
+        return best_eair_idx
+
     def process_measurands(
         self,
         meter_values: list[list[MeasurandValue]],
@@ -1751,35 +1829,7 @@ class ChargePoint(cp):
                 if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
                     eair_phases.add(v.phase)
 
-            # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
-            best_eair_idx = None
-            best_pr = -1
-            best_val = None
-            for j, sv in enumerate(bucket):
-                meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
-                if meas != DEFAULT_MEASURAND:
-                    continue
-                ctx = sv.context or ReadingContext.sample_periodic.value
-                # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
-                if ctx == ReadingContext.transaction_begin.value:
-                    continue
-                try:
-                    kwh = float(
-                        ChargePoint.get_energy_kwh(
-                            MeasurandValue(
-                                meas,
-                                sv.value,
-                                sv.phase,
-                                sv.unit,
-                                ctx,
-                                sv.location,
-                            )
-                        )
-                    )
-                except Exception:
-                    continue
-                if kwh < 0.0 or kwh != kwh:
-                    continue
+            def exclude(sv, kwh, ctx):
                 # A charger can send a sample that is not attributed to the
                 # running transaction: one tagged with an id that is no longer
                 # the connector's (two StartTransactions seconds apart), or one
@@ -1811,20 +1861,10 @@ class ChargePoint(cp):
                         connector_id,
                         kwh,
                     )
-                    continue
-                pr = 0
-                if ctx == ReadingContext.transaction_end.value:
-                    pr = 3
-                elif ctx == ReadingContext.sample_periodic.value:
-                    pr = 2
-                elif ctx == ReadingContext.sample_clock.value:
-                    pr = 1
-                if (pr > best_pr) or (
-                    pr == best_pr and (best_val is None or kwh > best_val)
-                ):
-                    best_pr = pr
-                    best_val = kwh
-                    best_eair_idx = j
+                    return True
+                return False
+
+            best_eair_idx = self._best_energy_index(bucket, exclude=exclude)
 
             unprocessed: list[MeasurandValue] = []
 
