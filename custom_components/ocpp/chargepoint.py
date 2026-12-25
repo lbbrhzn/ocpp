@@ -1720,8 +1720,6 @@ class ChargePoint(cp):
         is_transaction: bool,
         connector_id: int = 0,
         in_session: bool | None = None,
-        *,
-        recovery_reference_kwh: float | None = None,
     ):
         """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent.
 
@@ -1892,30 +1890,22 @@ class ChargePoint(cp):
                         and source not in self._session_energy_sources
                     ):
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
-                        # Only use the recovery reference to detect relative
-                        # readings. A station sample may be ahead of queued data.
-                        # The successor still establishes its own baseline below.
-                        reference, reference_unit = ms_metric.value, ms_metric.unit
-                        if reference is None and recovery_reference_kwh is not None:
-                            reference, reference_unit = (
-                                recovery_reference_kwh,
-                                HA_ENERGY_UNIT,
-                            )
                         if (
-                            reference is not None
-                            and reference_unit == unit
-                            and value < reference - SESSION_ENERGY_DETECT_TOLERANCE
+                            ms_metric.value is not None
+                            and ms_metric.unit == unit
+                            and value
+                            < ms_metric.value - SESSION_ENERGY_DETECT_TOLERANCE
                         ):
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
-                                "%s %s is below the reference %s %s. Treating the "
+                                "%s %s is below meter_start %s %s. Treating the "
                                 "reading as session energy for this connector.",
                                 csess.session_energy,
                                 target_cid,
                                 value,
                                 unit,
-                                reference,
-                                reference_unit,
+                                ms_metric.value,
+                                ms_metric.unit,
                             )
                             self._session_energy_sources.add(source)
 

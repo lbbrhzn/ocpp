@@ -202,7 +202,6 @@ class ChargePoint(cp):
         # or the persisted one restored for that same transaction. Only these
         # are stored; a fallback from HA or a sample may be another session's.
         self._confirmed_meter_start: dict[int, int] = {}
-        self._recovery_reference_kwh: float | None = None
         # Payloads of StopTransactions that could not be attributed yet, each
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
@@ -434,18 +433,6 @@ class ChargePoint(cp):
                 live.add(conn)
         return sorted(live)
 
-    def _matches_saved_stop(self, connector_id: int, tx: int) -> bool:
-        """Match a single saved transaction before connector discovery completes."""
-        saved = self._persisted_tx.get(connector_id)
-        return bool(
-            connector_id == 1
-            and self.num_connectors == self.settings.num_connectors == 1
-            and len(self._persisted_tx) == 1
-            and tx > 0
-            and saved
-            and saved[0] == tx
-        )
-
     def _resolve_stop_connector(self, transaction_id: int) -> int | None:
         """Find the connector a StopTransaction belongs to, or None if unsure.
 
@@ -479,6 +466,30 @@ class ChargePoint(cp):
             )
             return live[0]
         return None
+
+    def _persisted_stop_connector(self, transaction_id: int) -> int | None:
+        """Return connector 1 when a queued stop closes its sole stored session."""
+        tx = int(transaction_id or 0)
+        if (
+            tx <= 0
+            or self.settings.num_connectors != 1
+            or self.num_connectors != 1
+            or self._live_connectors()
+        ):
+            return None
+        if list(self._persisted_tx) != [1] or self._persisted_tx[1][0] != tx:
+            return None
+        for key in ((1, csess.transaction_id), (1, csess.meter_start)):
+            metric = self._metrics.get(key)
+            if metric is not None and metric.value is not None:
+                return None
+        try:
+            ha_tx = int(self.get_ha_metric(csess.transaction_id, 1))
+        except (TypeError, ValueError):
+            ha_tx = 0
+        if ha_tx > tx:
+            return None
+        return 1
 
     def _clear_transaction_state(
         self, connector_id: int, transaction_id: int, stop_reason=None
@@ -1929,14 +1940,6 @@ class ChargePoint(cp):
             # running session's id; adopting it would record that id on two
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
-        # Our allocated IDs increase. Once the saved session has ended,
-        # an older queued reading cannot be the first sighting of a new one.
-        ended = self._ended_tx.get(connector_id, 0)
-        saved_ended = self._matches_saved_stop(connector_id, ended)
-        if 0 < transaction_id < ended and (
-            saved_ended or self._matches_saved_stop(connector_id, transaction_id)
-        ):
-            return call_result.MeterValues()
         tx_has_id: bool = transaction_id not in (None, 0)
         tx_end_context = any(
             sampled_value.get(om.context) == ReadingContext.transaction_end.value
@@ -1958,7 +1961,7 @@ class ChargePoint(cp):
             # A later transaction is running: the persisted baseline is stale.
             self._persisted_meter_start.pop(connector_id, None)
 
-        if self._metrics[ms_key].value is None and not saved_ended:
+        if self._metrics[ms_key].value is None:
             value = self.get_ha_metric(csess.meter_start, connector_id)
             if value is None:
                 m = self._metrics.get((connector_id, DEFAULT_MEASURAND))
@@ -2062,12 +2065,6 @@ class ChargePoint(cp):
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
-            if saved_ended:
-                # The first energy sample of a successor establishes its own
-                # baseline, even if other telemetry arrives before it.
-                self._metrics[ms_key].value = None
-                self._metrics[(connector_id, csess.session_energy)].value = 0.0
-                self._reset_energy_mode(connector_id)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -2145,20 +2142,8 @@ class ChargePoint(cp):
         else:
             running = any(tx for tx in self._active_tx.values())
         in_session = transaction_matches or bool(transaction_id) or running
-        first_after_stop = (
-            saved_ended
-            and transaction_matches
-            and not tx_ended
-            and self._metrics[ms_key].value is None
-        )
         self.process_measurands(
-            meter_values,
-            transaction_matches,
-            connector_id,
-            in_session=in_session,
-            recovery_reference_kwh=(
-                self._recovery_reference_kwh if first_after_stop else None
-            ),
+            meter_values, transaction_matches, connector_id, in_session=in_session
         )
 
         # The closing values are the last thing a charger sends for a session and
@@ -2345,39 +2330,10 @@ class ChargePoint(cp):
         """Stop the current transaction (multi-connector)."""
 
         self._ensure_tx_store_loaded()
-        tx = int(transaction_id or 0)
-        if self._matches_saved_stop(1, tx):
-            # A queued stop can precede the first MeterValues after HA restarts.
-            # Use the store only for this exact stop, without making it live.
-            current = self._active_tx.get(1) or self._metric_transaction(1)
-            if not current and self._metrics[(1, csess.transaction_id)].value is None:
-                try:
-                    current = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
-                except (TypeError, ValueError):
-                    current = 0
-            # The store may lag HA. A retry must also never fall through to
-            # the only-live-connector fallback after a replacement start.
-            if current > tx or self._ended_tx.get(1, 0) >= tx:
-                return call_result.StopTransaction(
-                    id_tag_info={om.status: AuthorizationStatus.accepted.value}
-                )
-            # Either endpoint can be session-relative. Use the higher
-            # confirmed reading only for detection, never as the next start.
-            self._restore_meter_start(1, tx)
-            start = (
-                self._session_meter_start(1)
-                if self._confirmed_meter_start.get(1) == tx
-                else None
-            )
-            stop = (
-                meter_stop / 1000
-                if type(meter_stop) is int and 0 < meter_stop <= 2**63 - 1
-                else None
-            )
-            self._recovery_reference_kwh = max(start or 0, stop or 0) or None
-            conn = 1
-        else:
-            conn = self._resolve_stop_connector(tx)
+        conn = self._resolve_stop_connector(transaction_id)
+        from_store = conn is None
+        if from_store:
+            conn = self._persisted_stop_connector(transaction_id)
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
@@ -2425,7 +2381,10 @@ class ChargePoint(cp):
             conn, transaction_id, kwargs.get(om.reason.name, None)
         )
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
+        # A saved meter start of 0 marks a charger that reports session energy
+        # itself, while meterStop can still be its lifetime total.
+        if not (from_store and self._metrics[(conn, csess.meter_start)].value == 0):
+            self._apply_stop_energy(conn, meter_stop)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()

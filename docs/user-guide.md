@@ -24,12 +24,7 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
-### Sessions ending while Home Assistant is offline
-
-On a single-connector OCPP 1.6 charger, a queued `StopTransaction` can arrive
-before the first meter reading after a restart. Home Assistant can close the
-matching saved transaction immediately. It can calculate the final session
-energy from the stop reading if it saved the starting meter reading.
+On a single-connector OCPP 1.6 charger, a queued `StopTransaction` arriving first after a Home Assistant restart closes the saved session. Without a usable starting reading, the session closes without calculating session energy. If Home Assistant already shows a newer transaction, the queued stop is ignored.
 
 ## Removing a charge point
 
