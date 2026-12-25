@@ -507,7 +507,7 @@ async def test_process_measurands_defaults_and_session_energy_v2x(hass, monkeypa
 
 
 @pytest.mark.timeout(5)
-async def test_session_and_lifetime_eair_distinction(hass):
+async def test_session_and_lifetime_eair_distinction(hass, monkeypatch):
     """Ensure correct EAIR handling for session vs lifetime readings.
 
     When the charger reports session energy directly in EAIR:
@@ -518,6 +518,9 @@ async def test_session_and_lifetime_eair_distinction(hass):
     - both an in-transaction EAIR reading and a non-transaction EAIR reading write the lifetime EAIR metric.
     - a single-phase EAIR reading tagged with "L1" has its phase stripped to derive session energy correctly.
     """
+
+    # The fake hass below has no entity registry to look up a restored total in.
+    monkeypatch.setattr(BaseCP, "_restored_register_kwh", lambda *_: None)
 
     # ------ First scenario: charger reports session energy ------
     # Minimal CP instance not bound to a real socket.
