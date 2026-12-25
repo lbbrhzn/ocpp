@@ -276,6 +276,8 @@ async def test_monitor_does_not_start_a_second_setup(charger, monkeypatch, fails
     charger.hass.async_create_task(cp.post_connect())
     await cp.monitor_connection()
     assert started == 1
+    # Only the monitor's own loop needed a closed connection to end.
+    cp._connection.state = State.OPEN
     end.set()
     await charger.hass.async_block_till_done()
     assert started == (2 if fails else 1)
@@ -290,9 +292,45 @@ async def test_failed_setup_is_not_repeated_on_a_new_connection(charger):
     cp._setup = (cp._connection, old_setup)
     cp._complete_setup()
     await _reconnect(cp)
+    cp._connection.state = State.OPEN
     end.set()
+    await old_setup
+    await asyncio.sleep(0)
     await charger.hass.async_block_till_done()
     cp.post_connect.assert_not_called()
+
+
+async def test_failed_setup_is_not_repeated_after_the_connection_closed(charger):
+    """A setup that ends after a disconnect must not mark the charger available."""
+    cp = charger.cp
+    cp.post_connect_success = False
+    end = asyncio.Event()
+    old_setup = asyncio.create_task(end.wait())
+    cp._setup = (cp._connection, old_setup)
+    cp._complete_setup()
+    cp._connection.state = State.CLOSED
+    end.set()
+    await old_setup
+    await asyncio.sleep(0)
+    await charger.hass.async_block_till_done()
+    cp.post_connect.assert_not_called()
+
+
+async def test_two_requests_in_one_iteration_start_one_setup(charger):
+    """The first setup is recorded before the second caller looks for it."""
+    cp = charger.cp
+    del cp.post_connect
+    cp.post_connect_success = False
+    finish = asyncio.Event()
+    cp.fetch_supported_features = AsyncMock(side_effect=finish.wait)
+    cp.get_number_of_connectors = AsyncMock(side_effect=TimeoutError)
+    cp._complete_setup()
+    cp._complete_setup()
+    await asyncio.sleep(0)
+    cp.fetch_supported_features.assert_awaited_once()
+    cp.post_connect_success = True
+    finish.set()
+    await charger.hass.async_block_till_done()
 
 
 async def test_setup_on_an_old_connection_does_not_block_a_new_one(charger):

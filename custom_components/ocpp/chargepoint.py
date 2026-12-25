@@ -1312,8 +1312,12 @@ class ChargePoint(cp):
         self.hass.async_create_task(self.post_connect())
 
     def _setup_ended(self, task: asyncio.Task):
-        """Try again if the setup failed and no other one has replaced it."""
-        if not task.cancelled() and self._setup == (self._connection, task):
+        """Try again if the setup failed and its connection is still the live one."""
+        if (
+            not task.cancelled()
+            and self._setup == (self._connection, task)
+            and self._connection.state is State.OPEN
+        ):
             self._complete_setup()
 
     def _async_refresh_metric_entities(
