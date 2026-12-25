@@ -162,11 +162,13 @@ template:
         unit_of_measurement: V
         device_class: voltage
         state_class: measurement
+        availability: "{{ state_attr('sensor.<cpid>_voltage', 'L1-L2') is not none }}"
         state: "{{ state_attr('sensor.<cpid>_voltage', 'L1-L2') }}"
       - name: "<cpid> charging current"
         unit_of_measurement: A
         device_class: current
         state_class: measurement
+        availability: "{{ has_value('sensor.<cpid>_status_connector') }}"
         state: >-
           {{ state_attr('sensor.<cpid>_current_import', 'L1-L2') | float(0)
              if is_state('sensor.<cpid>_status_connector', 'Charging') else 0 }}
@@ -176,6 +178,8 @@ During a session the charger sends a new current sample every 60 s, including 0 
 so the attribute is at most a minute old. The current template shows 0 outside `Charging`, so it
 never shows the last sample as live current after a session ends. Gating on the `current_import`
 state does not work here, because the integration never sets that state for this charger.
+The `availability` lines make both sensors unavailable while the charger is disconnected. Without
+the one on the current sensor it would show 0 A, although the charger may still be charging.
 
 ### Control
 
