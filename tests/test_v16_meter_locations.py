@@ -90,6 +90,18 @@ async def test_rounded_outlet_phases_select_the_outlet_once_above_start(hass):
     await hass.async_block_till_done()
 
 
+async def test_outlet_session_sum_above_half_of_the_start(hass):
+    """The first outlet reading is session energy, so the next one is too."""
+    cp, register = await _charger(hass, total=None)
+    _report(cp, [_sample(10, location="Inlet")])
+    tx = cp.on_start_transaction(1, "A", 10000).transaction_id
+    for reading in (2, 4):
+        _report(cp, _phases(reading, location="Outlet"), tx=tx)
+        assert register.value == 10
+        assert cp._metrics[(1, Session.session_energy)].value == 3 * reading
+    await hass.async_block_till_done()
+
+
 async def test_unnamed_location_does_not_fix_the_meter(hass):
     """A charger that names the location only sometimes keeps updating."""
     cp, register = await _charger(hass)
