@@ -146,6 +146,14 @@ async def test_convert_start(station, units, data, expected):
         ({"Current.Import": {"L1": 16, "L2": 0, "L3": 0}}, 10),
         ({"Current.Offered": {"L1": 0, "L2": 0, "L3": 0}}, 10),
         ({"Voltage": {"L1-N": 230, "L2-N": 230, "L3-N": 230}}, 10),
+        # Current on three phases outweighs voltage reported on one.
+        (
+            {
+                "Voltage": {"L1": 230, "L2": 0, "L3": 0},
+                "Current.Import": {"L1": 16, "L2": 16, "L3": 16},
+            },
+            10,
+        ),
         # Evidence of a one-phase supply keeps the full current.
         ({"Current.Import": {"L1": 0}}, 30),
         ({"Voltage": {"L1-N": 230, "L2-N": 0, "L3-N": 0}}, 30),
