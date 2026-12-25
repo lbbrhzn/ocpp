@@ -1500,57 +1500,33 @@ class ChargePoint(cp):
             # three-phase power-only charger sent a one-phase limit may refuse
             # to charge (#2224), so the configured wiring wins.
             return 3
-        return (
-            max(
-                self._reported_phases(conn_id, Measurand.voltage.value, 50.0),
-                self._reported_phases(conn_id, Measurand.current_import.value, 0.1),
-                self._reported_phases(conn_id, Measurand.current_offered.value, 0.1),
-            )
-            or _DEFAULT_PHASES
+        measurands = (
+            Measurand.voltage.value,
+            Measurand.current_import.value,
+            Measurand.current_offered.value,
         )
-
-    def _start_phase_count(self, conn_id: int) -> int:
-        """Count the phases a car that is about to start could draw on.
-
-        Before a start, current shows no more than what the previous car used,
-        so an idle phase that is reported still counts unless phase voltages
-        settle it. Without any reading by phase the answer is three: one phase
-        would let a three-phase car draw three times the requested power.
-        """
-        if self._reported_phases(conn_id, Measurand.voltage.value, 50.0):
-            return self._phase_count(conn_id)
-        if self.settings.three_phase_supply:
-            return 3
-        return (
-            max(
-                self._reported_phases(conn_id, Measurand.current_import.value, 0.0),
-                self._reported_phases(conn_id, Measurand.current_offered.value, 0.0),
-            )
-            or 3
-        )
-
-    def _reported_phases(self, conn_id: int, measurand: str, threshold: float) -> int:
-        """Count the phases whose latest reading reaches the threshold."""
-        metric = self._lookup_metric(measurand, conn_id)
-        if metric is None:
-            return 0
-        phase_values = {
-            str(key): value for key, value in (metric.extra_attr or {}).items()
-        }
         best = 0
-        for group in _PHASE_KEY_GROUPS:
-            count = 0
-            for phase in group:
-                if phase not in phase_values:
-                    continue
-                try:
-                    value = abs(float(phase_values[phase]))
-                except (TypeError, ValueError):
-                    continue
-                if value >= threshold:
-                    count += 1
-            best = max(best, count)
-        return best
+        for measurand in measurands:
+            metric = self._lookup_metric(measurand, conn_id)
+            if metric is None:
+                continue
+            phase_values = {
+                str(key): value for key, value in (metric.extra_attr or {}).items()
+            }
+            threshold = 50.0 if measurand == Measurand.voltage.value else 0.1
+            for group in _PHASE_KEY_GROUPS:
+                count = 0
+                for phase in group:
+                    if phase not in phase_values:
+                        continue
+                    try:
+                        value = abs(float(phase_values[phase]))
+                    except (TypeError, ValueError):
+                        continue
+                    if value >= threshold:
+                        count += 1
+                best = max(best, count)
+        return best or _DEFAULT_PHASES
 
     def _amps_to_watts(self, amps: float, conn_id: int) -> float:
         """Convert current to power with the shared electrical assumptions."""
@@ -1558,13 +1534,9 @@ class ChargePoint(cp):
             round(amps * self._line_voltage(conn_id) * self._phase_count(conn_id))
         )
 
-    def _watts_to_amps(
-        self, watts: float, conn_id: int, phases: int | None = None
-    ) -> float:
+    def _watts_to_amps(self, watts: float, conn_id: int) -> float:
         """Convert power to current with the shared electrical assumptions."""
-        if phases is None:
-            phases = self._phase_count(conn_id)
-        denominator = self._line_voltage(conn_id) * phases
+        denominator = self._line_voltage(conn_id) * self._phase_count(conn_id)
         if denominator <= 0:
             return float(DEFAULT_MAX_CURRENT)
         return round(watts / denominator, 1)

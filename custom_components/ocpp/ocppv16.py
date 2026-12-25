@@ -1082,7 +1082,6 @@ class ChargePoint(cp):
         limit_amps: int | float | None,
         limit_watts: int | float | None,
         conn_id: int,
-        starting: bool = False,
     ) -> tuple[str, float, int]:
         """Resolve units, electrical conversion and stack level for managed limits."""
         rate_units, stack_level = await self._smart_charging_config()
@@ -1101,18 +1100,7 @@ class ChargePoint(cp):
             if limit_amps is not None:
                 limit_value = float(limit_amps)
             elif limit_watts is not None:
-                phases = (
-                    self._start_phase_count(conn_id)
-                    if starting
-                    else self._phase_count(conn_id)
-                )
-                limit_value = self._watts_to_amps(float(limit_watts), conn_id, phases)
-                _LOGGER.debug(
-                    "Converted %.0f W to %.1f A on %d phase(s) for Current-only charger",
-                    float(limit_watts),
-                    limit_value,
-                    phases,
-                )
+                limit_value = self._watts_to_amps(float(limit_watts), conn_id)
             else:
                 limit_value = float(_DEFAULT_LIMIT_AMPS)
         elif limit_watts is not None:
@@ -1519,7 +1507,7 @@ class ChargePoint(cp):
                     "Smart charging is not supported by this charger"
                 )
             unit, value, _ = await self._resolve_charge_rate(
-                limit_amps, limit_watts, connector_id, True
+                limit_amps, limit_watts, connector_id
             )
             if not math.isfinite(value) or value <= 0:
                 raise HomeAssistantError("Invalid charging limit after unit conversion")

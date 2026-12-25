@@ -139,59 +139,6 @@ async def test_convert_start(station, units, data, expected):
 
 
 @pytest.mark.parametrize(
-    ("readings", "amps"),
-    [
-        ({}, 10),
-        # The previous car charged on one phase; the next may use all three.
-        ({"Current.Import": {"L1": 16, "L2": 0, "L3": 0}}, 10),
-        ({"Current.Offered": {"L1": 0, "L2": 0, "L3": 0}}, 10),
-        ({"Voltage": {"L1-N": 230, "L2-N": 230, "L3-N": 230}}, 10),
-        # Current on three phases outweighs voltage reported on one.
-        (
-            {
-                "Voltage": {"L1": 230, "L2": 0, "L3": 0},
-                "Current.Import": {"L1": 16, "L2": 16, "L3": 16},
-            },
-            10,
-        ),
-        # Evidence of a one-phase supply keeps the full current.
-        ({"Current.Import": {"L1": 0}}, 30),
-        ({"Voltage": {"L1-N": 230, "L2-N": 0, "L3-N": 0}}, 30),
-        (
-            {
-                "Voltage": {"L1": 230, "L2": 0, "L3": 0},
-                "Current.Import": {"L1": 0, "L2": 0, "L3": 0},
-            },
-            30,
-        ),
-    ],
-)
-async def test_start_watts_phases(station, readings, amps):
-    """A watt limit on an amps-only charger never rests on a guessed one phase."""
-    cp, start, frames = station()
-    cp._rate_units = (True, False)
-    for measurand, phases in readings.items():
-        cp._metrics[(1, measurand)].value = 0
-        cp._metrics[(1, measurand)].extra_attr = phases
-    await start(limit_watts=6900)
-    schedule = frames[0][1]["chargingProfile"]["chargingSchedule"]
-    assert schedule == {
-        "chargingRateUnit": "A",
-        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": amps}],
-    }
-
-
-async def test_managed_limits_keep_one_phase(station):
-    """Only a start assumes three phases; other limits convert as documented."""
-    cp, _, _ = station()
-    cp._rate_units = (True, False)
-    assert (await cp._resolve_charge_rate(None, 6900, 1))[:2] == ("A", 30)
-    cp._rate_units = (False, True)
-    assert (await cp._resolve_charge_rate(10, None, 1))[:2] == ("W", 2300)
-    assert (await cp._resolve_charge_rate(10, None, 1, True))[1] == 2300
-
-
-@pytest.mark.parametrize(
     "data",
     [
         {"limit_amps": 10, "limit_watts": 6900},
