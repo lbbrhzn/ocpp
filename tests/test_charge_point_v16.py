@@ -3876,7 +3876,7 @@ async def test_eair_context_priority_in_bucket(
                                 "context": "Sample.Clock",
                             },
                             {
-                                "value": "12000",
+                                "value": "14000",
                                 "measurand": "Energy.Active.Import.Register",
                                 "unit": "Wh",
                                 "location": "Outlet",
@@ -3922,18 +3922,18 @@ async def test_eair_context_priority_in_bucket(
                         "timestamp": datetime.now(tz=UTC).isoformat(),
                         "sampledValue": [
                             {
-                                "value": "13090",
-                                "measurand": "Energy.Active.Import.Register",
-                                "unit": "Wh",
-                                "location": "Outlet",
-                                "context": "Sample.Clock",
-                            },
-                            {
                                 "value": "13100",
                                 "measurand": "Energy.Active.Import.Register",
                                 "unit": "Wh",
                                 "location": "Outlet",
                                 "context": "Sample.Periodic",
+                            },
+                            {
+                                "value": "13200",
+                                "measurand": "Energy.Active.Import.Register",
+                                "unit": "Wh",
+                                "location": "Outlet",
+                                "context": "Sample.Clock",
                             },
                         ],
                     }

@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 import logging
-from math import sqrt
+from math import isfinite, sqrt
 import secrets
 import string
 import time
@@ -100,6 +100,8 @@ _PHASE_KEY_GROUPS = (
 
 # Allow 10 Wh quantization in EAIR samples versus meterStart reported in Wh.
 SESSION_ENERGY_DETECT_TOLERANCE = 0.01  # kWh
+# Three phases rounded down to whole kWh lose less than this in total.
+PHASE_ROUNDING_TOLERANCE = 3.0  # kWh
 
 SESSION_PROFILE_BASE_ID = 3000
 
@@ -277,6 +279,13 @@ class _DeferSchedule(Exception):
     """Release the call lock before waiting for a pending control command."""
 
 
+_LINE_PHASES = (Phase.l1.value, Phase.l2.value, Phase.l3.value)
+_FIRST_PHASES = (Phase.l1.value, Phase.l1_n.value)
+_LINE_TO_NEUTRAL_PHASES = (Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value)
+# OCPP has fewer meter locations, but without schema validation any name gets through
+_MAX_LOCATIONS = 10
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -341,6 +350,10 @@ class ChargePoint(cp):
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
         self._session_energy_sources: set[int] = set()
+        # Meter locations per connector that have reported a phase besides L1
+        self._multiphase_registers: dict[int, set[str]] = {}
+        # Connectors whose phase readings without a total have been logged
+        self._partial_phases_logged: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -1714,6 +1727,216 @@ class ChargePoint(cp):
         """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
         return connector_id if self._ocpp_version == OcppVersion.V16 else 0
 
+    @staticmethod
+    def _best_energy_index(bucket: list[MeasurandValue], *, exclude=None) -> int | None:
+        """Rank eligible import registers by context, then by energy in kWh."""
+        best_eair_idx = None
+        best_pr = -1
+        best_val = None
+        for j, sv in enumerate(bucket):
+            meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+            if meas != DEFAULT_MEASURAND:
+                continue
+            ctx = sv.context or ReadingContext.sample_periodic.value
+            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
+            if ctx == ReadingContext.transaction_begin.value:
+                continue
+            try:
+                kwh = float(
+                    ChargePoint.get_energy_kwh(
+                        MeasurandValue(
+                            meas,
+                            sv.value,
+                            sv.phase,
+                            sv.unit,
+                            ctx,
+                            sv.location,
+                        )
+                    )
+                )
+            except Exception:
+                continue
+            if kwh < 0.0 or kwh != kwh:
+                continue
+            if exclude is not None and exclude(sv, kwh, ctx):
+                continue
+            pr = 0
+            if ctx == ReadingContext.transaction_end.value:
+                pr = 3
+            elif ctx == ReadingContext.sample_periodic.value:
+                pr = 2
+            elif ctx == ReadingContext.sample_clock.value:
+                pr = 1
+            if (pr > best_pr) or (
+                pr == best_pr and (best_val is None or kwh > best_val)
+            ):
+                best_pr = pr
+                best_val = kwh
+                best_eair_idx = j
+        return best_eair_idx
+
+    @staticmethod
+    def _register_group(location: str | None, context: str | None) -> tuple[str, str]:
+        """Return the meter location and context that phases must share.
+
+        Malformed metadata, which skipping schema validation lets through, may
+        be unhashable, so it is converted to a string.
+        """
+        return (
+            str(location or "Outlet"),
+            str(context or ReadingContext.sample_periodic.value),
+        )
+
+    def _import_register_totals(
+        self, bucket: list[MeasurandValue], multiphase: set[str], exclude=None
+    ) -> tuple[
+        list[MeasurandValue],
+        list[MeasurandValue],
+        dict[tuple[str, str], dict[str, float]],
+    ]:
+        """Replace per-phase import registers with the totals they establish.
+
+        Three phases with one location, context and labelling add up to a
+        total, and so does L1 alone on a meter that reports no other phase.
+        Locations that do report one are added to multiphase.
+        Anything less is phase detail: publishing it would make the
+        total_increasing sensor drop and climb back. Returns the readings to
+        process, the sums among them, and the phase values in kWh by location
+        and context.
+        """
+
+        def is_register(item):
+            return (item.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+
+        def is_usable(item):
+            return item.unit in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT) and (
+                # Session energy is rounded in Wh, which must not overflow either.
+                isfinite(self.get_energy_kwh(item) * 1000)
+            )
+
+        def is_total(item, exclude=None):
+            # A zero must not hide the sum of phases that do report energy.
+            return (
+                is_register(item)
+                and self._best_energy_index([item], exclude=exclude) is not None
+                and item.value > 0
+            )
+
+        phased = [item for item in bucket if is_register(item) and item.phase]
+        if not phased:
+            return bucket, [], {}
+
+        # An unusable total must neither hide a sum nor be selected itself.
+        readings = [
+            item
+            for item in bucket
+            if not is_register(item) or (not item.phase and is_usable(item))
+        ]
+        groups: dict[tuple[str, str], dict[str, float | None]] = {}
+        # Phases named at each location, whether or not their value is usable
+        named: dict[str, set[str]] = {}
+        for item in phased:
+            location, context = self._register_group(item.location, item.context)
+            if item.phase not in _LINE_PHASES + _LINE_TO_NEUTRAL_PHASES:
+                continue
+            named.setdefault(location, set()).add(item.phase)
+            if (
+                item.unit not in (None, DEFAULT_ENERGY_UNIT, HA_ENERGY_UNIT)
+                or not isinstance(item.location or "", str)
+                or not isinstance(item.context or "", str)
+            ):
+                continue
+            kwh = self.get_energy_kwh(item)
+            valid = isfinite(kwh) and kwh >= 0
+            if (
+                valid
+                and item.phase not in _FIRST_PHASES
+                and len(multiphase) < _MAX_LOCATIONS
+            ):
+                multiphase.add(location)
+            if context == ReadingContext.transaction_begin.value:
+                continue
+            phases = groups.setdefault((location, context), {})
+            # An invalid or repeated phase leaves its group without a total.
+            phases[item.phase] = kwh if valid and item.phase not in phases else None
+
+        # An explicit total is chosen as if no phases were reported, whichever
+        # meter or context they are from.
+        explicit = any(
+            is_total(item, exclude)
+            and isinstance(item.location or "", str)
+            and isinstance(item.context or "", str)
+            for item in readings
+        )
+        reported = [item.location for item in phased]
+        # Phases without an L1 may belong with the L1 of another location.
+        split = any(phases.isdisjoint(_FIRST_PHASES) for phases in named.values())
+        sums = []
+        derived = []
+        for (location, context), phases in groups.items():
+            if explicit or None in phases.values():
+                continue
+            complete = set(phases) in (set(_LINE_PHASES), set(_LINE_TO_NEUTRAL_PHASES))
+            single = (
+                not split
+                and location not in multiphase
+                and len(multiphase) < _MAX_LOCATIONS
+                and len(named[location]) == 1
+                and phases.keys() <= set(_FIRST_PHASES)
+            )
+            kwh = sum(phases.values())
+            # Session energy is rounded in Wh, which must not overflow either.
+            if not (complete or single) or not isfinite(kwh * 1000):
+                continue
+            total = MeasurandValue(
+                DEFAULT_MEASURAND,
+                kwh,
+                None,
+                HA_ENERGY_UNIT,
+                context,
+                # Only name a location that the charger sent.
+                location if location in reported else None,
+            )
+            derived.append(total)
+            if complete:
+                sums.append(total)
+
+        # The outlet carries the energy delivered to the vehicle, unless its
+        # sum is excluded as session energy.
+        outlets = {
+            item.context
+            for item in derived
+            if (item.location or "Outlet") == "Outlet" and is_total(item, exclude)
+        }
+        if any(is_total(item, exclude) for item in derived):
+            # Totals that are zero, excluded or malformed must not outrank a sum.
+            readings = [item for item in readings if not is_register(item)]
+            derived = [item for item in derived if item.value > 0]
+        readings += [
+            item
+            for item in derived
+            if (item.location or "Outlet") == "Outlet" or item.context not in outlets
+        ]
+        details = {
+            group: {phase: kwh for phase, kwh in phases.items() if kwh is not None}
+            for group, phases in groups.items()
+        }
+        return readings, sums, details
+
+    def _drop_other_meter_details(self, connector_id: int, location: str | None):
+        """Forget the location and phases shown for another meter location."""
+        attributes = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+        if (attributes.get(om.location) or "Outlet") != (location or "Outlet"):
+            for name in (om.location, *_LINE_PHASES, *_LINE_TO_NEUTRAL_PHASES):
+                attributes.pop(name, None)
+
+    def _publish_phase_energy(self, connector_id: int, phases: dict[str, float]):
+        """Show per-phase energy as attributes of the register."""
+        if phases:
+            attributes = self._metrics[(connector_id, DEFAULT_MEASURAND)].extra_attr
+            attributes.update(phases)
+            attributes[om.unit] = HA_ENERGY_UNIT
+
     def process_measurands(
         self,
         meter_values: list[list[MeasurandValue]],
@@ -1743,43 +1966,14 @@ class ChargePoint(cp):
                 if isinstance(name, str)
             }
         )
+        register_cid = self._eair_target_connector(connector_id)
+        multiphase = self._multiphase_registers.setdefault(register_cid, set())
         for bucket in meter_values:
-            # Pre-scan: Count how many distinct phases are reported for the main energy register
-            eair_phases = set()
-            for v in bucket:
-                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
-                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
-                    eair_phases.add(v.phase)
+            # Learn every phase in the message before promoting L1 to a total.
+            self._import_register_totals(bucket, multiphase)
+        for bucket in meter_values:
 
-            # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
-            best_eair_idx = None
-            best_pr = -1
-            best_val = None
-            for j, sv in enumerate(bucket):
-                meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
-                if meas != DEFAULT_MEASURAND:
-                    continue
-                ctx = sv.context or ReadingContext.sample_periodic.value
-                # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
-                if ctx == ReadingContext.transaction_begin.value:
-                    continue
-                try:
-                    kwh = float(
-                        ChargePoint.get_energy_kwh(
-                            MeasurandValue(
-                                meas,
-                                sv.value,
-                                sv.phase,
-                                sv.unit,
-                                ctx,
-                                sv.location,
-                            )
-                        )
-                    )
-                except Exception:
-                    continue
-                if kwh < 0.0 or kwh != kwh:
-                    continue
+            def exclude(sv, kwh, ctx):
                 # A charger can send a sample that is not attributed to the
                 # running transaction: one tagged with an id that is no longer
                 # the connector's (two StartTransactions seconds apart), or one
@@ -1792,9 +1986,7 @@ class ChargePoint(cp):
                 # energy send the lifetime total clock-aligned, so a
                 # Sample.Clock reading is always a candidate, and a
                 # clock-aligned total beside such a reading is still taken.
-                if self._eair_phase(
-                    sv.phase, eair_phases
-                ) is None and self._unattributed_session_energy(
+                if self._unattributed_session_energy(
                     connector_id,
                     kwh,
                     HA_ENERGY_UNIT,
@@ -1811,20 +2003,40 @@ class ChargePoint(cp):
                         connector_id,
                         kwh,
                     )
-                    continue
-                pr = 0
-                if ctx == ReadingContext.transaction_end.value:
-                    pr = 3
-                elif ctx == ReadingContext.sample_periodic.value:
-                    pr = 2
-                elif ctx == ReadingContext.sample_clock.value:
-                    pr = 1
-                if (pr > best_pr) or (
-                    pr == best_pr and (best_val is None or kwh > best_val)
+                    return True
+                return False
+
+            bucket, phase_sums, phase_details = self._import_register_totals(
+                bucket, multiphase, exclude
+            )
+            best_eair_idx = self._best_energy_index(bucket, exclude=exclude)
+
+            if best_eair_idx is None and not any(
+                (sv.measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+                for sv in bucket
+            ):
+                if any(phase_details.values()) and (
+                    register_cid not in self._partial_phases_logged
                 ):
-                    best_pr = pr
-                    best_val = kwh
-                    best_eair_idx = j
+                    self._partial_phases_logged.add(register_cid)
+                    _LOGGER.warning(
+                        "%s[%s]: Energy.Active.Import.Register was reported for "
+                        "phases %s without a total or a complete set of phases. "
+                        "Such readings do not update the energy total.",
+                        self.id,
+                        register_cid,
+                        ", ".join(
+                            sorted(
+                                {p for group in phase_details.values() for p in group}
+                            )
+                        ),
+                    )
+                # Only phase detail: show it if it is from the meter on display.
+                register = self._metrics[(register_cid, DEFAULT_MEASURAND)]
+                shown = register.extra_attr.get(om.location) or "Outlet"
+                for (location, _), phases in phase_details.items():
+                    if location == shown:
+                        self._publish_phase_energy(register_cid, phases)
 
             unprocessed: list[MeasurandValue] = []
 
@@ -1835,9 +2047,6 @@ class ChargePoint(cp):
                 phase = sampled_value.phase
                 location = sampled_value.location
                 context = sampled_value.context or ReadingContext.sample_periodic.value
-
-                if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
-                    phase = self._eair_phase(phase, eair_phases)
 
                 # Backwards compatibility
                 if sampled_value.measurand is None:
@@ -1875,6 +2084,12 @@ class ChargePoint(cp):
                     if is_eair and idx != best_eair_idx:
                         continue
 
+                    # The OCPP 2.x session baseline is not phase-aware, so a
+                    # phase sum there only updates the register.
+                    is_sum = any(sampled_value is item for item in phase_sums)
+                    in_tx = is_transaction and (
+                        self._ocpp_version == OcppVersion.V16 or not is_sum
+                    )
                     source = self._energy_source(target_cid)
                     # A transaction-bound EAIR sample below meter_start cannot
                     # be a lifetime register reading: the charger is reporting
@@ -1884,18 +2099,39 @@ class ChargePoint(cp):
                     # skip_eair is evaluated, so the sample is neither written to
                     # the lifetime metric nor published as a negative on a
                     # total_increasing sensor.
-                    if (
-                        is_eair
-                        and is_transaction
-                        and source not in self._session_energy_sources
-                    ):
+                    if is_eair and in_tx and source not in self._session_energy_sources:
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
-                        if (
+                        below_start = (
                             ms_metric.value is not None
                             and ms_metric.unit == unit
                             and value
                             < ms_metric.value - SESSION_ENERGY_DETECT_TOLERANCE
+                        )
+                        # Rounded phases can add up to slightly less than
+                        # meter_start. Such a sum is an old total, which must
+                        # not lower a newer one. Any other sum below it is
+                        # session energy. So is less than half of it, on a
+                        # meter that has not counted much yet.
+                        old_total = (
+                            below_start
+                            and is_sum
+                            and value > ms_metric.value - PHASE_ROUNDING_TOLERANCE
+                            and 2 * value >= ms_metric.value
+                        )
+                        if old_total and self._below_lifetime_register(
+                            target_cid, value, unit
                         ):
+                            _LOGGER.debug(
+                                "%s[%s]: Ignoring a phase sum of %s %s below "
+                                "meter_start %s and the lifetime total.",
+                                self.id,
+                                target_cid,
+                                value,
+                                unit,
+                                ms_metric.value,
+                            )
+                            continue
+                        if below_start and not old_total:
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
                                 "%s %s is below meter_start %s %s. Treating the "
@@ -1926,6 +2162,8 @@ class ChargePoint(cp):
 
                     if not skip_eair:
                         # Normal write
+                        if is_eair:
+                            self._drop_other_meter_details(target_cid, location)
                         self._metrics[(target_cid, measurand)].value = value
                         self._metrics[(target_cid, measurand)].unit = unit
                         if location is not None:
@@ -1935,9 +2173,16 @@ class ChargePoint(cp):
                         self._metrics[(target_cid, measurand)].extra_attr[
                             om.context
                         ] = context
+                        if is_eair:
+                            self._publish_phase_energy(
+                                target_cid,
+                                phase_details.get(
+                                    self._register_group(location, context), {}
+                                ),
+                            )
 
                     # Session handling, only for EAIR during a transaction (per-connector)
-                    if is_transaction and is_eair:
+                    if in_tx and is_eair:
                         if source in self._session_energy_sources:
                             # Charger reports session energy directly; ignore Transaction.Begin.
                             if context != ReadingContext.transaction_begin.value:
@@ -1980,18 +2225,6 @@ class ChargePoint(cp):
                 self.process_phases(unprocessed, connector_id)
             except TypeError:
                 self.process_phases(unprocessed)
-
-    @staticmethod
-    def _eair_phase(phase: str | None, eair_phases: set[str]) -> str | None:
-        """Return an energy register reading's phase as it is processed.
-
-        The tag is dropped only when a single-phase charger sends an isolated
-        L1 or L1-N reading. If several phases are reported (L1, L2, ...), they
-        are kept so process_phases() can sum them.
-        """
-        if phase in (Phase.l1.value, Phase.l1_n.value) and len(eair_phases) == 1:
-            return None
-        return phase
 
     def _unattributed_session_energy(
         self,
