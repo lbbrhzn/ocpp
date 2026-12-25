@@ -1509,8 +1509,16 @@ class ChargePoint(cp):
             unit, value, _ = await self._resolve_charge_rate(
                 limit_amps, limit_watts, connector_id
             )
-            if not math.isfinite(value) or value <= 0:
-                raise HomeAssistantError("Invalid charging limit after unit conversion")
+            if limit_watts is not None and unit != ChargingRateUnitType.watts.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in watts; "
+                    "use limit_amps instead"
+                )
+            if limit_amps is not None and unit != ChargingRateUnitType.amps.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in amps; "
+                    "use limit_watts instead"
+                )
             schedule = {
                 om.charging_rate_unit: unit,
                 om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],

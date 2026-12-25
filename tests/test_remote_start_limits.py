@@ -37,7 +37,9 @@ def station(hass):
     def attach(version=V16):
         frames = []
         conn = SimpleNamespace(
-            state=State.OPEN, subprotocol="ocpp2.0.1" if version is V201 else "ocpp1.6"
+            state=State.OPEN,
+            subprotocol="ocpp2.0.1" if version is V201 else "ocpp1.6",
+            config_reply=None,
         )
         settings = ChargerSystemSettings("garage", 32, 60, 60, "", False, False, False)
         cp = version("CP", conn, hass, entry, central.settings, settings)
@@ -51,9 +53,11 @@ def station(hass):
         async def send(message):
             _, key, action, payload = json.loads(message)
             frames.append((action, payload))
-            if conn.reply is None:
+            if action == "GetConfiguration" and conn.config_reply is not None:
+                response = CallResult(key, conn.config_reply)
+            elif conn.reply is None:
                 raise TimeoutError
-            if conn.reply == "error":
+            elif conn.reply == "error":
                 response = CallError(key, "NotSupported", "Start refused", {})
             else:
                 response = CallResult(key, {"status": conn.reply})
@@ -118,24 +122,141 @@ async def test_plain_start(station):
     ]
 
 
-@pytest.mark.parametrize(
-    ("units", "data", "expected"),
-    [
-        ((False, True), {"limit_amps": 10}, ("W", 6900)),
-        ((True, False), {"limit_watts": 6900}, ("A", 10)),
-    ],
-)
-async def test_convert_start(station, units, data, expected):
-    """Honor the charger's supported unit and configured supply."""
+@pytest.mark.parametrize("three_phase", [False, True])
+async def test_refuse_watts_on_amps_only(station, three_phase):
+    """Refuse limit_watts when the charger only reports amp support."""
     cp, start, frames = station()
-    cp.settings.three_phase_supply = True
+    cp.settings.three_phase_supply = three_phase
+    cp._rate_units = (True, False)
+    with pytest.raises(
+        HomeAssistantError,
+        match=(
+            r"^This charger does not report support for limits in watts; "
+            r"use limit_amps instead$"
+        ),
+    ):
+        await start(limit_watts=6900)
+    assert not frames
+
+
+@pytest.mark.parametrize("three_phase", [False, True])
+@pytest.mark.parametrize(
+    "config_reply",
+    [
+        {"configurationKey": []},
+        {
+            "configurationKey": [],
+            "unknownKey": ["ChargingScheduleAllowedChargingRateUnit"],
+        },
+        {
+            "configurationKey": [
+                {
+                    "key": "ChargingScheduleAllowedChargingRateUnit",
+                    "readonly": True,
+                    "value": "Bogus",
+                }
+            ]
+        },
+    ],
+    ids=["no_answer", "unknown_key", "unknown_unit"],
+)
+async def test_refuse_watts_when_units_unreported_or_unknown(
+    station, three_phase, config_reply
+):
+    """Refuse limit_watts without sending a start when watt support is not reported."""
+    cp, start, frames = station()
+    cp.settings.three_phase_supply = three_phase
+    cp._rate_units = None
+    cp._connection.config_reply = config_reply
+    with pytest.raises(
+        HomeAssistantError,
+        match=(
+            r"^This charger does not report support for limits in watts; "
+            r"use limit_amps instead$"
+        ),
+    ):
+        await start(limit_watts=6900)
+    assert [action for action, _ in frames] == ["GetConfiguration"]
+
+
+@pytest.mark.parametrize(
+    "units", [(False, True), (True, True)], ids=["watts_only", "both"]
+)
+@pytest.mark.parametrize("three_phase", [False, True])
+async def test_accept_watts_when_supported(station, units, three_phase):
+    """Send exact watts on watts-only and dual-unit chargers."""
+    cp, start, frames = station()
+    cp.settings.three_phase_supply = three_phase
     cp._rate_units = units
-    await start(**data)
+    await start(limit_watts=6900)
+    assert len(frames) == 1
     schedule = frames[0][1]["chargingProfile"]["chargingSchedule"]
     assert (
         schedule["chargingRateUnit"],
         schedule["chargingSchedulePeriod"][0]["limit"],
-    ) == expected
+    ) == ("W", 6900)
+
+
+@pytest.mark.parametrize("three_phase", [False, True])
+async def test_refuse_amps_on_watts_only(station, three_phase):
+    """Refuse limit_amps with nothing sent on a watts-only charger."""
+    cp, start, frames = station()
+    cp.settings.three_phase_supply = three_phase
+    cp._rate_units = (False, True)
+    with pytest.raises(
+        HomeAssistantError,
+        match=(
+            r"^This charger does not report support for limits in amps; "
+            r"use limit_watts instead$"
+        ),
+    ):
+        await start(limit_amps=10)
+    assert not frames
+
+
+@pytest.mark.parametrize(
+    ("rate_units", "config_reply"),
+    [
+        ((True, False), None),
+        ((True, True), None),
+        (
+            None,
+            {
+                "configurationKey": [
+                    {
+                        "key": "ChargingScheduleAllowedChargingRateUnit",
+                        "readonly": True,
+                        "value": "Bogus",
+                    }
+                ]
+            },
+        ),
+        (
+            None,
+            {
+                "configurationKey": [],
+                "unknownKey": ["ChargingScheduleAllowedChargingRateUnit"],
+            },
+        ),
+        (None, {"configurationKey": []}),
+    ],
+    ids=["amps_only", "both", "unknown_unit", "unknown_key", "no_answer"],
+)
+async def test_accept_amps_when_supported_or_unknown(station, rate_units, config_reply):
+    """Send exact amps on amps-only, dual-unit and unknown-unit chargers."""
+    cp, start, frames = station()
+    cp._rate_units = rate_units
+    cp._connection.config_reply = config_reply
+    await start(limit_amps=10.5)
+    starts = [
+        payload for action, payload in frames if action == "RemoteStartTransaction"
+    ]
+    assert len(starts) == 1
+    schedule = starts[0]["chargingProfile"]["chargingSchedule"]
+    assert (
+        schedule["chargingRateUnit"],
+        schedule["chargingSchedulePeriod"][0]["limit"],
+    ) == ("A", 10.5)
 
 
 @pytest.mark.parametrize(
@@ -206,15 +327,6 @@ async def test_adjust_after_start(station):
     assert adjusted["chargingProfileId"] == 3001
     assert adjusted["transactionId"] == 42
     assert adjusted["stackLevel"] > initial["stackLevel"]
-
-
-async def test_zero_after_conversion(station):
-    """Reject a limit that would round to zero on a current-only station."""
-    cp, start, frames = station()
-    cp._rate_units = (True, False)
-    with pytest.raises(HomeAssistantError, match="after unit conversion"):
-        await start(limit_watts=1)
-    assert not frames
 
 
 def _watch_send_queue(cp):
