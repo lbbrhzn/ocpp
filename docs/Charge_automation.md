@@ -50,9 +50,59 @@ The upgrade does not clear stored charging profiles. Moving the master updates o
 
 For session-scoped control, use a profile that is active exclusively during the current charging session. This allows you to adjust the charge current downwards while still respecting the upper limit defined by the ChargePointMaxProfile.
 
+### Starting with a limit (OCPP 1.6)
+
+Before sending an RFID ID, use a [secure WebSocket connection](installation.md#secure-connection) (`wss://`) with certificate validation to protect the ID in transit, even on a local network. Configure a unique [authorization key for each charger](installation.md#charger-authentication) so another device cannot receive commands just by connecting with the same charger ID. The action does not enforce either setting. Without TLS, both the tag and any Basic authentication credentials travel in clear text.
+
+To attribute a remote start to a vehicle, pass the exact ID reported by the charger for its RFID card. Use the unique Home Assistant charger ID for `devid`. Tagged starts reject raw-only or ambiguous addresses. Quote numeric IDs to preserve leading zeroes. This applies only to this OCPP 1.6 request and can be combined with a limit.
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage
+  conn_id: 1
+  id_tag: "001234AB"
+```
+
+OCPP 1.6 permits up to 20 characters. Some chargers echo an overlong ID in `StopTransaction` when given exactly 20 characters, which can cause the stop message to be rejected. On affected models, use a shorter registered ID or omit `id_tag` to use the generated 16-character ID. Never truncate a card ID for accounting.
+
+Omit `id_tag` for the default remote ID. The supplied ID must pass the integration's authorization policy, including its default for unlisted tags. This does not register a card or prove possession. Check the ID in the subsequent StartTransaction and the charger's own report before relying on it for accounting. Some chargers may ignore the supplied ID. Treat automation traces and protocol logs as sensitive.
+
+Use `ocpp.start_transaction` to send a limit **in** the remote start request. This avoids waiting for a transaction id before requesting a limit. The Charge Control switch keeps its existing behavior.
+
+For example, request a 6,900 W limit for the entire transaction:
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage_charger
+  conn_id: 1
+  limit_watts: 6900
+```
+
+Or request 10 A for the first minute:
+
+```yaml
+action: ocpp.start_transaction
+data:
+  devid: garage_charger
+  limit_amps: 10
+  duration: 60
+```
+
+* On OCPP 1.6, a remote start waiting to be sent fails if the charger reconnects, announces a new boot or becomes unavailable. Check the current charger state before requesting another start. This also applies to the Charge Control switch.
+* Identify the charger with `devid`. The connector defaults to 1. Without either limit the action sends a plain remote start.
+* Supply at most one positive limit, in whole watts or amps with up to one decimal place. The integration uses the same [unit conversion](#what-ocppset_charge_rate-does-with-limit_amps) as managed limits.
+* A limit requires Smart Charging. Its optional `duration` is a positive whole number of seconds from transaction start. **Charging can continue at a higher rate after expiry.** Keep an independent station ceiling where needed.
+* The action sends a relative `TxProfile` at stack level 0 with id `4000+n` for connector `n`. The charger associates it with the new transaction. The [Session Current Limit](#session-current-limit) slider does not display the initial limit. A later slider adjustment uses its own profile id and takes priority at a higher stack level, or replaces the profile at the same level.
+
+A rejection or missing reply fails the action. The integration never retries without the limit. A timeout leaves the outcome unknown, so check the connector before retrying. Acceptance alone does not confirm that charging started or that the charger is enforcing the limit.
+
 ### Session Current Limit
 
 `Session Current Limit` is a number per connector that limits only the transaction the connector is running. It is available while the charger is connected with SmartCharging, the connector reads Charging or Suspended, and a transaction id is displayed for it; on OCPP 1.6 it is also withheld for the few seconds after a StopTransaction the integration could not attribute (#2128), until the charger's next report settles the connector. Its value is the last limit the charger accepted for the displayed transaction and nothing else: it starts unknown, it is not restored across a restart, and it goes back to unknown when the transaction id changes, because the charger discards a `TxProfile` when its transaction ends.
+
+On OCPP 1.6, a queued session limit stays bound to the original connection and transaction. If the charger reconnects, reboots or changes transactions before the limit is sent, the operation fails. Check the current session before retrying. This check also applies while waiting for an earlier slider change.
 
 Moving the slider sends one `SetChargingProfile`: a `TxProfile` of kind `Relative` bound to the displayed transaction id, at the stack level the charger reports as its maximum (`ChargeProfileMaxStackLevel` on 1.6, `SmartChargingCtrlr/ProfileStackLevel` on 2.0.1; see [Charging profile stack level](#charging-profile-stack-level)), in amps or, on a watt-only station, in watts using the voltage and phase count described below. It uses profile id `3000+n`, where `n` is the connector. The maximum is a limit like any other: the same profile is sent with the maximum current, and nothing is cleared, because the charger discards the profile when the transaction ends. The slider moves while the request is in flight and returns to the last accepted value on anything but an Accepted reply, with the charger's status in the error.
 
@@ -87,6 +137,8 @@ Upgrade notes:
 * Disable the option before installing release 0.12.0 or older. Those releases fail to start a charger whose configuration has a setting they do not know. Release 0.12.1 and later ignore it. The option is stored only while it is enabled, so a charger that never used it is unaffected.
 
 ### Session Current Limit as a default profile
+
+When the slider is available, automations can read the `profile_purpose` attribute of `Session Current Limit` to distinguish a limit for the current transaction (`TxProfile`) from a connector default that can affect future sessions (`TxDefaultProfile`). This attribute describes what the slider writes. If it is missing, treat the scope as unknown.
 
 Some chargers refuse both the station-wide `ChargePointMaxProfile` and a transaction-bound `TxProfile`, but accept a `TxDefaultProfile` on the connector and apply it to the running transaction too (#2158: Timxon A0, ABB Terra AC, Morek MEV11). Those three reject profiles at their reported maximum stack level, so try the [stack level option](#charging-profile-stack-level) first. For chargers that still need it, enable **Send Session Current Limit as a default profile** in the charge point's options. The option changes only how `Session Current Limit` works:
 
@@ -125,13 +177,97 @@ If the fallback ever ran on your charger, because the station profile was refuse
 
 It remains the right tool for an occasional limit change, and it handles the details below for you. A hand-written `TxProfile` gives session scope, but OCPP does **not** guarantee that a charger keeps it out of non-volatile storage. Confirm the charger's behaviour before updating any profile frequently.
 
+### Remote stops in the OCPP 1.6 queue
+
+A remote stop can wait behind another request. Immediately before sending,
+the integration checks that the original connection and transaction still
+belong to the selected connector. If that check fails, Home Assistant reports
+an error and no stop is sent. A global stop never switches to a different
+transaction while waiting. A pause or a new meter reading alone does not
+invalidate the stop. With only a station-wide transaction ID and no connector
+evidence, a stop requires a single-connector station.
+
+### Read the composite schedule
+
+Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits
+that apply over a time interval. The action sends one read-only request.
+It does not set or clear profiles, start charging, or poll the charger.
+
+While a schedule request is still queued, remote stops and
+`SetChargingProfile` calls on the same charger go first. If the charger
+reconnects before the request is sent, the read fails.
+
+A remote stop or a change to a charging limit cannot interrupt a schedule
+request already sent to the same charger. It may have to wait for the reply
+or for the read to time out. The one-second timeout covers the entire read,
+including time spent in the command queue. Other commands keep their configured
+timeouts.
+
+While a read is pending, a second schedule read for the same charger fails
+immediately. You can still query other chargers independently.
+
+In a Home Assistant script or automation, save the response in a variable:
+
+```yaml
+- action: ocpp.get_composite_schedule
+  data:
+    devid: charger
+    conn_id: 1
+    duration: 60
+    charging_rate_unit: W
+  response_variable: schedule
+```
+
+| Field | Meaning |
+| --- | --- |
+| `devid` | HA charger ID or OCPP ID. Specify it when you have more than one charger. |
+| `conn_id` | Connector number (default 1). Use 0 for the entire station. On OCPP 2.0.1 a positive number selects the connector's EVSE. The action fails if its mapping is unknown. |
+| `duration` | Requested interval in seconds (at least 1, default 3600). |
+| `charging_rate_unit` | Optional `A` or `W`. Omit it to let the charger select the unit. |
+
+For example, a charger might report the following schedule:
+
+```yaml
+status: Accepted
+connector_id: 1
+reported_connector_id: 1
+schedule_start: "2026-01-01T10:00:00Z"
+charging_schedule:
+  duration: 60
+  charging_rate_unit: W
+  charging_schedule_period:
+    - start_period: 0
+      limit: 14000
+    - start_period: 1
+      limit: 11040
+```
+
+Here the first second has a 14,000 W limit. The limit then drops to 11,040 W.
+Each `start_period` is an offset in seconds from `schedule_start`.
+Check the returned unit and time range before using the periods. This is the
+charger's calculation, not a measurement of power drawn by the vehicle.
+
+`connector_id` identifies the requested connector. On OCPP 1.6,
+`reported_connector_id` is the connector ID in the reply, or `null` if
+the charger omitted it. Zero means the whole station. If your automation
+requires explicit confirmation, check that `reported_connector_id` equals
+`connector_id` before using the schedule. A conflicting ID raises an action
+error.
+
+OCPP 2.0.1 also returns
+`evse_id` and preserves any `status_info`, `custom_data` and EVSE schedule fields.
+A charger can reply with `status: Rejected` and no schedule. Check
+`schedule.status == 'Accepted'` and that `schedule.charging_schedule` contains
+periods before using them. A timeout, protocol error or unavailable charger
+raises an action error.
+
 ### Writing your own profile
 
 Everything below sends a raw profile through `custom_profile`, exactly as you write it. Pass `custom_profile` as a mapping, not as a JSON string under `custom_profile: |`. Keeping the profile structured preserves its field types and avoids reparsing charger-originated values as JSON.
 
 That escape hatch hands you three things the managed path was handling:
 
-* **The profile id.** A charger replaces an existing profile that has the same id. On OCPP 1.6 the integration uses `1000` for ChargePointMaxProfile, `2000+n` for TxDefaultProfile and `3000+n` for TxProfile, where `n` is the connector. On 2.0.1 it uses id `1` for the `ChargingStationMaxProfile` the slider writes. **Reusing `1` on 2.0.1 can replace the slider's ceiling with your session profile, which then disappears when the transaction ends.** Maintain your own charger-wide inventory and use a different integer for every connector and purpose.
+* **The profile id.** A charger replaces an existing profile that has the same id. On OCPP 1.6 the integration uses `1000` for ChargePointMaxProfile, `2000+n` for TxDefaultProfile, `3000+n` for the session slider and `4000+n` for a remote start limit, where `n` is the connector. On 2.0.1 it uses id `1` for the `ChargingStationMaxProfile` the slider writes. **Reusing `1` on 2.0.1 can replace the slider's ceiling with your session profile, which then disappears when the transaction ends.** Maintain your own charger-wide inventory and use a different integer for every connector and purpose.
 * **The stack level.** Among overlapping profiles of the same purpose, a higher supported level takes precedence. A profile can therefore be accepted but have no effect when another profile is above it. Do not assume that level 2 is valid or sufficient. On OCPP 1.6, query `ChargeProfileMaxStackLevel`; on 2.0.1, inspect the charger's smart-charging device-model variables. Coordinate the chosen level with every other system that writes profiles, and keep it within the maximum the charger reports.
 * **The rate unit and phase count.** See below.
 

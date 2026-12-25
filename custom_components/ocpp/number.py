@@ -41,6 +41,7 @@ from .const import (
 from .enums import Profiles
 
 MAX_SESSION_CONNECTORS = 10
+_TX_PROFILE = "TxProfile"
 _TX_DEFAULT_PROFILE = "TxDefaultProfile"
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -542,6 +543,7 @@ class SessionCurrentLimitNumber(NumberEntity):
     def extra_state_attributes(self) -> dict:
         """Expose what the request is bound to."""
         return {
+            "profile_purpose": _TX_PROFILE,
             "transaction_id": self._current_transaction(),
             "charger_generation": self.central_system.charger_generation(self.cpid),
             "profile_id": session_profile_id(self.connector_id),
@@ -558,7 +560,10 @@ class SessionCurrentLimitNumber(NumberEntity):
         Operations on one connector run one at a time, in the order they
         were asked for.
         """
+        check = self._queued_limit_check()
         async with self._operation_lock:
+            if check is not None:
+                check()
             self._begin_set()
             target = float(value)
             self._attr_native_value = target
@@ -592,6 +597,10 @@ class SessionCurrentLimitNumber(NumberEntity):
             self._confirmed_value = target
             self._attr_native_value = target
             self.async_write_ha_state()
+
+    def _queued_limit_check(self):
+        """Capture the target before waiting behind another slider change."""
+        return self.central_system.session_limit_check(self.cpid, self.connector_id)
 
     def _begin_set(self) -> None:
         """Bind the display to the transaction the request is for."""
@@ -683,6 +692,10 @@ class SessionDefaultLimitNumber(SessionCurrentLimitNumber, RestoreNumber):
             "profile_id": session_default_profile_id(self.connector_id),
             "confirmed_current": self._confirmed_value,
         }
+
+    def _queued_limit_check(self):
+        """Skip transaction checks for a connector default profile."""
+        return None
 
     def _begin_set(self) -> None:
         """Send without a transaction: a default profile needs none."""

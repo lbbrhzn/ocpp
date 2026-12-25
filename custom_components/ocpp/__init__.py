@@ -22,9 +22,11 @@ from ocpp.v16.enums import AuthorizationStatus
 from .api import (
     CentralSystem,
     CHRGR_SERVICE_DATA_SCHEMA,
+    START_TRANSACTION_SERVICE_DATA_SCHEMA,
     CLEAR_PROFILE_SERVICE_DATA_SCHEMA,
     CONF_SERVICE_DATA_SCHEMA,
     GCONF_SERVICE_DATA_SCHEMA,
+    GCS_SERVICE_DATA_SCHEMA,
     GDIAG_SERVICE_DATA_SCHEMA,
     TRANS_SERVICE_DATA_SCHEMA,
     UFW_SERVICE_DATA_SCHEMA,
@@ -122,7 +124,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     hass.data[DOMAIN][CONFIG] = ocpp_config
-    _LOGGER.info(f"config = {ocpp_config}")
     return True
 
 
@@ -188,6 +189,34 @@ def _resolve_central_system(hass: HomeAssistant, devid: str):
     )
 
 
+async def _start_with_tag(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Bind the RFID start to one live HA charger."""
+    devid = call.data["devid"]
+    owner = _resolve_central_system(hass, devid)
+    identity = owner.cpids.get(devid)
+    target = owner.charge_points.get(identity)
+
+    def check_target() -> None:
+        """Keep the original HA binding through discovery and the send queue."""
+        if (
+            target is None
+            or _resolve_central_system(hass, devid) is not owner
+            or owner.cpids.get(devid) != identity
+            or owner.charge_points.get(identity) is not target
+            or any(
+                (devid in cs.charge_points or devid in cs.cpids.values())
+                and (cs is not owner or identity != devid)
+                for cs in _iter_central_systems(hass)
+            )
+        ):
+            raise HomeAssistantError(
+                "Tagged starts require an unambiguous HA charger ID"
+            )
+
+    check_target()
+    await owner.handle_start_transaction(call, check_target=check_target)
+
+
 def _register_domain_services(hass: HomeAssistant) -> list[str]:
     """Register global domain services that route to the correct CentralSystem.
 
@@ -211,6 +240,9 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
     async def _route_get_configuration(call: ServiceCall) -> ServiceResponse:
         return await _route("handle_get_configuration", call)
 
+    async def _route_get_composite_schedule(call: ServiceCall) -> ServiceResponse:
+        return await _route("handle_get_composite_schedule", call)
+
     async def _route_data_transfer(call: ServiceCall) -> None:
         await _route("handle_data_transfer", call)
 
@@ -219,6 +251,12 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
 
     async def _route_clear_profile(call: ServiceCall) -> None:
         await _route("handle_clear_profile", call)
+
+    async def _route_start_transaction(call: ServiceCall) -> None:
+        if "id_tag" not in call.data:
+            await _route("handle_start_transaction", call)
+            return
+        await _start_with_tag(hass, call)
 
     async def _route_set_charge_rate(call: ServiceCall) -> None:
         await _route("handle_set_charge_rate", call)
@@ -232,9 +270,11 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
     services = [
         csvcs.service_configure,
         csvcs.service_get_configuration,
+        csvcs.service_get_composite_schedule,
         csvcs.service_data_transfer,
         csvcs.service_trigger_custom_message,
         csvcs.service_clear_profile,
+        csvcs.service_charge_start,
         csvcs.service_set_charge_rate,
         csvcs.service_update_firmware,
         csvcs.service_get_diagnostics,
@@ -256,6 +296,13 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
     )
     hass.services.async_register(
         DOMAIN,
+        csvcs.service_get_composite_schedule,
+        _route_get_composite_schedule,
+        GCS_SERVICE_DATA_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
         csvcs.service_data_transfer,
         _route_data_transfer,
         TRANS_SERVICE_DATA_SCHEMA,
@@ -271,6 +318,12 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         csvcs.service_clear_profile,
         _route_clear_profile,
         CLEAR_PROFILE_SERVICE_DATA_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        csvcs.service_charge_start,
+        _route_start_transaction,
+        START_TRANSACTION_SERVICE_DATA_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN,
@@ -298,7 +351,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up this integration from config entry."""
     if hass.data.get(DOMAIN) is None:
         hass.data.setdefault(DOMAIN, {})
-        _LOGGER.info(entry.data)
 
     central_sys = await CentralSystem.create(hass, entry)
 

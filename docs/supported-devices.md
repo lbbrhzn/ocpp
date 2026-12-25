@@ -99,6 +99,12 @@ See CTEK Chargestorm Connected 2 below for getting started instructions.
 ## [CTEK Chargestorm Connected 2](https://www.ctek.com/uk/ev-charging/chargestorm%C2%AE-connected-2)
 [Jonas Karlsson](https://github.com/jonasbkarlsson) has written a [getting started guide](https://github.com/jonasbkarlsson/ocpp/wiki/CTEK-Chargestorm-Connected-2) for connecting CTEK Chargestorm Connected 2.
 
+## Easee Home
+
+A user tested `ocpp.start_transaction` with an existing RFID card ID in `id_tag` using the [#2326 test build](https://github.com/lbbrhzn/ocpp/pull/2326). [Easee assigned the session to the correct user account](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7918421111). The user [also confirmed remote starts with a second car](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7922576059).
+
+During some early attempts, Home Assistant reported `Rejected` even though charging started. Check whether the car is already charging before retrying.
+
 ## [Delta AC MAX](https://www.deltaww.com/en-US/products/EV-Charging/ALL/) (also sold as GM Energy PowerUp 2)
 
 Tested on a North American unit sold by GM Energy as the PowerUp 2. It reports vendor `Delta`,
@@ -225,6 +231,10 @@ authorization type to either `Central system only` or `Charger whitelist and cen
 match transactions and it won't report some meter values such as session time.
 
 ## [EVBox Elvi](https://evbox.com/en/ev-chargers/elvi)
+
+## EVBox Livo (tested: three-phase, 16 A, OCPP 2.0.1 over `wss`)
+
+Connecting, charging, RFID authorization and remote stop work. During a session the charger only reports energy, so Power, Current and Voltage stay `Unknown`. RFID is only checked after enabling `AuthCtrlr.Enabled` on the charger.
 
 ## [Evnex E Series & X Series Charging Stations](https://www.evnex.com/)
 (Ability to configure a custom OCPP server such as HA is being discontinued)
@@ -441,8 +451,9 @@ Tested on a Wallbox Pulsar Plus (firmware 6.13.6 and 6.14.7), with OCPP enabled 
 - With automatic measurand detection on, power and current readings stopped after an integration
   reload. Turn detection off and choose `Energy.Active.Import.Register`, `Power.Active.Import`,
   `Current.Import`, `Current.Offered` and `Voltage` by hand.
-- The charger stops sending readings between sessions, so power, current and offered current keep
-  showing the last session's values. Use them only while `sensor.<cpid>_status_connector` is `Charging`.
+- The charger stops sending readings between sessions. The integration sets power and current to 0
+  when a session ends, but offered current keeps the last session's value (for example 47 A while
+  idle). Use it only while `sensor.<cpid>_status_connector` is `Charging`.
 - The energy register dropped by about 1.7 kWh after the 6.13.6 to 6.14.7 firmware update.
   Utility meters fed by it should use `periodically_resetting: false` and keep `net_consumption`
   at its default (`false`), so the drop is ignored instead of being counted as a reset or subtracted.

@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, StrEnum
@@ -16,12 +16,18 @@ from homeassistant.components.persistent_notification import DOMAIN as PN_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.const import STATE_OK, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    STATE_OK,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.const import UnitOfTime
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import slugify
+from homeassistant.util.unit_conversion import EnergyConverter
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
@@ -267,6 +273,10 @@ class MeasurandValue:
     location: str | None
 
 
+class _DeferSchedule(Exception):
+    """Release the call lock before waiting for a pending control command."""
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -282,7 +292,7 @@ class ChargePoint(cp):
     ):
         """Instantiate a ChargePoint."""
 
-        super().__init__(id, connection, 10)
+        super().__init__(id, connection, charger.response_timeout)
         if version == OcppVersion.V16:
             self._call = callv16
             self._call_result = call_resultv16
@@ -324,9 +334,13 @@ class ChargePoint(cp):
         self.tasks = None
         self._session = None
         self._start_pending = True
+        self._pending_controls = 0
+        self._controls_done = asyncio.Event()
+        self._controls_done.set()
+        self._schedule_connections = {}
         self._reconnect_token = None
         self._retirement_tasks: set[asyncio.Task] = set()
-        self._charger_reports_session_energy = False
+        self._session_energy_sources: set[int] = set()
 
         # Connector-aware, but backwards compatible:
         self._metrics: _ConnectorAwareMetrics = _ConnectorAwareMetrics()
@@ -614,6 +628,65 @@ class ChargePoint(cp):
         clears station-wide profiles regardless of connector.
         """
         pass
+
+    async def call(self, payload, *args, **kwargs):
+        """Give stops and profile changes precedence over unsent schedule reads."""
+        if isinstance(
+            payload,
+            (
+                callv16.RemoteStopTransaction,
+                callv201.RequestStopTransaction,
+                callv16.SetChargingProfile,
+                callv201.SetChargingProfile,
+            ),
+        ):
+            # Register before python-ocpp awaits schema validation.
+            self._pending_controls += 1
+            self._controls_done.clear()
+            try:
+                return await super().call(payload, *args, **kwargs)
+            finally:
+                self._pending_controls -= 1
+                if not self._pending_controls:
+                    self._controls_done.set()
+
+        if not isinstance(
+            payload, (callv16.GetCompositeSchedule, callv201.GetCompositeSchedule)
+        ):
+            return await super().call(payload, *args, **kwargs)
+
+        task = asyncio.current_task()
+        self._schedule_connections[task] = (self._connection, self._reconnect_token)
+        try:
+            # The HA action's original timeout covers every wait and attempt.
+            while True:
+                await self._controls_done.wait()
+                try:
+                    return await super().call(payload, *args, **kwargs)
+                except _DeferSchedule:
+                    continue
+        finally:
+            del self._schedule_connections[task]
+
+    async def _send(self, message):
+        """Recheck under python-ocpp's call lock before sending any read bytes."""
+        target = self._schedule_connections.get(asyncio.current_task())
+        if target is not None:
+            connection, token = target
+            if self._connection is not connection or self._reconnect_token is not token:
+                raise HomeAssistantError(
+                    "Charger connection changed during schedule read"
+                )
+            if self._pending_controls:
+                # Waiting here would deadlock the control that needs this lock.
+                raise _DeferSchedule
+        await super()._send(message)
+
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Return the effective charging schedule reported by the charger."""
+        raise NotImplementedError
 
     async def set_station_charge_rate(
         self,
@@ -1209,6 +1282,9 @@ class ChargePoint(cp):
 
     def _register_boot_notification(self):
         self.charger_generation += 1
+        # A reboot may leave connector status unchanged. Push the new
+        # generation to non-polling entities even on an existing connection.
+        self.hass.async_create_task(self.update(self.settings.cpid))
         if self.triggered_boot_notification is False:
             self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
             if not self.post_connect_success:
@@ -1337,6 +1413,10 @@ class ChargePoint(cp):
         )
         # get the authorization list
         auth_list = config.get(CONF_AUTH_LIST, {})
+        # The YAML schema makes it a mapping of entry name -> entry; a plain
+        # list of entries is accepted too.
+        if isinstance(auth_list, Mapping):
+            auth_list = auth_list.values()
         # search for the entry, based on the id_tag
         auth_status = None
         for auth_entry in auth_list:
@@ -1344,16 +1424,12 @@ class ChargePoint(cp):
             if id_tag == id_entry:
                 # get the authorization status, use the default if not configured
                 auth_status = auth_entry.get(CONF_AUTH_STATUS, default_auth_status)
-                _LOGGER.debug(
-                    f"id_tag='{id_tag}' found in auth_list, authorization_status='{auth_status}'"
-                )
+                _LOGGER.debug("Card found in authorization list")
                 break
 
         if auth_status is None:
             auth_status = default_auth_status
-            _LOGGER.debug(
-                f"id_tag='{id_tag}' not found in auth_list, default authorization_status='{auth_status}'"
-            )
+            _LOGGER.debug("Card absent from authorization list, using default")
         return auth_status
 
     def _lookup_metric(self, measurand: str, conn_id: int):
@@ -1634,13 +1710,25 @@ class ChargePoint(cp):
             return measurand_value.value / 1000
         return measurand_value.value
 
+    def _energy_source(self, connector_id: int) -> int:
+        """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
+        return connector_id if self._ocpp_version == OcppVersion.V16 else 0
+
     def process_measurands(
         self,
         meter_values: list[list[MeasurandValue]],
         is_transaction: bool,
         connector_id: int = 0,
+        in_session: bool | None = None,
     ):
-        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent."""
+        """Process all values from OCPP 1.6 MeterValues or OCPP 2.0.1 TransactionEvent.
+
+        in_session: the values carry a transaction id, or were sent while a
+        transaction runs on their connector (for connector 0, on any), even if
+        they are not attributed to it. Defaults to is_transaction.
+        """
+        if in_session is None:
+            in_session = is_transaction
 
         # Only names that are strings, so a malformed one, which skipping
         # schema validation lets through, can't make this check fail
@@ -1656,6 +1744,13 @@ class ChargePoint(cp):
             }
         )
         for bucket in meter_values:
+            # Pre-scan: Count how many distinct phases are reported for the main energy register
+            eair_phases = set()
+            for v in bucket:
+                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
+                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
+                    eair_phases.add(v.phase)
+
             # --- Preselect best EAIR in this bucket (ignore Transaction.Begin) ---
             best_eair_idx = None
             best_pr = -1
@@ -1685,6 +1780,38 @@ class ChargePoint(cp):
                     continue
                 if kwh < 0.0 or kwh != kwh:
                     continue
+                # A charger can send a sample that is not attributed to the
+                # running transaction: one tagged with an id that is no longer
+                # the connector's (two StartTransactions seconds apart), or one
+                # with no id at all (#2233). On a charger that reports session
+                # energy in this measurand, it carries session energy. Below
+                # the lifetime total it cannot be the current total on any
+                # charger. Writing it would make the total_increasing sensor
+                # drop and climb back, and statistics count the whole lifetime
+                # total again on the way up. Chargers that report session
+                # energy send the lifetime total clock-aligned, so a
+                # Sample.Clock reading is always a candidate, and a
+                # clock-aligned total beside such a reading is still taken.
+                if self._eair_phase(
+                    sv.phase, eair_phases
+                ) is None and self._unattributed_session_energy(
+                    connector_id,
+                    kwh,
+                    HA_ENERGY_UNIT,
+                    ctx,
+                    is_transaction=is_transaction,
+                    in_session=in_session,
+                ):
+                    _LOGGER.debug(
+                        "%s[%s]: Energy.Active.Import.Register sample %s kWh "
+                        "during a transaction it is not attributed to is below "
+                        "the lifetime total. Treating it as session energy and "
+                        "not as the lifetime total.",
+                        self.id,
+                        connector_id,
+                        kwh,
+                    )
+                    continue
                 pr = 0
                 if ctx == ReadingContext.transaction_end.value:
                     pr = 3
@@ -1701,13 +1828,6 @@ class ChargePoint(cp):
 
             unprocessed: list[MeasurandValue] = []
 
-            # Pre-scan: Count how many distinct phases are reported for the main energy register
-            eair_phases = set()
-            for v in bucket:
-                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
-                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
-                    eair_phases.add(v.phase)
-
             for idx, sampled_value in enumerate(bucket):
                 measurand = sampled_value.measurand
                 value = sampled_value.value
@@ -1716,15 +1836,8 @@ class ChargePoint(cp):
                 location = sampled_value.location
                 context = sampled_value.context or ReadingContext.sample_periodic.value
 
-                # Strip the phase tag ONLY if a single-phase charger sends an isolated L1 or L1-N energy reading.
-                # If multiple phases exist (e.g., L1, L2), leave them intact so process_phases() can sum them.
-                normalized_measurand = measurand or DEFAULT_MEASURAND
-                if (
-                    normalized_measurand == DEFAULT_MEASURAND
-                    and phase in (Phase.l1.value, Phase.l1_n.value)
-                    and len(eair_phases) == 1
-                ):
-                    phase = None
+                if (measurand or DEFAULT_MEASURAND) == DEFAULT_MEASURAND:
+                    phase = self._eair_phase(phase, eair_phases)
 
                 # Backwards compatibility
                 if sampled_value.measurand is None:
@@ -1747,27 +1860,14 @@ class ChargePoint(cp):
 
                 if self._metrics[(connector_id, csess.meter_start)].value == 0:
                     # Charger reports Energy.Active.Import.Register directly as Session energy for transactions.
-                    self._charger_reports_session_energy = True
+                    self._session_energy_sources.add(self._energy_source(connector_id))
 
                 if phase is None:
                     is_eair = measurand == DEFAULT_MEASURAND
 
-                    # Determine if this is a single-connector charger (only if explicitly known)
-                    try:
-                        n_connectors = int(getattr(self, "num_connectors", 1) or 1)
-                    except Exception:
-                        n_connectors = 1
-
-                    single = n_connectors == 1
-
                     # Choose target connector id
                     if is_eair:
-                        if connector_id and connector_id > 0:
-                            # Always honor a positive connector_id for EAIR, even without txId
-                            target_cid = connector_id
-                        else:
-                            # connector_id == 0 or missing → map based on topology
-                            target_cid = 1 if single else 0
+                        target_cid = self._eair_target_connector(connector_id)
                     else:
                         target_cid = connector_id
 
@@ -1775,6 +1875,7 @@ class ChargePoint(cp):
                     if is_eair and idx != best_eair_idx:
                         continue
 
+                    source = self._energy_source(target_cid)
                     # A transaction-bound EAIR sample below meter_start cannot
                     # be a lifetime register reading: the charger is reporting
                     # SESSION energy in MeterValues while StartTransaction
@@ -1786,7 +1887,7 @@ class ChargePoint(cp):
                     if (
                         is_eair
                         and is_transaction
-                        and not self._charger_reports_session_energy
+                        and source not in self._session_energy_sources
                     ):
                         ms_metric = self._metrics[(target_cid, csess.meter_start)]
                         if (
@@ -1797,8 +1898,8 @@ class ChargePoint(cp):
                         ):
                             _LOGGER.warning(
                                 "%s[%s]: Energy.Active.Import.Register sample "
-                                "%s %s is below meter_start %s %s. Treating this "
-                                "charger as reporting session energy directly.",
+                                "%s %s is below meter_start %s %s. Treating the "
+                                "reading as session energy for this connector.",
                                 csess.session_energy,
                                 target_cid,
                                 value,
@@ -1806,7 +1907,7 @@ class ChargePoint(cp):
                                 ms_metric.value,
                                 ms_metric.unit,
                             )
-                            self._charger_reports_session_energy = True
+                            self._session_energy_sources.add(source)
 
                     # Determine whether to skip writing EAIR to the main metric:
                     # - Skip only if this is an EAIR reading,
@@ -1819,7 +1920,7 @@ class ChargePoint(cp):
                     # it is safe to write the metric normally.
                     skip_eair = (
                         is_eair
-                        and self._charger_reports_session_energy
+                        and source in self._session_energy_sources
                         and is_transaction
                     )
 
@@ -1837,7 +1938,7 @@ class ChargePoint(cp):
 
                     # Session handling, only for EAIR during a transaction (per-connector)
                     if is_transaction and is_eair:
-                        if self._charger_reports_session_energy:
+                        if source in self._session_energy_sources:
                             # Charger reports session energy directly; ignore Transaction.Begin.
                             if context != ReadingContext.transaction_begin.value:
                                 self._metrics[
@@ -1880,6 +1981,101 @@ class ChargePoint(cp):
             except TypeError:
                 self.process_phases(unprocessed)
 
+    @staticmethod
+    def _eair_phase(phase: str | None, eair_phases: set[str]) -> str | None:
+        """Return an energy register reading's phase as it is processed.
+
+        The tag is dropped only when a single-phase charger sends an isolated
+        L1 or L1-N reading. If several phases are reported (L1, L2, ...), they
+        are kept so process_phases() can sum them.
+        """
+        if phase in (Phase.l1.value, Phase.l1_n.value) and len(eair_phases) == 1:
+            return None
+        return phase
+
+    def _unattributed_session_energy(
+        self,
+        connector_id: int,
+        value: float,
+        unit: str | None,
+        context: str,
+        *,
+        is_transaction: bool,
+        in_session: bool,
+    ) -> bool:
+        """Return True if an energy register reading cannot be the current total.
+
+        The reading is in its connector's session but not attributed to its
+        transaction, is not clock-aligned, and is below the lifetime total. It is
+        session energy, or a stale reading, however the charger reports energy,
+        so no detected mode is needed: one detected after a restart, or on
+        another connector, could not decide it either.
+        """
+        if is_transaction or not in_session:
+            return False
+        if context == ReadingContext.sample_clock.value:
+            return False
+        target_cid = self._eair_target_connector(connector_id)
+        return self._below_lifetime_register(target_cid, value, unit)
+
+    def _eair_target_connector(self, connector_id: int) -> int:
+        """Return the connector an unphased energy register reading is filed under.
+
+        A positive connector id is always honoured, even without a transaction
+        id. Connector 0 or none maps by topology: connector 1 on a charger
+        known to have a single connector, else the main meter.
+        """
+        if connector_id and connector_id > 0:
+            return connector_id
+        return 1 if self._single_connector() else 0
+
+    def _single_connector(self) -> bool:
+        """Return False only if the charger is known to have several connectors."""
+        try:
+            n_connectors = int(getattr(self, "num_connectors", 1) or 1)
+        except Exception:
+            n_connectors = 1
+        return n_connectors == 1
+
+    def _below_lifetime_register(
+        self, connector_id: int, value: float, unit: str | None
+    ) -> bool:
+        """Return True if an energy reading is below the connector's lifetime total.
+
+        The reference is the last total taken, or before the first one after a
+        restart, the register sensor's state in Home Assistant. That state is in
+        the unit the sensor is shown in, kWh unless the user chose another, so
+        it is converted to kWh, and a unit that can't be leaves no reference.
+        """
+        metric = self._metrics[(connector_id, DEFAULT_MEASURAND)]
+        stored = metric.value if metric.unit == unit else None
+        if stored is None and unit == HA_ENERGY_UNIT:
+            stored = self._restored_register_kwh(connector_id)
+        return (
+            stored is not None
+            and stored > 0
+            and value < stored - SESSION_ENERGY_DETECT_TOLERANCE
+        )
+
+    def _restored_register_kwh(self, connector_id: int) -> float | None:
+        """Return the register sensor's state in Home Assistant in kWh, or None.
+
+        On a charger with several connectors, only the connector's own sensor
+        is its meter: the charger-wide one may belong to another.
+        """
+        st = self._get_ha_state(
+            DEFAULT_MEASURAND,
+            connector_id,
+            fallback=self._single_connector(),
+        )
+        if st is None:
+            return None
+        shown = st.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or HA_ENERGY_UNIT
+        try:
+            return EnergyConverter.convert(float(st.state), shown, HA_ENERGY_UNIT)
+        except (TypeError, ValueError, HomeAssistantError):
+            return None
+
     @property
     def supported_features(self) -> int:
         """Flag of Ocpp features that are supported."""
@@ -1900,6 +2096,21 @@ class ChargePoint(cp):
 
     def get_ha_metric(self, measurand: str, connector_id: int | None = None):
         """Return last known value in HA for given measurand, or None if not available."""
+        st = self._get_ha_state(measurand, connector_id)
+        return st.state if st is not None else None
+
+    def _get_ha_state(
+        self,
+        measurand: str,
+        connector_id: int | None = None,
+        *,
+        fallback: bool = True,
+    ):
+        """Return the measurand's last known state object in HA, or None.
+
+        fallback: for a positive connector id, also try the charger-wide
+        sensor when the connector has none.
+        """
         cpid = self.settings.cpid
         meas_slug = measurand.lower().replace(".", "_")
 
@@ -1907,7 +2118,8 @@ class ChargePoint(cp):
         connectors: list[int | None] = []
         if connector_id and connector_id > 0:
             connectors.append(connector_id)
-        connectors.append(None)
+        if fallback or not connectors:
+            connectors.append(None)
 
         # Resolve through the entity registry by unique_id, which survives
         # entities renamed by the user. The slugified entity id is the
@@ -1943,7 +2155,7 @@ class ChargePoint(cp):
                 st = None
 
             if st and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN, None):
-                return st.state
+                return st
 
         return None
 

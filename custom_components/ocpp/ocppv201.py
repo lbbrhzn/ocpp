@@ -841,6 +841,37 @@ class ChargePoint(cp):
             ClearChargingProfileStatusEnumType.unknown,
         )
 
+    async def get_composite_schedule(
+        self, conn_id: int, duration: int, charging_rate_unit: str | None
+    ) -> dict:
+        """Map the HA connector to its EVSE, reserving zero for the station."""
+        evse_id = 0
+        if conn_id:
+            # Building a map between NotifyReport parts can freeze the wrong EVSE order.
+            if self._connector_map_is_pending() or conn_id not in self._global_to_evse:
+                raise ServiceValidationError(f"No known EVSE for connector {conn_id}")
+            evse_id, _ = self._global_to_evse[conn_id]
+        req = call.GetCompositeSchedule(
+            evse_id=evse_id,
+            duration=duration,
+            charging_rate_unit=ChargingRateUnitEnumType(charging_rate_unit)
+            if charging_rate_unit
+            else None,
+        )
+        resp = await self.call(req, suppress=False)
+        schedule = resp.schedule
+        if schedule is not None and schedule["evse_id"] != evse_id:
+            raise HomeAssistantError("The charger returned a schedule for another EVSE")
+        return {
+            "status": resp.status,
+            "connector_id": conn_id,
+            "evse_id": evse_id,
+            "schedule_start": schedule["schedule_start"] if schedule else None,
+            "charging_schedule": schedule,
+            "status_info": resp.status_info,
+            "custom_data": resp.custom_data,
+        }
+
     async def prepare_session_limit(
         self,
         connector_id: int,
@@ -1258,7 +1289,7 @@ class ChargePoint(cp):
     def on_boot_notification(self, charging_station, reason, **kwargs):
         """Perform OCPP callback."""
         resp = call_result.BootNotification(
-            current_time=datetime.now(tz=UTC).isoformat(),
+            current_time=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             interval=10,
             status="Accepted",
         )
@@ -1318,10 +1349,9 @@ class ChargePoint(cp):
         now = datetime.now(tz=UTC)
         self._metrics[(0, cstat.heartbeat)].value = now
         self._async_refresh_metric_entities([cstat.heartbeat])
-        # Deliberately not mirrored: 1.6 replies with whole seconds
-        # (strftime %H:%M:%SZ); 2.0.1 keeps its pre-existing isoformat
-        # reply, microseconds and all - both are valid RFC 3339.
-        return call_result.Heartbeat(current_time=now.isoformat())
+        # Whole seconds, like the 1.6 handler: OCPP 2.0.1 allows at most three
+        # decimals in a dateTime, and isoformat() sends six.
+        return call_result.Heartbeat(current_time=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     def _report_evse_status(
         self,

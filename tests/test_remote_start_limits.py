@@ -1,0 +1,529 @@
+"""Exercise remote starts from the HA action to the OCPP wire."""
+
+import asyncio
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+
+from homeassistant.exceptions import HomeAssistantError
+from ocpp.messages import CallError, CallResult
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+import voluptuous as vol
+from websockets.protocol import State
+
+from custom_components.ocpp import _register_domain_services
+from custom_components.ocpp.api import CentralSystem
+from custom_components.ocpp.const import DOMAIN, ChargerSystemSettings
+from custom_components.ocpp.enums import HAChargerSession, Profiles
+from custom_components.ocpp.ocppv16 import ChargePoint as V16
+from custom_components.ocpp.ocppv201 import ChargePoint as V201
+
+from custom_components.ocpp.switch import SWITCHES, ChargePointSwitch
+
+from .const import MOCK_CONFIG_DATA
+from .test_v16_transaction_identity import _meter_values
+
+
+@pytest.fixture
+def station(hass):
+    """Attach a charge point to HA and simulate only its transport."""
+    entry = MockConfigEntry(domain=DOMAIN, data=deepcopy(MOCK_CONFIG_DATA))
+    entry.add_to_hass(hass)
+    central = CentralSystem(hass, entry)
+    hass.data[DOMAIN][entry.entry_id] = central
+    _register_domain_services(hass)
+
+    def attach(version=V16):
+        frames = []
+        conn = SimpleNamespace(
+            state=State.OPEN, subprotocol="ocpp2.0.1" if version is V201 else "ocpp1.6"
+        )
+        settings = ChargerSystemSettings("garage", 32, 60, 60, "", False, False, False)
+        cp = version("CP", conn, hass, entry, central.settings, settings)
+        cp._attr_supported_features = Profiles.SMART
+        cp._rate_units = (True, True)
+        cp._max_stack_level = 2
+        cp.num_connectors = 2
+        central.cpids["garage"] = "CP"
+        central.charge_points["CP"] = cp
+
+        async def send(message):
+            _, key, action, payload = json.loads(message)
+            frames.append((action, payload))
+            if conn.reply is None:
+                raise TimeoutError
+            if conn.reply == "error":
+                response = CallError(key, "NotSupported", "Start refused", {})
+            else:
+                response = CallResult(key, {"status": conn.reply})
+            cp._response_queue.put_nowait(response)
+
+        conn.send = send
+
+        async def start(reply="Accepted", **data):
+            conn.reply = reply
+            return await hass.services.async_call(
+                DOMAIN,
+                "start_transaction",
+                {"devid": "garage", **data},
+                blocking=True,
+            )
+
+        return cp, start, frames
+
+    return attach
+
+
+@pytest.mark.parametrize(
+    ("data", "unit", "value", "extra"),
+    [
+        ({"limit_watts": 6900}, "W", 6900, {}),
+        ({"limit_amps": "10.5", "duration": "60"}, "A", 10.5, {"duration": 60}),
+    ],
+)
+async def test_start_profile(station, data, unit, value, extra):
+    """Omit the transaction id and include duration only when requested."""
+    cp, start, frames = station()
+    await start(conn_id=2, **data)
+    assert frames == [
+        (
+            "RemoteStartTransaction",
+            {
+                "idTag": cp._remote_id_tag,
+                "connectorId": 2,
+                "chargingProfile": {
+                    "chargingProfileId": 4002,
+                    "stackLevel": 0,
+                    "chargingProfileKind": "Relative",
+                    "chargingProfilePurpose": "TxProfile",
+                    "chargingSchedule": {
+                        "chargingRateUnit": unit,
+                        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": value}],
+                        **extra,
+                    },
+                },
+            },
+        )
+    ]
+
+
+async def test_plain_start(station):
+    """An explicit start without limits works even without Smart Charging."""
+    cp, start, frames = station()
+    cp._attr_supported_features = Profiles.NONE
+    await start()
+    assert frames == [
+        ("RemoteStartTransaction", {"idTag": cp._remote_id_tag, "connectorId": 1})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("units", "data", "expected"),
+    [
+        ((False, True), {"limit_amps": 10}, ("W", 6900)),
+        ((True, False), {"limit_watts": 6900}, ("A", 10)),
+    ],
+)
+async def test_convert_start(station, units, data, expected):
+    """Honor the charger's supported unit and configured supply."""
+    cp, start, frames = station()
+    cp.settings.three_phase_supply = True
+    cp._rate_units = units
+    await start(**data)
+    schedule = frames[0][1]["chargingProfile"]["chargingSchedule"]
+    assert (
+        schedule["chargingRateUnit"],
+        schedule["chargingSchedulePeriod"][0]["limit"],
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"limit_amps": 10, "limit_watts": 6900},
+        {"duration": 60},
+        {"duration": 0, "limit_amps": 10},
+        {"duration": 1.5, "limit_watts": 6900},
+        {"conn_id": 0},
+        {"conn_id": 1.5},
+        {"limit_amps": False},
+        {"limit_watts": True},
+        {"limit_amps": 0},
+        {"limit_watts": -1},
+        {"limit_amps": float("inf")},
+        {"limit_amps": float("nan")},
+        {"limit_amps": 1.23},
+        {"limit_watt": 6900},
+        {"limit_amps": None},
+        {"devid": " "},
+    ],
+)
+async def test_invalid_start(station, data):
+    """Malformed inputs cannot trigger an unrestricted start."""
+    _, start, frames = station()
+    with pytest.raises(vol.Invalid):
+        await start(**data)
+    assert not frames
+
+
+@pytest.mark.parametrize("reply", ["Rejected", "error", None])
+async def test_no_retry(station, reply):
+    """The action must fail, even on a CALLERROR or timeout."""
+    _, start, frames = station()
+    with pytest.raises(HomeAssistantError):
+        await start(reply, limit_amps=10)
+    assert len(frames) == 1
+    assert "chargingProfile" in frames[0][1]
+
+
+async def test_unsupported(station):
+    """No frames when the protocol or smart charging is unsupported."""
+    cp, start, frames = station()
+    cp._attr_supported_features = Profiles.NONE
+    with pytest.raises(HomeAssistantError, match="Smart charging"):
+        await start(limit_amps=10)
+    assert not frames
+    _, start, frames = station(V201)
+    with pytest.raises(HomeAssistantError, match="OCPP 1.6"):
+        await start(limit_watts=6900)
+    assert not frames
+
+
+async def test_adjust_after_start(station):
+    """Keep the slider's id, transaction binding and higher priority."""
+    cp, start, frames = station()
+    await start(limit_amps=10)
+    cp._metrics[(1, HAChargerSession.transaction_id)].value = 42
+    await cp.set_session_limit(1, 8)
+    assert [action for action, _ in frames] == [
+        "RemoteStartTransaction",
+        "SetChargingProfile",
+    ]
+    initial = frames[0][1]["chargingProfile"]
+    adjusted = frames[1][1]["csChargingProfiles"]
+    assert initial["chargingProfileId"] == 4001
+    assert adjusted["chargingProfileId"] == 3001
+    assert adjusted["transactionId"] == 42
+    assert adjusted["stackLevel"] > initial["stackLevel"]
+
+
+async def test_zero_after_conversion(station):
+    """Reject a limit that would round to zero on a current-only station."""
+    cp, start, frames = station()
+    cp._rate_units = (True, False)
+    with pytest.raises(HomeAssistantError, match="after unit conversion"):
+        await start(limit_watts=1)
+    assert not frames
+
+
+def _watch_send_queue(cp):
+    """Signal when a start is waiting for the real send lock."""
+    waiting = asyncio.Event()
+
+    class Queue(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    cp._call_lock = Queue()
+    return waiting
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["socket", "reconnect", "boot", "offline", "cancel"])
+async def test_stale_remote_start(station, limit, change):
+    """Never carry an unsent start over to a different charger connection."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            if change == "socket":
+                cp._connection = SimpleNamespace(**vars(cp._connection))
+            elif change == "reconnect":
+                cp._reconnect_token = object()
+            elif change == "boot":
+                cp.charger_generation += 1
+            elif change == "offline":
+                cp.status = "unavailable"
+            else:
+                pending.cancel()
+        if change == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+                await pending
+    assert not frames
+    assert not cp._send_checks
+
+
+@pytest.mark.parametrize("change", ["connection", "session", "meter"])
+async def test_reconnect_during_start_profile(station, monkeypatch, change):
+    """Capture the connection before querying the supported units."""
+    cp, start, frames = station()
+    resolve = cp._resolve_charge_rate
+
+    async def reconnect(*args):
+        rate = await resolve(*args)
+        if change == "connection":
+            cp._connection = SimpleNamespace(**vars(cp._connection))
+        elif change == "meter":
+            cp.on_meter_values(**_meter_values(42))
+            assert cp.session_transaction_id(1) == "42"
+        else:
+            tx = cp.on_start_transaction(1, "test", 0).transaction_id
+            cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+        return rate
+
+    monkeypatch.setattr(cp, "_resolve_charge_rate", reconnect)
+    with pytest.raises(HomeAssistantError, match="Remote start not sent"):
+        await start(limit_watts=6900)
+    assert not frames
+    assert not cp._send_checks
+    if change == "meter":
+        cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", 42)
+    await start()
+    assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+
+
+@pytest.mark.parametrize("port", [1, 2])
+@pytest.mark.parametrize("limit", [None, 6900])
+@pytest.mark.parametrize("change", ["complete", "meter", "untagged"])
+async def test_intervening_session(station, port, limit, change):
+    """Only session changes on the requested connector invalidate a start."""
+    cp, _, frames = station()
+    cp._connection.reply = "Accepted"
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(cp.start_transaction(1, limit_watts=limit))
+            await waiting.wait()
+            if change == "complete":
+                tx = cp.on_start_transaction(port, "test", 0).transaction_id
+                cp.on_stop_transaction(100, "2026-12-18T07:15:00Z", tx)
+            else:
+                data = _meter_values(42)
+                data["connector_id"] = port
+                if change == "untagged":
+                    del data["transaction_id"]
+                cp.on_meter_values(**data)
+                assert cp.session_transaction_id(port) == (
+                    "42" if change == "meter" else None
+                )
+        if port == 1 and change != "untagged":
+            with pytest.raises(HomeAssistantError, match="session changed"):
+                await pending
+            assert not frames
+        else:
+            assert await pending
+            assert [action for action, _ in frames] == ["RemoteStartTransaction"]
+    assert not cp._send_checks
+
+
+@pytest.mark.parametrize("tag", ["00123", "Ab-19", "0" * 20])
+async def test_one_shot_tag(station, tag):
+    """The tag can accompany a profile and must never leak to the next start."""
+    cp, start, frames = station()
+    default = cp._remote_id_tag
+    await start(conn_id=2, id_tag=tag, limit_watts=6900, duration=60)
+    await start(conn_id=2)
+    first = frames[0][1]
+    assert first["idTag"] == tag
+    assert first["connectorId"] == 2
+    assert first["chargingProfile"]["chargingSchedule"] == {
+        "duration": 60,
+        "chargingRateUnit": "W",
+        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 6900}],
+    }
+    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 2, "idTag": default})
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, False, 123, "", " ", " a", "a ", "a\nb", "a" * 21]
+)
+async def test_invalid_tag(station, invalid):
+    """Never coerce an identifier or silently substitute the default."""
+    _, start, frames = station()
+    with pytest.raises(vol.Invalid):
+        await start(id_tag=invalid)
+    assert not frames
+
+
+async def test_tag_authorization(hass, station):
+    """Configured and default denials must prevent even the outgoing call."""
+    cp, start, frames = station()
+    hass.data[DOMAIN]["config"] = {
+        "default_authorization_status": "Invalid",
+        "authorization_list": {
+            "first": {"id_tag": "001", "authorization_status": "Accepted"},
+            "second": {"id_tag": "002", "authorization_status": "Blocked"},
+        },
+    }
+    for tag in ("002", "003"):
+        with pytest.raises(HomeAssistantError, match="not authorized"):
+            await start(id_tag=tag)
+    assert not frames
+    await start(id_tag="001")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "001"})]
+    assert cp.on_start_transaction(1, "001", 0).id_tag_info["status"] == "Accepted"
+    assert cp.on_start_transaction(2, "003", 0).id_tag_info["status"] == "Invalid"
+
+
+async def test_rejected_tag_no_retry(station):
+    """A rejected custom start is never retried under a different identity."""
+    cp, start, frames = station()
+    default = cp._remote_id_tag
+    with pytest.raises(HomeAssistantError, match="rejected"):
+        await start("Rejected", id_tag="car2")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "car2"})]
+    await start()
+    assert frames[-1][1]["idTag"] == default
+
+
+@pytest.mark.parametrize(("port", "flat"), [(1, True), (2, False)])
+async def test_remote_start_target(hass, station, port, flat):
+    """Use the same address for the charge switch and the action."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    cp.num_connectors = 1 if flat else 2
+    switch = ChargePointSwitch(central, "garage", SWITCHES[0], port, flat)
+    await switch.async_update()
+    attrs = switch.extra_state_attributes
+    assert attrs == {
+        "devid": "garage",
+        "conn_id": port,
+        "charger_generation": cp.charger_generation,
+        "transaction_id": None,
+    }
+    other = ChargePointSwitch(central, "garage", SWITCHES[1])
+    await other.async_update()
+    assert other.extra_state_attributes is None
+    await start(devid=attrs["devid"], conn_id=attrs["conn_id"], id_tag="001")
+    assert frames == [("RemoteStartTransaction", {"connectorId": port, "idTag": "001"})]
+    tx = cp.on_start_transaction(port, "001", 0)
+    await switch.async_update()
+    assert switch.extra_state_attributes["transaction_id"] == str(tx.transaction_id)
+
+
+@pytest.mark.parametrize("limit", [None, 6900])
+async def test_tag_revoked_while_queued(hass, station, limit):
+    """The authorization policy at dispatch takes precedence over an earlier check."""
+    cp, start, frames = station()
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            options = {"limit_watts": limit} if limit else {}
+            pending = asyncio.create_task(start(id_tag="001", **options))
+            await waiting.wait()
+            hass.data[DOMAIN]["config"] = {
+                "default_authorization_status": "Accepted",
+                "authorization_list": {
+                    "car": {"id_tag": "001", "authorization_status": "Blocked"}
+                },
+            }
+        with pytest.raises(HomeAssistantError, match="not authorized"):
+            await pending
+    assert not frames
+    await start(id_tag="002")
+    assert frames == [("RemoteStartTransaction", {"connectorId": 1, "idTag": "002"})]
+
+
+async def test_tagged_target_collision(hass, station):
+    """A raw identity must not intercept or ambiguously receive a supplied tag."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(devid="CP", id_tag="001")
+    central.cpids["shed"] = "garage"
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    del central.cpids["shed"]
+    central.charge_points["garage"] = object()
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    assert frames == []
+    await start()
+    assert frames[0][1]["idTag"] == cp._remote_id_tag
+    del central.charge_points["CP"]
+    central.charge_points["garage"] = cp
+    central.cpids["garage"] = "garage"
+    await start(id_tag="001")
+    assert frames[1][1]["idTag"] == "001"
+
+
+async def test_denied_tag_before_profile_discovery(hass, station, monkeypatch):
+    """Do not query charger capabilities for a denied RFID start."""
+    from unittest.mock import AsyncMock
+
+    cp, start, frames = station()
+    resolve = AsyncMock()
+    monkeypatch.setattr(cp, "_resolve_charge_rate", resolve)
+    hass.data[DOMAIN]["config"] = {"default_authorization_status": "Blocked"}
+    with pytest.raises(HomeAssistantError, match="not authorized"):
+        await start(id_tag="001", limit_amps=10)
+    resolve.assert_not_awaited()
+    assert not frames
+
+
+@pytest.mark.parametrize("change", ["collision", "replaced", "moved", "unloaded"])
+async def test_tag_target_while_queued(hass, station, change):
+    """The selected HA identity may become ambiguous or change before dispatch."""
+    cp, start, frames = station()
+    central = next(
+        v for v in hass.data[DOMAIN].values() if isinstance(v, CentralSystem)
+    )
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(start(id_tag="001", limit_watts=6900))
+            await waiting.wait()
+            if change == "collision":
+                central.cpids["shed"] = "garage"
+            elif change == "replaced":
+                central.charge_points["CP"] = object()
+            elif change == "moved":
+                central.cpids["garage"] = "other"
+                central.charge_points["other"] = cp
+            else:
+                hass.data[DOMAIN] = {}
+        with pytest.raises(HomeAssistantError):
+            await pending
+    assert not frames
+
+
+@pytest.mark.parametrize("address", [" garage ", "garage\n", 12])
+async def test_exact_address_for_tagged_starts(station, address):
+    """Do not strip or coerce a tagged destination into another identifier."""
+    _, start, frames = station()
+    with pytest.raises(vol.Invalid):
+        await start(devid=address, id_tag="001")
+    assert not frames
+    await start(devid=" garage ")
+    assert len(frames) == 1
+
+
+async def test_tag_collision_across_central_systems(hass, station):
+    """Reject an alias in another system without changing plain starts."""
+    cp, start, frames = station()
+    entry = MockConfigEntry(domain=DOMAIN, data=deepcopy(MOCK_CONFIG_DATA))
+    entry.add_to_hass(hass)
+    other = CentralSystem(hass, entry)
+    hass.data[DOMAIN][entry.entry_id] = other
+    other.cpids["shed"] = "garage"
+    with pytest.raises(HomeAssistantError, match="unambiguous"):
+        await start(id_tag="001")
+    assert not frames
+    await start()
+    assert frames[0][1]["idTag"] == cp._remote_id_tag
+    other.cpids["shed"] = "Other"
+    await start(id_tag="001")
+    assert frames[1] == ("RemoteStartTransaction", {"connectorId": 1, "idTag": "001"})

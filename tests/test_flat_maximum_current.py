@@ -629,6 +629,9 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     await entity.async_set_native_value(10)
     assert entity.native_value == 10
+    assert (
+        hass.states.get(entity.entity_id).attributes["profile_purpose"] == "TxProfile"
+    )
     profile = sent[-1].cs_charging_profiles
     assert sent[-1].connector_id == 1
     assert profile["chargingProfileId"] == 3001
@@ -992,6 +995,7 @@ async def test_default_profile_session_entity_waits_for_the_evse_mapping_on_201(
     [
         ({"profile_purpose": "TxDefaultProfile"}, 12),
         ({"transaction_id": "55", "profile_id": 3001}, None),
+        ({"profile_purpose": "TxProfile", "transaction_id": "55"}, None),
         ({}, None),
     ],
 )
@@ -1050,3 +1054,129 @@ async def test_default_profile_session_entity_saves_only_what_was_accepted(
         await task
     assert entity.native_value == 32
     assert hass.states.get(entity.entity_id).state == "32.0"
+
+
+@pytest.mark.parametrize("queue", ["entity", "ocpp"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stop",
+        "replace",
+        "reconnect",
+        "boot",
+        "held",
+        "reuse",
+        "initialize",
+        "retiring",
+        "cancel",
+        "mismatch",
+    ],
+)
+async def test_queued_session_limit_stays_with_its_session(
+    hass, flat_entry, setup_flat, queue, change
+):
+    """Neither queue may transfer a waiting limit to another session."""
+    from ocpp.messages import CallResult
+
+    _configure(hass, flat_entry, num_connectors=1)
+    central = await setup_flat()
+    entity = _session_number(hass)
+    cp = _attach_protocol(hass, flat_entry, central)
+    _charging(cp, 1, 55)
+    if change != "initialize":
+        cp._tx_started_at[1] = 100
+    cp._rate_units = (True, True)
+    cp._max_stack_level = 2
+    frames = []
+
+    async def send(message):
+        _, key, action, payload = json.loads(message)
+        frames.append((action, payload))
+        cp._response_queue.put_nowait(CallResult(key, {"status": "Accepted"}))
+
+    cp._connection.send = send
+    waiting = asyncio.Event()
+
+    class Queue(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    lock = Queue()
+    if queue == "entity":
+        entity._operation_lock = lock
+    else:
+        cp._call_lock = lock
+    async with asyncio.timeout(3):
+        async with lock:
+            pending = asyncio.create_task(entity.async_set_native_value(8))
+            await waiting.wait()
+            if change == "stop":
+                _charging(cp, 1, None)
+            elif change == "replace":
+                _charging(cp, 1, 56)
+            elif change == "reconnect":
+                cp._connection = SimpleNamespace(**vars(cp._connection))
+            elif change == "retiring":
+                cp._reconnect_token = object()
+            elif change == "mismatch":
+                cp._active_tx[1] = 56
+            elif change == "cancel":
+                pending.cancel()
+            elif change == "boot":
+                cp.charger_generation += 1
+            elif change == "held":
+                cp._tx_indeterminate.add(1)
+            elif change == "initialize":
+                cp._ensure_session_start(1, 55)
+                assert cp._tx_started_at[1] is not None
+            else:
+                cp._tx_started_at[1] = 200
+        if change == "initialize":
+            await pending
+            assert not cp._send_checks
+            assert len(frames) == 1
+            action, payload = frames[0]
+            assert action == "SetChargingProfile"
+            assert payload["connectorId"] == 1
+            assert payload["csChargingProfiles"]["transactionId"] == 55
+            assert entity.native_value == 8
+            return
+        error = asyncio.CancelledError if change == "cancel" else HomeAssistantError
+        with pytest.raises(error):
+            await pending
+    assert not cp._send_checks
+    assert frames == []
+    assert entity.native_value is None
+
+    cp._tx_indeterminate.clear()
+    _charging(cp, 1, 57)
+    await entity.async_set_native_value(9)
+    assert len(frames) == 1
+    action, payload = frames[0]
+    assert action == "SetChargingProfile"
+    assert payload["connectorId"] == 1
+    assert payload["csChargingProfiles"]["transactionId"] == 57
+    assert entity.native_value == 9
+
+
+async def test_queued_session_limit_rejects_replaced_charger(
+    hass, flat_entry, setup_flat
+):
+    """A rebuilt charger with the same name and transaction is a different target."""
+    _configure(hass, flat_entry, num_connectors=1)
+    central = await setup_flat()
+    entity = _session_number(hass)
+    original = _attach_protocol(hass, flat_entry, central)
+    _charging(original, 1, 55)
+    async with entity._operation_lock:
+        pending = asyncio.create_task(entity.async_set_native_value(8))
+        await asyncio.sleep(0)
+        replacement = _attach_protocol(hass, flat_entry, central)
+        _charging(replacement, 1, 55)
+        replacement.set_session_limit = AsyncMock(return_value=True)
+    with pytest.raises(HomeAssistantError, match="Charger changed"):
+        await pending
+    replacement.set_session_limit.assert_not_awaited()
+    assert entity.native_value is None

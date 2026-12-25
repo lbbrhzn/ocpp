@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 import contextlib
+from dataclasses import replace
+import hmac
+from http import HTTPStatus
 import json
 import logging
 import re
@@ -15,14 +20,21 @@ from homeassistant.core import HomeAssistant, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
+from ocpp.exceptions import OCPPError
+from websockets.exceptions import ConnectionClosed
 from websockets import Subprotocol, NegotiationError
 import websockets.server
 from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import InvalidHeader
+from websockets.headers import build_www_authenticate_basic, parse_authorization_basic
+from websockets.http11 import Request, Response
 
 from .ocppv16 import ChargePoint as ChargePointv16
 from .ocppv201 import ChargePoint as ChargePointv201
 
 from .const import (
+    CONF_AUTHORIZATION_KEY,
+    DEFAULT_AUTHORIZATION_KEY,
     CentralSystemSettings,
     DOMAIN,
     FOUND_CONNECTORS,
@@ -41,9 +53,36 @@ from .enums import (
 from .chargepoint import SetVariableResult
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+# Per-connector session metrics: read from the connectors before connector 0.
+_SESSION_METRICS: frozenset[str] = frozenset(m.value for m in csess)
+
+
+class RedactAuthorization(logging.Filter):
+    """Hide the credentials in the request headers websockets logs at debug level."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Replace the value of an Authorization header line."""
+        if (
+            isinstance(record.args, tuple)
+            and len(record.args) == 2
+            and str(record.args[0]).lower() in ("authorization", "proxy-authorization")
+        ):
+            record.args = (record.args[0], "[redacted]")
+        return True
+
+
+# With debug logging on, websockets logs every request header, including a charger's
+# Basic credentials. The server logs through this child of "websockets.server", so
+# enabling "websockets" debug logging still shows the handshake, without the key.
+_WS_LOGGER: logging.Logger = logging.getLogger("websockets.server.ocpp")
+_WS_LOGGER.addFilter(RedactAuthorization())
 # Uncomment these when Debugging
 # logging.getLogger("asyncio").setLevel(logging.DEBUG)
 # logging.getLogger("websockets").setLevel(logging.DEBUG)
+
+# Schedule reads share the OCPP call lock with stop and limit commands.
+_SCHEDULE_READ_TIMEOUT = 1.0
 
 UFW_SERVICE_DATA_SCHEMA = vol.Schema(
     {
@@ -65,6 +104,19 @@ GCONF_SERVICE_DATA_SCHEMA = vol.Schema(
         vol.Optional("ocpp_key"): cv.string,
     }
 )
+
+# Reject fractional inputs instead of silently querying a different connector.
+_SCHEDULE_INTEGER = vol.All(cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int))
+GCS_SERVICE_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Optional("devid"): cv.string,
+        vol.Optional("conn_id", default=1): _SCHEDULE_INTEGER,
+        vol.Optional("duration", default=3600): vol.All(
+            _SCHEDULE_INTEGER, vol.Range(min=1)
+        ),
+        vol.Optional("charging_rate_unit"): vol.In(("A", "W")),
+    }
+)
 GDIAG_SERVICE_DATA_SCHEMA = vol.Schema(
     {
         vol.Optional("devid"): cv.string,
@@ -78,6 +130,59 @@ TRANS_SERVICE_DATA_SCHEMA = vol.Schema(
         vol.Optional("message_id"): cv.string,
         vol.Optional("data"): cv.string,
     }
+)
+# Avoid truncating a fractional connector, duration or watt limit.
+_START_INTEGER = vol.All(
+    cv.string, vol.Match(r"^[0-9]+$"), vol.Coerce(int), vol.Range(min=1)
+)
+
+
+def _start_tag(value: str) -> str:
+    """Preserve the exact OCPP 1.6 identifier, including leading zeroes."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 20
+        or not value.isprintable()
+        or value != value.strip()
+    ):
+        raise vol.Invalid("Expected a printable ID tag of 1 to 20 characters")
+    return value
+
+
+def _validate_start(data: dict) -> dict:
+    """Require a charging limit when a schedule duration is supplied."""
+    if "duration" in data and not ("limit_amps" in data or "limit_watts" in data):
+        raise vol.Invalid("duration requires limit_amps or limit_watts")
+    return data
+
+
+def _exact_tagged_address(data):
+    """Do not coerce a tagged request into a different charger address."""
+    if isinstance(data, dict) and "id_tag" in data:
+        address = data.get("devid")
+        if not isinstance(address, str) or address != address.strip():
+            raise vol.Invalid("Use the exact HA charger ID for a tagged start")
+    return data
+
+
+START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
+    vol.All(
+        _exact_tagged_address,
+        {
+            vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
+            vol.Optional("conn_id", default=1): _START_INTEGER,
+            vol.Optional("id_tag"): _start_tag,
+            vol.Exclusive("limit_amps", "limit"): vol.All(
+                cv.string,
+                vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
+                vol.Coerce(float),
+                vol.Range(min=0.1, max=float("inf"), max_included=False),
+            ),
+            vol.Exclusive("limit_watts", "limit"): _START_INTEGER,
+            vol.Optional("duration"): _START_INTEGER,
+        },
+        _validate_start,
+    )
 )
 CHRGR_SERVICE_DATA_SCHEMA = vol.Schema(
     {
@@ -154,6 +259,19 @@ def _json_error_message(error: json.JSONDecodeError) -> str:
     return f"invalid JSON: {error.msg} at line {error.lineno}, column {error.colno}"
 
 
+def redact_authorization_keys(cpids: list) -> list:
+    """Return the charger configs with each authorization key hidden, for logging."""
+    return [
+        {
+            cp_id: {**settings, CONF_AUTHORIZATION_KEY: "**REDACTED**"}
+            if settings.get(CONF_AUTHORIZATION_KEY)
+            else settings
+            for cp_id, settings in cpid.items()
+        }
+        for cpid in cpids
+    ]
+
+
 def _parse_custom_profile(custom_profile: dict | str, cp_id: str) -> dict:
     """Return a custom profile mapping, preserving valid JSON verbatim."""
     if isinstance(custom_profile, dict):
@@ -218,6 +336,7 @@ class CentralSystem:
         self._server = None
         self.id = self.settings.csid
         self.charge_points = {}  # uses cp_id as reference to charger instance
+        self._schedule_reads: set[str] = set()
         self.cpids = {}  # dict of {cpid:cp_id}
         self.connections = 0
         # Whether async_setup_entry forwarded the entity platforms. Unload
@@ -274,6 +393,8 @@ class CentralSystem:
             ping_timeout=None,
             close_timeout=self.settings.websocket_close_timeout,
             ssl=self.ssl_context,
+            process_request=self.process_request,
+            logger=_WS_LOGGER,
         )
         self._server = server
         return self
@@ -367,6 +488,49 @@ class CentralSystem:
             cp_id, websocket, self.hass, self.entry, self.settings, cp_settings
         )
 
+    @staticmethod
+    def charger_id_from_path(path: str) -> str:
+        """Return the charger id, the last segment of the websocket path."""
+        cp_id = path.strip("/")
+        return cp_id[cp_id.rfind("/") + 1 :]
+
+    def authorization_key(self, cp_id: str) -> str:
+        """Return the authorization key configured for a charger, if any."""
+        for cfg in self.settings.cpids:
+            if settings := cfg.get(cp_id):
+                return settings.get(CONF_AUTHORIZATION_KEY, DEFAULT_AUTHORIZATION_KEY)
+        return DEFAULT_AUTHORIZATION_KEY
+
+    def process_request(
+        self, connection: ServerConnection, request: Request
+    ) -> Response | None:
+        """Check HTTP Basic authentication for chargers with an authorization key.
+
+        This is OCPP Security Profile 1 (ws) and 2 (wss): the username is the
+        charger id and the password its authorization key. It runs before the
+        websocket handshake, so a connection with missing or wrong credentials
+        never reaches on_connect and cannot replace the charger's session.
+        """
+        cp_id = self.charger_id_from_path(request.path)
+        if not (key := self.authorization_key(cp_id)):
+            return None
+        try:
+            username, password = parse_authorization_basic(
+                request.headers["Authorization"]
+            )
+            password_bytes = password.encode()
+        # UnicodeError covers both versions websockets allows: 14.x decodes the password
+        # as strict UTF-8 and raises UnicodeDecodeError; later versions keep the bytes as
+        # surrogates, so encoding the password raises UnicodeEncodeError.
+        except (LookupError, InvalidHeader, UnicodeError):
+            username, password_bytes = "", b""
+        if username == cp_id and hmac.compare_digest(password_bytes, key.encode()):
+            return None
+        _LOGGER.warning("Rejected charger %s: missing or wrong credentials", cp_id)
+        response = connection.respond(HTTPStatus.UNAUTHORIZED, "Invalid credentials\n")
+        response.headers["WWW-Authenticate"] = build_www_authenticate_basic("OCPP")
+        return response
+
     async def on_connect(self, websocket: ServerConnection):
         """Request handler executed for every new OCPP connection."""
         if websocket.subprotocol is not None:
@@ -377,8 +541,7 @@ class CentralSystem:
             )
 
         _LOGGER.info(f"Charger websocket path={websocket.request.path}")
-        cp_id = websocket.request.path.strip("/")
-        cp_id = cp_id[cp_id.rfind("/") + 1 :]
+        cp_id = self.charger_id_from_path(websocket.request.path)
         if cp_id not in self.charge_points:
             try:
                 config_flow = False
@@ -394,7 +557,11 @@ class CentralSystem:
                         _LOGGER.info(
                             f"Charger match found for {cp_settings.cpid}:{cp_id}"
                         )
-                        _LOGGER.debug(f"Central settings: {self.settings}")
+                        settings = replace(
+                            self.settings,
+                            cpids=redact_authorization_keys(self.settings.cpids),
+                        )
+                        _LOGGER.debug(f"Central settings: {settings}")
 
                 if not config_flow:
                     # discovery_info for flow
@@ -507,7 +674,20 @@ class CentralSystem:
             conn = self._norm_conn(connector_id)
             return _try_val((conn, measurand))
 
-        # 2) No connector_id: try CHARGER level (conn=0)
+        # 2) A session metric (transaction id, meter start, session energy and
+        # time) belongs to a connector, never to the charge point. Connector 0
+        # holds a placeholder for it: on 1.6 its transaction id is settled to 0
+        # by the station meter's MeterValues (#2170), and its meter start is
+        # restored once and never updated. Read first, either one hid the
+        # running session from the charger-level sensor of a single-connector
+        # charger for good, so the connectors come first here.
+        if measurand in _SESSION_METRICS:
+            for c in range(1, int(n_connectors) + 1):
+                val = _try_val((c, measurand))
+                if val is not None:
+                    return val
+
+        # 3) No connector_id: try CHARGER level (conn=0)
         val = _try_val((0, measurand))
         if val is not None:
             return val
@@ -804,6 +984,23 @@ class CentralSystem:
             return False
         return True
 
+    def session_limit_check(self, id: str, connector_id: int):
+        """Bind a queued slider change to its original OCPP 1.6 charger."""
+        cp_id = self.cpids.get(id, id)
+        cp = self.charge_points.get(cp_id)
+        if not isinstance(cp, ChargePointv16):
+            return None
+        check_session = cp.session_limit_check(connector_id)
+
+        def check() -> None:
+            if self.charge_points.get(self.cpids.get(id, id)) is not cp:
+                raise HomeAssistantError(
+                    "Charger changed while session limit was queued"
+                )
+            check_session()
+
+        return check
+
     async def set_session_charge_rate_amps(
         self,
         id: str,
@@ -879,22 +1076,31 @@ class CentralSystem:
 
         resp = False
         if cp_id in self.charge_points:
-            if service_name == csvcs.service_availability.name:
-                resp = await self.charge_points[cp_id].set_availability(
-                    state, connector_id=connector_id
-                )
-            if service_name == csvcs.service_charge_start.name:
-                resp = await self.charge_points[cp_id].start_transaction(
-                    connector_id=connector_id
-                )
-            if service_name == csvcs.service_charge_stop.name:
-                resp = await self.charge_points[cp_id].stop_transaction(
-                    connector_id=connector_id
-                )
-            if service_name == csvcs.service_reset.name:
-                resp = await self.charge_points[cp_id].reset()
-            if service_name == csvcs.service_unlock.name:
-                resp = await self.charge_points[cp_id].unlock(connector_id=connector_id)
+            try:
+                if service_name == csvcs.service_availability.name:
+                    resp = await self.charge_points[cp_id].set_availability(
+                        state, connector_id=connector_id
+                    )
+                if service_name == csvcs.service_charge_start.name:
+                    resp = await self.charge_points[cp_id].start_transaction(
+                        connector_id=connector_id
+                    )
+                if service_name == csvcs.service_charge_stop.name:
+                    resp = await self.charge_points[cp_id].stop_transaction(
+                        connector_id=connector_id
+                    )
+                if service_name == csvcs.service_reset.name:
+                    resp = await self.charge_points[cp_id].reset()
+                if service_name == csvcs.service_unlock.name:
+                    resp = await self.charge_points[cp_id].unlock(
+                        connector_id=connector_id
+                    )
+            except TimeoutError as ex:
+                # A charger that doesn't answer is reported to the caller instead
+                # of surfacing as an unexpected exception in Home Assistant.
+                raise HomeAssistantError(
+                    f"the charger did not answer the {service_name} request"
+                ) from ex
         return resp
 
     def device_info(self):
@@ -903,7 +1109,10 @@ class CentralSystem:
             "identifiers": {(DOMAIN, self.id)},
         }
 
-    def check_charger_available(func):
+    @staticmethod
+    def check_charger_available(
+        func: Callable[..., Awaitable],
+    ) -> Callable[..., Awaitable]:
         """Check charger is available before executing service with Decorator."""
 
         async def wrapper(self, call, *args, **kwargs):
@@ -970,6 +1179,31 @@ class CentralSystem:
         await cp.data_transfer(vendor, message, data)
 
     @check_charger_available
+    async def handle_start_transaction(self, call, cp, *, check_target=None):
+        """Send one start request and surface failures to the caller."""
+        if not isinstance(cp, ChargePointv16):
+            raise HomeAssistantError("start_transaction requires OCPP 1.6")
+        try:
+            accepted = await cp.start_transaction(
+                connector_id=call.data["conn_id"],
+                id_tag=call.data.get("id_tag"),
+                check_target=check_target,
+                limit_amps=call.data.get("limit_amps"),
+                limit_watts=call.data.get("limit_watts"),
+                duration=call.data.get("duration"),
+            )
+        except TimeoutError as ex:
+            raise HomeAssistantError(
+                "The charger did not answer RemoteStartTransaction"
+            ) from ex
+        except HomeAssistantError:
+            raise
+        except Exception as ex:
+            raise HomeAssistantError("RemoteStartTransaction failed") from ex
+        if not accepted:
+            raise HomeAssistantError("The charger rejected RemoteStartTransaction")
+
+    @check_charger_available
     async def handle_set_charge_rate(self, call, cp):
         """Handle the charge-rate service call."""
         amps = call.data.get("limit_amps", None)
@@ -998,3 +1232,28 @@ class CentralSystem:
         key = call.data.get("ocpp_key", "")
         value = await cp.get_configuration(key)
         return {"value": value}
+
+    @check_charger_available
+    async def handle_get_composite_schedule(self, call, cp) -> ServiceResponse:
+        """Handle the get composite schedule service call."""
+        # Key by the resolved charger so using a different alias cannot queue
+        # more reads. Check and reserve before the first await.
+        if cp.id in self._schedule_reads:
+            raise HomeAssistantError(
+                "GetCompositeSchedule already in progress for this charger"
+            )
+        self._schedule_reads.add(cp.id)
+        try:
+            # Include time queued behind another command in the read budget.
+            async with asyncio.timeout(_SCHEDULE_READ_TIMEOUT):
+                return await cp.get_composite_schedule(
+                    conn_id=call.data["conn_id"],
+                    duration=call.data["duration"],
+                    charging_rate_unit=call.data.get("charging_rate_unit"),
+                )
+        except TimeoutError as ex:
+            raise HomeAssistantError("GetCompositeSchedule timed out") from ex
+        except (OCPPError, ConnectionClosed) as ex:
+            raise HomeAssistantError(f"GetCompositeSchedule failed: {ex}") from ex
+        finally:
+            self._schedule_reads.discard(cp.id)
