@@ -104,6 +104,19 @@ async def test_phase_sum_just_below_start_is_not_session_energy(
     assert session.value == pytest.approx(10)
 
 
+async def test_first_session_sum_above_half_of_the_start(hass):
+    """A large first session reading on a new meter is not an old total."""
+    cp, register = await _charger(hass, 10)
+    tx = cp.on_start_transaction(1, "A", 10000).transaction_id
+    for reading in (2, 4, 7):
+        _report(cp, [_sample(reading, p) for p in PHASES], tx=tx)
+        assert cp._metrics[(1, Session.session_energy)].value == 3 * reading
+        assert register.value == 10
+    cp.on_stop_transaction(31000, "2026-12-19T18:04:57Z", tx)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, Session.session_energy)].value == 21
+
+
 async def test_phase_sum_far_below_start_is_session_energy(hass):
     """Session energy by phase stays in session mode through the stop."""
     cp, register = await _charger(hass)

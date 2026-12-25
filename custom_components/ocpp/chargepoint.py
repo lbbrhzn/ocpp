@@ -100,6 +100,8 @@ _PHASE_KEY_GROUPS = (
 
 # Allow 10 Wh quantization in EAIR samples versus meterStart reported in Wh.
 SESSION_ENERGY_DETECT_TOLERANCE = 0.01  # kWh
+# Three phases rounded down to whole kWh lose less than this in total.
+PHASE_ROUNDING_TOLERANCE = 3.0  # kWh
 
 SESSION_PROFILE_BASE_ID = 3000
 
@@ -2124,12 +2126,16 @@ class ChargePoint(cp):
                             and value
                             < ms_metric.value - SESSION_ENERGY_DETECT_TOLERANCE
                         )
-                        # Three rounded phases can add up to less than
-                        # meter_start, and so can a delayed group. Only a sum
-                        # far below it is session energy. A closer one is an
-                        # old total, which must not lower a newer one.
+                        # Rounded phases can add up to slightly less than
+                        # meter_start. Such a sum is an old total, which must
+                        # not lower a newer one. Any other sum below it is
+                        # session energy. So is less than half of it, on a
+                        # meter that has not counted much yet.
                         old_total = (
-                            below_start and is_sum and 2 * value >= ms_metric.value
+                            below_start
+                            and is_sum
+                            and value > ms_metric.value - PHASE_ROUNDING_TOLERANCE
+                            and 2 * value >= ms_metric.value
                         )
                         if old_total and self._below_lifetime_register(
                             target_cid, value, unit
