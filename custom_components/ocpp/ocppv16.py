@@ -467,6 +467,30 @@ class ChargePoint(cp):
             return live[0]
         return None
 
+    def _persisted_stop_connector(self, transaction_id: int) -> int | None:
+        """Return connector 1 when a queued stop closes its sole stored session."""
+        tx = int(transaction_id or 0)
+        if (
+            tx <= 0
+            or self.settings.num_connectors != 1
+            or self.num_connectors != 1
+            or self._live_connectors()
+        ):
+            return None
+        if list(self._persisted_tx) != [1] or self._persisted_tx[1][0] != tx:
+            return None
+        for key in ((1, csess.transaction_id), (1, csess.meter_start)):
+            metric = self._metrics.get(key)
+            if metric is not None and metric.value is not None:
+                return None
+        try:
+            ha_tx = int(self.get_ha_metric(csess.transaction_id, 1))
+        except (TypeError, ValueError):
+            ha_tx = 0
+        if ha_tx > tx:
+            return None
+        return 1
+
     def _clear_transaction_state(
         self, connector_id: int, transaction_id: int, stop_reason=None
     ) -> None:
@@ -2307,6 +2331,9 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         conn = self._resolve_stop_connector(transaction_id)
+        from_store = conn is None
+        if from_store:
+            conn = self._persisted_stop_connector(transaction_id)
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
@@ -2354,7 +2381,10 @@ class ChargePoint(cp):
             conn, transaction_id, kwargs.get(om.reason.name, None)
         )
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
+        # A saved meter start of 0 marks a charger that reports session energy
+        # itself, while meterStop can still be its lifetime total.
+        if not (from_store and self._metrics[(conn, csess.meter_start)].value == 0):
+            self._apply_stop_energy(conn, meter_stop)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()

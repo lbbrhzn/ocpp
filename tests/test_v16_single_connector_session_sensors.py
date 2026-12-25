@@ -21,6 +21,7 @@ import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.ocpp import ocppv16
+from custom_components.ocpp.const import DEFAULT_MEASURAND
 from custom_components.ocpp.enums import HAChargerSession as csess
 
 from .test_v16_transaction_identity import (
@@ -535,3 +536,311 @@ async def test_an_unusable_meter_start_is_not_persisted(hass, frozen_time, value
         "tx_id": tx,
         "started_at": NOW,
     }
+
+
+@pytest.mark.parametrize("ha_tx", ["4242", "4241", "0", None, "bad"])
+async def test_queued_stop_first_closes_the_saved_session(
+    hass, hass_storage, frozen_time, ha_tx
+):
+    """A queued stop arriving first closes connector 1's saved session."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    if ha_tx is not None:
+        hass.states.async_set("sensor.test_cpid_transaction_id", ha_tx)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    resp = cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242, reason="Local")
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+
+    assert resp.id_tag_info["status"] == "Accepted"
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    assert cs.get_metric("ok", csess.meter_start) == START_WH / 1000
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(3.901)
+    assert hass_storage[_store_key(entry)]["data"]["connectors"] == {}
+
+    # A later untagged reading must not restore the ended transaction from HA.
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH + 500)))
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(3.901)
+    assert cs.get_metric("ok", csess.session_time) is None
+
+
+async def test_queued_stop_first_without_saved_start_closes_without_energy(
+    hass, hass_storage, frozen_time
+):
+    """A saved session without a meter start closes without session energy."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "last_tx_id": 4242,
+            "connectors": {"1": {"tx_id": 4242, "started_at": NOW - 3600}},
+        },
+    }
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242, reason="Local")
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    assert cs.get_metric("ok", csess.session_energy) is None
+    assert cs.get_metric("ok", csess.meter_start) is None
+    assert hass_storage[key]["data"]["connectors"] == {}
+
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    assert cs.get_metric("ok", csess.session_energy) is None
+
+
+async def test_queued_stop_first_keeps_a_newer_ha_transaction(
+    hass, hass_storage, frozen_time
+):
+    """When HA already shows a newer transaction, that session stays intact."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4241, 100.0)
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", "200.0")
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    cp.on_stop_transaction(150_000, "2026-12-21T17:00:00Z", 4241)
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) is None
+    assert cs.get_metric("ok", csess.session_energy) is None
+
+    cp.on_meter_values(**_meter_values(0, value="205000"))
+    cp.on_meter_values(**_meter_values(4242, value="205000"))
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == 4242
+    assert cs.get_metric("ok", csess.meter_start) == 200.0
+    assert cs.get_metric("ok", csess.session_energy) == 5.0
+
+
+@pytest.mark.parametrize(
+    ("stored_connectors", "stop_tx", "configured", "reported"),
+    [
+        # Two stored sessions with the same id.
+        (
+            {
+                "1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 100.0},
+                "2": {"tx_id": 4242, "started_at": NOW - 3500, "meter_start": 200.0},
+            },
+            4242,
+            1,
+            1,
+        ),
+        # Stored session has a different id than the stop.
+        (
+            {"1": {"tx_id": 4241, "started_at": NOW - 3600, "meter_start": 100.0}},
+            4242,
+            1,
+            1,
+        ),
+        # Non-positive stop transaction id is never matched against the store.
+        (
+            {"1": {"tx_id": -1, "started_at": NOW - 3600, "meter_start": 100.0}},
+            -1,
+            1,
+            1,
+        ),
+        # Configured for multiple connectors even before discovery updates num_connectors.
+        (
+            {"1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 100.0}},
+            4242,
+            2,
+            1,
+        ),
+        # Multiple connectors reported on the charger.
+        (
+            {"1": {"tx_id": 4242, "started_at": NOW - 3600, "meter_start": 100.0}},
+            4242,
+            1,
+            2,
+        ),
+    ],
+)
+async def test_queued_stop_first_not_applied_when_store_or_charger_disqualifies_it(
+    hass, hass_storage, frozen_time, stored_connectors, stop_tx, configured, reported
+):
+    """Do not close connector 1 when the stored state or connector count disagrees."""
+    entry = _mk_entry(hass)
+    key = _store_key(entry)
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {"last_tx_id": 4242, "connectors": stored_connectors},
+    }
+    cp = _mk_cp(hass, connectors=reported, entry=entry)
+    cp.settings.num_connectors = configured
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", stop_tx)
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) is None
+    assert cs.get_metric("ok", csess.session_energy) is None
+
+
+async def test_queued_stop_first_holds_other_live_connectors(
+    hass, hass_storage, frozen_time
+):
+    """A stop matching a persisted session must still hold other live connectors.
+
+    Before discovery updates a multi-connector charger's count, both configured
+    and reported counts can be 1. If two other connectors already carry that
+    transaction id, the stop must hold them instead of closing connector 1.
+    """
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    for conn in (2, 3):
+        sample = _meter_values(4242, value=str(NOW_WH))
+        sample["connector_id"] = conn
+        cp.on_meter_values(**sample)
+
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    await hass.async_block_till_done()
+
+    assert cs.is_transaction_indeterminate("ok", 2) is True
+    assert cs.is_transaction_indeterminate("ok", 3) is True
+    assert cs.get_metric("ok", csess.transaction_id) is None
+    assert cs.get_metric("ok", csess.session_energy) is None
+
+
+@pytest.mark.parametrize(
+    ("ha_tx", "ha_meter_start", "expected_tx"),
+    [
+        ("0", None, 0),
+        (None, STALE_START, None),
+    ],
+)
+async def test_stop_after_untagged_reading_does_not_use_persisted_stop(
+    hass, hass_storage, frozen_time, ha_tx, ha_meter_start, expected_tx
+):
+    """Once an untagged reading sets either session metric, do not apply persisted stop."""
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, START_WH / 1000)
+    if ha_tx is not None:
+        hass.states.async_set("sensor.test_cpid_transaction_id", ha_tx)
+    if ha_meter_start is not None:
+        hass.states.async_set("sensor.test_cpid_energy_meter_start", ha_meter_start)
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    cp.on_meter_values(**_meter_values(0, value=str(NOW_WH)))
+    cp.on_stop_transaction(NOW_WH, "2026-12-21T17:00:00Z", 4242)
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == expected_tx
+    assert cs.get_metric("ok", csess.session_energy) is None
+
+
+@pytest.mark.parametrize("stop_first", [False, True])
+@pytest.mark.parametrize(
+    (
+        "saved_start",
+        "readings_wh",
+        "expected_stopped_energy",
+        "expected_next_energy",
+        "expected_next_register",
+    ),
+    [
+        pytest.param(100.0, (110_000, 112_000), 5.0, 12.0, 112.0, id="cumulative"),
+        pytest.param(
+            100.0, (1_000, 2_500), 5.0, 2.5, 105.0, id="session_relative_lifetime_start"
+        ),
+        pytest.param(
+            0.0, (1_000, 2_500), None, 2.5, 105.0, id="session_relative_zero_start"
+        ),
+    ],
+)
+async def test_next_session_via_meter_values_matches_reading_first_order(
+    hass,
+    hass_storage,
+    frozen_time,
+    stop_first,
+    saved_start,
+    readings_wh,
+    expected_stopped_energy,
+    expected_next_energy,
+    expected_next_register,
+):
+    """Stop first and untagged reading first agree on the stopped and next sessions."""
+    untagged_wh = 105_000
+    stop_wh = 105_000
+
+    entry = _mk_entry(hass)
+    _persisted_session(entry, hass_storage, 4242, saved_start)
+    hass.states.async_set("sensor.test_cpid_transaction_id", "4242")
+    hass.states.async_set("sensor.test_cpid_energy_meter_start", STALE_START)
+    hass.states.async_set(
+        "sensor.test_cpid_energy_active_import_register",
+        str(untagged_wh / 1000),
+    )
+    cp = _mk_cp(hass, connectors=1, entry=entry)
+    await _settle(hass, cp)
+    cs = _central(hass, cp)
+
+    untagged = _meter_values(0, context="Sample.Clock", value=str(untagged_wh))
+    if stop_first:
+        cp.on_stop_transaction(stop_wh, "2026-12-21T17:00:00Z", 4242)
+        if expected_stopped_energy is None:
+            assert cs.get_metric("ok", csess.session_energy) is None
+        else:
+            assert cs.get_metric("ok", csess.session_energy) == pytest.approx(
+                expected_stopped_energy
+            )
+        cp.on_meter_values(**untagged)
+    else:
+        cp.on_meter_values(**untagged)
+        cp.on_stop_transaction(stop_wh, "2026-12-21T17:00:00Z", 4242)
+    await hass.async_block_till_done()
+
+    assert cs.get_metric("ok", csess.transaction_id) == 0
+    if expected_stopped_energy is None:
+        assert cs.get_metric("ok", csess.session_energy) is None
+    else:
+        assert cs.get_metric("ok", csess.session_energy) == pytest.approx(
+            expected_stopped_energy
+        )
+    assert cs.get_metric("ok", DEFAULT_MEASURAND) == pytest.approx(105.0)
+
+    for value_wh in readings_wh:
+        frozen_time["now"] += 60
+        cp.on_meter_values(**_meter_values(4243, value=str(value_wh)))
+        await hass.async_block_till_done()
+        register = cs.get_metric("ok", DEFAULT_MEASURAND)
+        assert register is not None
+        assert register >= untagged_wh / 1000
+
+    assert cs.get_metric("ok", csess.transaction_id) == 4243
+    assert cs.get_metric("ok", csess.session_time) == 1
+    assert cs.get_metric("ok", csess.session_energy) == pytest.approx(
+        expected_next_energy
+    )
+    assert cs.get_metric("ok", DEFAULT_MEASURAND) == pytest.approx(
+        expected_next_register
+    )
