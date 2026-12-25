@@ -330,6 +330,8 @@ class ChargePoint(cp):
         self.post_connect_success = False
         # The latest setup's task, with the connection that it started on
         self._setup: tuple[object, asyncio.Task | None] | None = None
+        # The running setup that is followed by another one if it fails
+        self._retried_setup: asyncio.Task | None = None
         # Set once every sensor requested by a targeted refresh has
         # resolved; bounds the full-update fallback to the startup window.
         self._targeted_refresh_ready = False
@@ -922,8 +924,7 @@ class ChargePoint(cp):
         # Add backstop to start post connect for non-compliant chargers
         # after 10s to allow for when a boot notification has not been received
         await asyncio.sleep(MONITOR_BACKSTOP_DELAY)
-        if not self.post_connect_success:
-            self.hass.async_create_task(self.post_connect())
+        self._complete_setup()
 
         while connection.state is State.OPEN:
             try:
@@ -1298,14 +1299,22 @@ class ChargePoint(cp):
             self.hass.async_create_task(self.post_connect())
 
     def _complete_setup(self):
-        """Run an incomplete setup again, unless one is running already."""
+        """Run an incomplete setup again, after the one that is running, if any."""
         if self.post_connect_success:
             return
         if self._setup is not None:
             connection, task = self._setup
             if connection is self._connection and task and not task.done():
+                if self._retried_setup is not task:
+                    self._retried_setup = task
+                    task.add_done_callback(self._setup_ended)
                 return
         self.hass.async_create_task(self.post_connect())
+
+    def _setup_ended(self, task: asyncio.Task):
+        """Try again if the setup failed and no other one has replaced it."""
+        if not task.cancelled() and self._setup == (self._connection, task):
+            self._complete_setup()
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True

@@ -11,6 +11,7 @@ from ocpp.messages import CallError, CallResult, validate_payload
 import pytest
 from websockets.protocol import State
 
+from custom_components.ocpp import chargepoint
 from custom_components.ocpp.enums import HAChargerSession as Session
 
 from .test_v16_periodic_register import _reading
@@ -216,7 +217,7 @@ async def test_requested_boot_completes_the_setup(charger, custom, report_first)
 
 @pytest.mark.parametrize("report_first", [False, True])
 async def test_requested_boot_does_not_start_a_second_setup(charger, report_first):
-    """A setup that is still running is left to finish, and can run again later."""
+    """A running setup is left to finish, and runs once more if it fails."""
     cp = charger.cp
     del cp.post_connect
     cp.post_connect_success = False
@@ -247,10 +248,51 @@ async def test_requested_boot_does_not_start_a_second_setup(charger, report_firs
     assert started == 1
     finish.set()
     await charger.hass.async_block_till_done()
-    await requested_boot()
     assert started == 2
+    await requested_boot()
+    assert started == 3
     await charger.hass.async_block_till_done()
     cp.notify_ha.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_monitor_does_not_start_a_second_setup(charger, monkeypatch, fails):
+    """The check after ten seconds waits for a running setup to end."""
+    cp = charger.cp
+    monkeypatch.setattr(chargepoint, "MONITOR_BACKSTOP_DELAY", 0)
+    cp._connection.state = State.CLOSED
+    cp.post_connect_success = False
+    end = asyncio.Event()
+    started = 0
+
+    async def setup():
+        nonlocal started
+        started += 1
+        cp._setup = (cp._connection, asyncio.current_task())
+        await end.wait()
+        cp.post_connect_success = not fails or started > 1
+
+    cp.post_connect = setup
+    charger.hass.async_create_task(cp.post_connect())
+    await cp.monitor_connection()
+    assert started == 1
+    end.set()
+    await charger.hass.async_block_till_done()
+    assert started == (2 if fails else 1)
+
+
+async def test_failed_setup_is_not_repeated_on_a_new_connection(charger):
+    """A reconnect starts its own setup."""
+    cp = charger.cp
+    cp.post_connect_success = False
+    end = asyncio.Event()
+    old_setup = asyncio.create_task(end.wait())
+    cp._setup = (cp._connection, old_setup)
+    cp._complete_setup()
+    await _reconnect(cp)
+    end.set()
+    await charger.hass.async_block_till_done()
+    cp.post_connect.assert_not_called()
 
 
 async def test_setup_on_an_old_connection_does_not_block_a_new_one(charger):
