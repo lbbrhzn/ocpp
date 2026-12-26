@@ -42,6 +42,7 @@ from custom_components.ocpp.const import (
 from custom_components.ocpp.enums import (
     ConfigurationKey as ckey,
     HAChargerSession as csess,
+    HAChargerStatuses as cstat,
     Profiles as prof,
 )
 from custom_components.ocpp.ocppv16 import ChargePoint, tx_store_key
@@ -1364,3 +1365,449 @@ async def test_station_meter_values_ignore_a_session_id(hass, frozen_time):
 
     assert cp._tx_indeterminate == set()
     assert cp._active_tx == {1: 0, 0: 0}
+
+
+# --------------------------------------------------------------------------
+# Available ends a live transaction without StopTransaction
+# --------------------------------------------------------------------------
+
+
+def _flow_and_energy_meter_values(
+    tx_id: int,
+    *,
+    connector_id: int = 1,
+    energy_wh: str = "4000",
+    power_w: str = "7200",
+    current_a: str = "16",
+    context: str = "Sample.Periodic",
+) -> dict:
+    return {
+        "connector_id": connector_id,
+        "meter_value": [
+            {
+                "timestamp": datetime.now(tz=UTC).isoformat(),
+                "sampled_value": [
+                    {
+                        "measurand": "Energy.Active.Import.Register",
+                        "context": context,
+                        "unit": "Wh",
+                        "value": energy_wh,
+                    },
+                    {
+                        "measurand": "Power.Active.Import",
+                        "context": context,
+                        "unit": "W",
+                        "value": power_w,
+                    },
+                    {
+                        "measurand": "Current.Import",
+                        "context": context,
+                        "unit": "A",
+                        "value": current_a,
+                    },
+                ],
+            }
+        ],
+        "transaction_id": tx_id,
+    }
+
+
+async def test_observed_sequence_available_ends_session_and_stray_meter_values_do_not_revive(
+    hass, hass_storage, frozen_time, caplog
+):
+    """Observed sequence: Finishing, Preparing, stray MeterValues, then Available."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.session_controller = Mock()
+    key = cp._tx_store.key
+
+    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_status_notification(1, "NoError", ChargePointStatus.charging.value)
+    frozen_time["now"] = NOW + 600
+    cp.on_meter_values(
+        **_flow_and_energy_meter_values(
+            tx, energy_wh="4000", power_w="7200", current_a="16"
+        )
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.session_energy)].value == 3.0
+    assert cp._metrics[(1, csess.session_time)].value == 10
+
+    # Charger accepts RemoteStopTransaction, sends Finishing and Preparing, never StopTransaction.
+    cp.on_status_notification(1, "NoError", ChargePointStatus.finishing.value)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.preparing.value)
+    assert cp._active_tx[1] == tx
+
+    frozen_time["now"] = NOW + 900
+    cp.on_meter_values(
+        **_flow_and_energy_meter_values(
+            tx, energy_wh="4500", power_w="100", current_a="0.5"
+        )
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.session_energy)].value == 3.5
+    assert cp._metrics[(1, csess.session_time)].value == 15
+
+    # Flush StartTransaction's delayed save first so the post-Available save
+    # proves Available itself scheduled a new persistence write.
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"]["connectors"]["1"]["tx_id"] == tx
+
+    # Cable removed -> Available ends the live transaction.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="custom_components.ocpp"):
+        cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == 0
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert cp.active_transaction_id == 0
+    assert cp._metrics[(1, cstat.id_tag)].value == ""
+    assert cp._metrics[(1, cstat.stop_reason)].value is None
+    assert 1 not in cp._tx_started_at
+    assert cp._metrics[(1, csess.session_energy)].value == 3.5
+    assert cp._metrics[(1, csess.session_time)].value == 15
+    assert cp._metrics[(1, "Power.Active.Import")].value == 0
+    assert cp._metrics[(1, "Current.Import")].value == 0
+    cp.session_controller.on_transaction_end.assert_called_once_with(1, tx)
+
+    info_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.name == "custom_components.ocpp"
+    ]
+    assert len(info_records) == 1
+    assert str(tx) in info_records[0].message
+
+    # Store save was scheduled with the session cleared.
+    async_fire_time_changed(hass, datetime.now(tz=UTC).replace(year=2100))
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"] == {"last_tx_id": tx, "connectors": {}}
+
+    # Later MeterValues still tagged with the ended id do not revive the session.
+    frozen_time["now"] = NOW + 1500
+    cp.on_meter_values(
+        **_flow_and_energy_meter_values(
+            tx, energy_wh="4500", power_w="100", current_a="0.5"
+        )
+    )
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == 0
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert cp.active_transaction_id == 0
+    assert 1 not in cp._tx_started_at
+    assert cp._metrics[(1, csess.session_time)].value == 15
+    assert cp._metrics[(1, csess.session_energy)].value == 3.5
+    assert cp._metrics[(1, "Power.Active.Import")].value == 0
+    assert cp._metrics[(1, "Current.Import")].value == 0
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ChargePointStatus.preparing.value,
+        ChargePointStatus.finishing.value,
+        ChargePointStatus.faulted.value,
+        ChargePointStatus.unavailable.value,
+        ChargePointStatus.reserved.value,
+    ],
+)
+async def test_non_available_statuses_do_not_end_an_unheld_session(
+    hass, frozen_time, status
+):
+    """Only Available ends a non-held session; other statuses leave it live."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx))
+
+    cp.on_status_notification(1, "NoError", status)
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == tx
+    assert cp._metrics[(1, csess.transaction_id)].value == tx
+    assert cp.active_transaction_id == tx
+    assert 1 in cp._tx_started_at
+    assert cp._tx_indeterminate == set()
+
+
+async def test_available_on_held_connector_keeps_indeterminate_path(
+    hass, frozen_time, caplog
+):
+    """A held connector settles through _resolve_indeterminate, not the unheld path."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first, _ = await _two_held(hass, cp)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="custom_components.ocpp"):
+        cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+
+    assert cp._tx_indeterminate == {1}
+    assert cp._active_tx == {1: first, 2: 0}
+    assert cp._metrics[(2, csess.session_energy)].value == 5.0
+    assert cp._metrics[(2, cstat.stop_reason)].value == "EVDisconnected"
+    assert cp._pending_stops == []
+    info_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.name == "custom_components.ocpp"
+    ]
+    assert len(info_records) == 1
+    assert "ending the one it held" in info_records[0].message
+
+
+async def test_late_stop_after_available_applies_once_and_does_not_restart(
+    hass, frozen_time
+):
+    """A missing StopTransaction arriving before a new session applies once only."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.session_controller = Mock()
+
+    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    frozen_time["now"] = NOW + 600
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx, energy_wh="3000"))
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.session_energy)].value == 2.0
+    assert cp._metrics[(1, cstat.stop_reason)].value is None
+
+    # Some chargers send Available first, then the last reading and the stop
+    # (#1777). The session time must not jump, nor the session come back.
+    frozen_time["now"] = NOW + 1200
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx, energy_wh="4000"))
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 0
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert cp._metrics[(1, csess.session_energy)].value == 3.0
+    assert cp._metrics[(1, csess.session_time)].value == 10
+    assert cp._metrics[(1, "Power.Active.Import")].value == 0
+
+    resp1 = cp.on_stop_transaction(
+        meter_stop=5000, timestamp=None, transaction_id=tx, reason="Remote"
+    )
+    await hass.async_block_till_done()
+
+    assert resp1.id_tag_info["status"] == "Accepted"
+    assert cp._metrics[(1, csess.session_energy)].value == 4.0
+    assert cp._metrics[(1, cstat.stop_reason)].value == "Remote"
+    assert cp._active_tx[1] == 0
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+    assert 1 not in cp._tx_started_at
+    assert cp._metrics[(1, csess.session_time)].value == 10
+    cp.session_controller.on_transaction_end.assert_called_once_with(1, tx)
+
+    # A repeated StopTransaction changes nothing.
+    resp2 = cp.on_stop_transaction(
+        meter_stop=9000, timestamp=None, transaction_id=tx, reason="Local"
+    )
+    await hass.async_block_till_done()
+
+    assert resp2.id_tag_info["status"] == "Accepted"
+    assert cp._metrics[(1, csess.session_energy)].value == 4.0
+    assert cp._metrics[(1, cstat.stop_reason)].value == "Remote"
+    assert cp._active_tx[1] == 0
+    assert cp._tx_indeterminate == set()
+
+
+async def test_late_and_repeated_stop_do_not_end_or_hold_other_connectors(
+    hass, frozen_time
+):
+    """Late or repeated stops for an Available-ended session leave other connectors alone."""
+    # Single other live connector (guards against single-live fallback ending it).
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx1 = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    tx2 = cp.on_start_transaction(2, "tag-b", 2000).transaction_id
+    assert cp.active_transaction_id == tx2
+
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+    assert cp._active_tx == {1: 0, 2: tx2}
+    assert cp.active_transaction_id == tx2
+
+    cp.on_stop_transaction(
+        meter_stop=5000, timestamp=None, transaction_id=tx1, reason="Remote"
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.session_energy)].value == 4.0
+    assert cp._metrics[(1, cstat.stop_reason)].value == "Remote"
+    assert cp._active_tx == {1: 0, 2: tx2}
+    assert cp._metrics[(2, csess.transaction_id)].value == tx2
+    assert cp._metrics[(2, csess.session_energy)].value == 0.0
+    assert cp._metrics[(2, cstat.stop_reason)].value == ""
+    assert cp._tx_indeterminate == set()
+
+    # Repeated stop must not end connector 2.
+    cp.on_stop_transaction(
+        meter_stop=9000, timestamp=None, transaction_id=tx1, reason="Local"
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, csess.session_energy)].value == 4.0
+    assert cp._metrics[(1, cstat.stop_reason)].value == "Remote"
+    assert cp._active_tx == {1: 0, 2: tx2}
+    assert cp._tx_indeterminate == set()
+    assert cp._pending_stops == []
+
+    # Two other live connectors (guards against holding them indeterminate).
+    cp3 = _mk_cp(hass, connectors=3)
+    await _settle(hass, cp3)
+    t1 = cp3.on_start_transaction(1, "tag-a", 1000).transaction_id
+    t2 = cp3.on_start_transaction(2, "tag-b", 2000).transaction_id
+    t3 = cp3.on_start_transaction(3, "tag-c", 3000).transaction_id
+    cp3.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+
+    cp3.on_stop_transaction(
+        meter_stop=5000, timestamp=None, transaction_id=t1, reason="Remote"
+    )
+    cp3.on_stop_transaction(
+        meter_stop=9000, timestamp=None, transaction_id=t1, reason="Local"
+    )
+    await hass.async_block_till_done()
+
+    assert cp3._metrics[(1, csess.session_energy)].value == 4.0
+    assert cp3._metrics[(1, cstat.stop_reason)].value == "Remote"
+    assert cp3._active_tx == {1: 0, 2: t2, 3: t3}
+    assert cp3._tx_indeterminate == set()
+    assert cp3._pending_stops == []
+
+
+async def test_late_stop_after_new_session_started_does_not_end_or_hold_new_session(
+    hass, frozen_time
+):
+    """Once a new session starts on the connector, the old stop is ignored."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    old_tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    new_tx = cp.on_start_transaction(1, "tag-b", 5000).transaction_id
+
+    # Only connector 1 is live: must not end new_tx.
+    resp = cp.on_stop_transaction(
+        meter_stop=4000, timestamp=None, transaction_id=old_tx, reason="Remote"
+    )
+    await hass.async_block_till_done()
+
+    assert resp.id_tag_info["status"] == "Accepted"
+    assert cp._active_tx[1] == new_tx
+    assert cp._metrics[(1, csess.transaction_id)].value == new_tx
+    assert cp._metrics[(1, csess.session_energy)].value == 0.0
+    assert cp._metrics[(1, cstat.stop_reason)].value == ""
+    assert cp._tx_indeterminate == set()
+    assert cp._pending_stops == []
+
+    # With connector 2 also live: must not hold either connector.
+    tx2 = cp.on_start_transaction(2, "tag-c", 2000).transaction_id
+    cp.on_stop_transaction(
+        meter_stop=4000, timestamp=None, transaction_id=old_tx, reason="Remote"
+    )
+    await hass.async_block_till_done()
+
+    assert cp._active_tx == {1: new_tx, 2: tx2}
+    assert cp._tx_indeterminate == set()
+    assert cp._pending_stops == []
+
+
+async def test_late_stop_after_adopted_new_session_does_not_end_new_session(
+    hass, frozen_time
+):
+    """A new session adopted via MeterValues also supersedes the old stop."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    old_tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+
+    adopted_tx = old_tx + 50
+    cp.on_meter_values(**_meter_values(adopted_tx))
+    assert cp._active_tx[1] == adopted_tx
+
+    cp.on_stop_transaction(
+        meter_stop=4000, timestamp=None, transaction_id=old_tx, reason="Remote"
+    )
+    await hass.async_block_till_done()
+
+    assert cp._active_tx[1] == adopted_tx
+    assert cp._metrics[(1, csess.transaction_id)].value == adopted_tx
+    assert cp._tx_indeterminate == set()
+
+
+async def test_available_without_live_tx_and_connector_zero_change_nothing(
+    hass, frozen_time, caplog, monkeypatch
+):
+    """Idle connectors and connector 0 do not end anything or save state."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    tx1 = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx1))
+    save_mock = Mock()
+    monkeypatch.setattr(cp, "_schedule_tx_store_save", save_mock)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="custom_components.ocpp"):
+        cp.on_status_notification(0, "NoError", ChargePointStatus.available.value)
+        cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+
+    assert cp._active_tx == {1: tx1}
+    assert cp._metrics[(1, csess.transaction_id)].value == tx1
+    assert cp._metrics[(1, "Power.Active.Import")].value != 0
+    assert cp._metrics[(2, csess.transaction_id)].value is None
+    assert save_mock.call_count == 0
+    info_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.name == "custom_components.ocpp"
+    ]
+    assert info_records == []
+
+
+async def test_available_clears_legacy_active_transaction_id_only_when_matching(
+    hass, frozen_time
+):
+    """Legacy active_transaction_id is cleared only if it matches the ended tx."""
+    cp = _mk_cp(hass, connectors=2)
+    await _settle(hass, cp)
+    cp.on_start_transaction(1, "tag-a", 1000)
+    tx2 = cp.on_start_transaction(2, "tag-b", 2000).transaction_id
+    assert cp.active_transaction_id == tx2
+
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    assert cp._active_tx == {1: 0, 2: tx2}
+    assert cp.active_transaction_id == tx2
+
+    cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
+    await hass.async_block_till_done()
+    assert cp._active_tx == {1: 0, 2: 0}
+    assert cp.active_transaction_id == 0
+
+
+@pytest.mark.parametrize(("offset", "ended"), [(-60, False), (60, True)])
+@pytest.mark.parametrize("clock_error", [None, 0, -3600, 3600])
+async def test_available_from_before_the_session_does_not_end_it(
+    hass, frozen_time, clock_error, offset, ended
+):
+    """A delayed Available says nothing about a session that started later.
+
+    Both times come from the charger, whose clock can be off. If it sent no
+    usable start time, the time the start was received has to do.
+    """
+
+    def sent(seconds):
+        return datetime.fromtimestamp(NOW + seconds, tz=UTC).isoformat()
+
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    start = {} if clock_error is None else {"timestamp": sent(clock_error)}
+    tx = cp.on_start_transaction(1, "tag-a", 1000, **start).transaction_id
+    cp.on_status_notification(
+        1,
+        "NoError",
+        ChargePointStatus.available.value,
+        timestamp=sent((clock_error or 0) + offset),
+    )
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == (0 if ended else tx)
