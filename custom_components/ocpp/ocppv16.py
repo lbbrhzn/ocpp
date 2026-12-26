@@ -992,7 +992,7 @@ class ChargePoint(cp):
         A failed read raises, naming the key.
         """
         try:
-            value = await self.get_configuration(key)
+            value = await self.get_configuration(key, match_key=True)
         except Exception as ex:
             raise HomeAssistantError(f"Could not read {key} ({ex!r})") from ex
         return value if isinstance(value, str) and value else None

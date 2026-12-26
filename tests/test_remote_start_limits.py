@@ -197,6 +197,28 @@ async def test_accept_watts_when_supported(station, units, three_phase):
     ) == ("W", 6900)
 
 
+async def test_units_read_by_key(station):
+    """A reply that lists another key first does not hide watt support."""
+    cp, start, frames = station()
+    cp._rate_units = None
+    cp._connection.config_reply = {
+        "configurationKey": [
+            {"key": "HeartbeatInterval", "readonly": False, "value": "60"},
+            {
+                "key": "ChargingScheduleAllowedChargingRateUnit",
+                "readonly": True,
+                "value": "Current,Power",
+            },
+        ]
+    }
+    await start(limit_watts=6900)
+    action, payload = frames[-1]
+    assert action == "RemoteStartTransaction"
+    schedule = payload["chargingProfile"]["chargingSchedule"]
+    assert schedule["chargingRateUnit"] == "W"
+    assert schedule["chargingSchedulePeriod"][0]["limit"] == 6900
+
+
 @pytest.mark.parametrize("three_phase", [False, True])
 async def test_refuse_amps_on_watts_only(station, three_phase):
     """Refuse limit_amps with nothing sent on a watts-only charger."""
