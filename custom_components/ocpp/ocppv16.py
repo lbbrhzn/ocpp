@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import STATE_UNAVAILABLE, UnitOfTime
 from homeassistant.helpers.storage import Store
-from homeassistant.util import slugify
+from homeassistant.util import dt as dt_util, slugify
 import voluptuous as vol
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
@@ -125,6 +125,7 @@ _TX_ENDED_STATUSES = (
 # Ids adopted from a charger above this are outside the range the integration
 # allocates in, so there is nothing to stay clear of.
 _TX_ID_CEILING = 2**31 - 2
+_MAX_ENDED_TX_HISTORY = 64
 
 
 def tx_store_key(entry_id: str, cp_id: str) -> str:
@@ -185,12 +186,18 @@ class ChargePoint(cp):
         self._session_tokens: dict[int, object] = {}
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
+        # Transactions ended by Available without StopTransaction, oldest first:
+        # (connector_id, tx_id) -> whether a late stop may still be applied.
+        # Late messages must not reopen them, nor end another session.
+        self._ended_without_stop: dict[tuple[int, int], bool] = {}
         # Transaction identity and timing (#2123). The id was int(time.time())
         # and doubled as the session start epoch: two connectors starting in
         # the same second collided, and a charger-supplied id adopted by the
         # self-heal path made the session timer count from a bogus reference.
         self._last_tx_id: int = 0
         self._tx_started_at: dict[int, float] = {}  # connector_id -> epoch
+        # connector_id -> (tx_id, epoch by the charger's own clock)
+        self._charger_start: dict[int, tuple[int, float]] = {}
         # Connectors whose transaction state could not be resolved from a
         # StopTransaction: timer frozen, settled by the next status report.
         self._tx_indeterminate: set[int] = set()
@@ -274,6 +281,7 @@ class ChargePoint(cp):
             persisted_last = 0
         # Never hand out an id at or below one returned before the restart.
         self._last_tx_id = max(self._last_tx_id, persisted_last)
+        self._load_ended_transactions(data.get("ended"))
         connectors = data.get("connectors", {})
         if not isinstance(connectors, dict):
             return
@@ -305,6 +313,12 @@ class ChargePoint(cp):
             if not math.isfinite(started) or started <= 0:
                 continue
             self._persisted_tx[conn] = (tx, started)
+            try:
+                charger_start = float(item["charger_started_at"])
+            except (KeyError, TypeError, ValueError):
+                charger_start = None
+            if charger_start is not None and math.isfinite(charger_start):
+                self._charger_start.setdefault(conn, (tx, charger_start))
             # A session adopted before this finished settled on an estimated
             # start; if it is the persisted one, give it its real start.
             metric = self._metrics[(conn, csess.session_time)]
@@ -312,6 +326,19 @@ class ChargePoint(cp):
                 "start_time_estimated"
             ):
                 self._set_session_start(conn, started, estimated=False)
+
+    def _load_ended_transactions(self, stored) -> None:
+        """Restore which transactions ended without a StopTransaction."""
+        loaded = {}
+        for item in stored if isinstance(stored, list) else []:
+            try:
+                conn, tx, awaiting = (int(value) for value in item)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if conn > 0 and tx > 0:
+                self._note_transaction_id(tx)
+                loaded[(conn, tx)] = bool(awaiting)
+        self._ended_without_stop = loaded | self._ended_without_stop
 
     def _note_transaction_id(self, transaction_id) -> None:
         """Keep allocations clear of an id that is live on some connector.
@@ -341,8 +368,22 @@ class ChargePoint(cp):
             )
             if meter_start is not None:
                 item["meter_start"] = meter_start
+            charger_start = self._charger_start_of(conn, int(tx))
+            if charger_start is not None:
+                item["charger_started_at"] = charger_start
             connectors[str(conn)] = item
-        return {"last_tx_id": int(self._last_tx_id), "connectors": connectors}
+        data = {"last_tx_id": int(self._last_tx_id), "connectors": connectors}
+        if self._ended_without_stop:
+            data["ended"] = [
+                [conn, tx, awaiting]
+                for (conn, tx), awaiting in self._ended_without_stop.items()
+            ]
+        return data
+
+    def _charger_start_of(self, connector_id: int, tx: int) -> float | None:
+        """Return when the transaction began by the charger's clock, if known."""
+        started_tx, started = self._charger_start.get(connector_id, (0, None))
+        return started if started_tx == tx else None
 
     def _session_meter_start(self, connector_id: int) -> float | None:
         """Return the connector's meter start in kWh, or None if not known."""
@@ -634,6 +675,119 @@ class ChargePoint(cp):
                 self._apply_stop_energy(connector_id, pending.get("meter_stop"))
             self._zero_flow_measurands(connector_id)
         self._schedule_tx_store_save()
+
+    @staticmethod
+    def _charger_time(timestamp) -> float | None:
+        """Return a charger timestamp as epoch seconds, or None if not usable."""
+        parsed = dt_util.parse_datetime(timestamp) if timestamp else None
+        if parsed is None or parsed.tzinfo is None:
+            return None
+        return parsed.timestamp()
+
+    def _end_transaction_on_available(self, connector_id: int, timestamp) -> None:
+        """End a live transaction when a connector reports Available without a stop."""
+        tx_id = self._active_tx.get(connector_id)
+        only_stored = tx_id is None
+        if only_stored:
+            # First message after a restart: the session is only in the store.
+            tx_id = self._persisted_tx.get(connector_id, (0, 0.0))[0]
+        if not tx_id:
+            return
+        # A status queued while offline can be older than the running session.
+        # Only the charger's own times can tell: its clock can be off from ours.
+        started = self._charger_start_of(connector_id, tx_id)
+        reported = self._charger_time(timestamp)
+        if started is None or reported is None:
+            if only_stored:
+                # The status may be an old one, and the session still running.
+                return
+        elif reported < started:
+            return
+        _LOGGER.info(
+            "%s: connector %s reported Available with transaction %s still active; "
+            "ending session without StopTransaction",
+            self.id,
+            connector_id,
+            tx_id,
+        )
+        self._clear_transaction_state(connector_id, tx_id)
+        self._ended_without_stop[(connector_id, tx_id)] = True
+        while len(self._ended_without_stop) > _MAX_ENDED_TX_HISTORY:
+            del self._ended_without_stop[next(iter(self._ended_without_stop))]
+        if int(self.active_transaction_id or 0) == tx_id:
+            self.active_transaction_id = 0
+        self._zero_flow_measurands(connector_id)
+        self._schedule_tx_store_save()
+
+    def _supersede_ended_transactions(self, connector_id: int) -> None:
+        """Apply no late stop to a connector that has had another session since."""
+        for conn, tx in self._ended_without_stop:
+            if conn == connector_id:
+                self._ended_without_stop[(conn, tx)] = False
+
+    def _handle_late_stop(self, transaction_id, meter_stop, reason) -> bool:
+        """Settle a StopTransaction for a session that ended on Available.
+
+        Return False if the stop is to be attributed the ordinary way.
+        """
+        tx = int(transaction_id or 0)
+        ended = [key for key in self._ended_without_stop if key[1] == tx]
+        if not ended:
+            return False
+        running = [
+            c
+            for c in self._live_connectors()
+            if tx in (self._active_tx.get(c), self._metric_transaction(c))
+        ]
+        awaiting = [key[0] for key in ended if self._ended_without_stop[key]]
+        if running and not awaiting:
+            return False
+        # Whichever session this stop is for, a further one is not the same.
+        for key in ended:
+            self._ended_without_stop[key] = False
+        if running:
+            # The same id also runs on another connector, and the stop can be
+            # for either. Hold that one until its next status, and keep no
+            # figures for it: they could be the ended session's.
+            for conn in running:
+                self._invalidate_pending_stops(conn, "may have received its stop")
+            self._tx_indeterminate.update(running)
+            _LOGGER.warning(
+                "%s: StopTransaction for id=%s, which ended on connectors %s and "
+                "runs on connectors %s; holding their session state until the "
+                "charger reports their status",
+                self.id,
+                tx,
+                awaiting,
+                running,
+            )
+        elif len(awaiting) == 1:
+            conn = awaiting[0]
+            self._metrics[(conn, cstat.stop_reason)].value = reason
+            self._apply_stop_energy(conn, meter_stop)
+            self._zero_flow_measurands(conn)
+            _LOGGER.info(
+                "%s: late StopTransaction for id=%s applied to connector %s",
+                self.id,
+                tx,
+                conn,
+            )
+        elif awaiting:
+            _LOGGER.warning(
+                "%s: late StopTransaction for duplicate id=%s could belong to "
+                "connectors %s; final energy and stop reason not recorded",
+                self.id,
+                tx,
+                awaiting,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: ignoring late or duplicate StopTransaction for ended id=%s",
+                self.id,
+                tx,
+            )
+        self._schedule_tx_store_save()
+        return True
 
     async def get_number_of_connectors(self) -> int:
         """Return number of connectors on this charger."""
@@ -1981,6 +2135,8 @@ class ChargePoint(cp):
                     )
                 except (ValueError, TypeError):
                     value = None
+            if (connector_id, value) in self._ended_without_stop:
+                value = 0  # ended before the restart
             self._metrics[tx_key].value = value
             # Track active tx per connector, and keep new ids clear of it
             self._active_tx[connector_id] = int(value or 0)
@@ -2040,7 +2196,12 @@ class ChargePoint(cp):
         )
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
-        if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
+        if (
+            transaction_id
+            and not tx_ended
+            and (recorded_tx == 0 and active_tx == 0)
+            and (connector_id, transaction_id) not in self._ended_without_stop
+        ):
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -2056,6 +2217,9 @@ class ChargePoint(cp):
                 transaction_id,
                 connector_id,
             )
+
+        if active_tx:
+            self._supersede_ended_transactions(connector_id)
 
         # Keep legacy field synced for single-connector chargers,
         # even if self-heal did not run (e.g., values were already restored).
@@ -2125,7 +2289,9 @@ class ChargePoint(cp):
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
         # leave those sensors reading as though charging never stopped.
-        if tx_ended:
+        if tx_ended or (
+            not running and (connector_id, transaction_id) in self._ended_without_stop
+        ):
             self._zero_flow_measurands(connector_id)
 
         # A sample for the transaction a held connector still has settles it as
@@ -2193,14 +2359,19 @@ class ChargePoint(cp):
             ):
                 self._zero_flow_measurands(connector_id)
 
-            # A connector held as unresolved after an unknown StopTransaction
-            # is settled only by a status that proves something: Faulted or
-            # Preparing leave it held rather than end a session that may be
-            # running.
-            if status in _TX_RUNNING_STATUSES:
-                self._resolve_indeterminate(connector_id, running=True)
-            elif status in _TX_ENDED_STATUSES:
-                self._resolve_indeterminate(connector_id, running=False)
+            if connector_id in self._tx_indeterminate:
+                # A connector held as unresolved after an unknown StopTransaction
+                # is settled only by a status that proves something: Faulted or
+                # Preparing leave it held rather than end a session that may be
+                # running.
+                if status in _TX_RUNNING_STATUSES:
+                    self._resolve_indeterminate(connector_id, running=True)
+                elif status in _TX_ENDED_STATUSES:
+                    self._resolve_indeterminate(connector_id, running=False)
+            elif status == ChargePointStatus.available.value:
+                self._end_transaction_on_available(
+                    connector_id, kwargs.get("timestamp")
+                )
 
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StatusNotification()
@@ -2253,6 +2424,7 @@ class ChargePoint(cp):
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
             self._ended_tx.pop(connector_id, None)
+            self._supersede_ended_transactions(connector_id)
             self._persisted_meter_start.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
                 # Whatever it held has been superseded; a stop that named it
@@ -2264,6 +2436,9 @@ class ChargePoint(cp):
             self._active_tx[connector_id] = tx_id
             self.active_transaction_id = tx_id
             self._set_session_start(connector_id, time.time(), estimated=False)
+            charger_start = self._charger_time(kwargs.get("timestamp"))
+            if charger_start is not None:
+                self._charger_start[connector_id] = (tx_id, charger_start)
             self._metrics[(connector_id, cstat.id_tag)].value = id_tag
             # StartTransaction is not always preceded by Authorize (local
             # authorization / cache). The HA IdTag sensor is charger-level
@@ -2306,6 +2481,13 @@ class ChargePoint(cp):
         """Stop the current transaction (multi-connector)."""
 
         self._ensure_tx_store_loaded()
+        if self._handle_late_stop(
+            transaction_id, meter_stop, kwargs.get(om.reason.name, None)
+        ):
+            self.hass.async_create_task(self.update(self.settings.cpid))
+            return call_result.StopTransaction(
+                id_tag_info={om.status: AuthorizationStatus.accepted.value}
+            )
         conn = self._resolve_stop_connector(transaction_id)
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
