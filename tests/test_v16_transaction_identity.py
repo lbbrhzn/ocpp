@@ -2066,10 +2066,13 @@ async def test_available_right_after_a_restart_ends_the_stored_session(
     """The cable can be removed while Home Assistant is down."""
     cp = _mk_cp(hass, connectors=1)
     await _settle(hass, cp)
-    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    start, end = "2026-12-26T06:00:00Z", "2026-12-26T06:30:00Z"
+    tx = cp.on_start_transaction(1, "tag-a", 1000, timestamp=start).transaction_id
 
     cp = await _restart(hass, hass_storage, cp)
-    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    cp.on_status_notification(
+        1, "NoError", ChargePointStatus.available.value, timestamp=end
+    )
     cp.on_meter_values(**_flow_and_energy_meter_values(tx))
     await hass.async_block_till_done()
     assert cp._active_tx[1] == 0
@@ -2081,6 +2084,32 @@ async def test_available_right_after_a_restart_ends_the_stored_session(
     await hass.async_block_till_done()
     assert cp._metrics[(1, cstat.stop_reason)].value == "EVDisconnected"
     assert cp._metrics[(1, csess.session_energy)].value == 4.0
+
+
+@pytest.mark.parametrize(
+    ("start", "status"),
+    [
+        (None, "2026-12-26T05:59:00Z"),  # also a store from an earlier version
+        ("2026-12-26T06:00:00Z", None),
+        ("2026-12-26T06:00:00Z", "2026-12-26T05:59:00Z"),
+    ],
+)
+async def test_available_right_after_a_restart_needs_proof_that_it_is_new(
+    hass, hass_storage, frozen_time, start, status
+):
+    """A status that can be older than the stored session leaves it running."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag-a", 1000, timestamp=start).transaction_id
+
+    cp = await _restart(hass, hass_storage, cp)
+    cp.on_status_notification(
+        1, "NoError", ChargePointStatus.available.value, timestamp=status
+    )
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx))
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == tx
+    assert cp._metrics[(1, "Power.Active.Import")].value != 0
 
 
 async def test_late_stop_clears_power_and_current(hass, frozen_time):

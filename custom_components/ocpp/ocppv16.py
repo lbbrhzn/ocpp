@@ -687,7 +687,8 @@ class ChargePoint(cp):
     def _end_transaction_on_available(self, connector_id: int, timestamp) -> None:
         """End a live transaction when a connector reports Available without a stop."""
         tx_id = self._active_tx.get(connector_id)
-        if tx_id is None:
+        only_stored = tx_id is None
+        if only_stored:
             # First message after a restart: the session is only in the store.
             tx_id = self._persisted_tx.get(connector_id, (0, 0.0))[0]
         if not tx_id:
@@ -696,7 +697,11 @@ class ChargePoint(cp):
         # Only the charger's own times can tell: its clock can be off from ours.
         started = self._charger_start_of(connector_id, tx_id)
         reported = self._charger_time(timestamp)
-        if started is not None and reported is not None and reported < started:
+        if started is None or reported is None:
+            if only_stored:
+                # The status may be an old one, and the session still running.
+                return
+        elif reported < started:
             return
         _LOGGER.info(
             "%s: connector %s reported Available with transaction %s still active; "
