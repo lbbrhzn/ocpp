@@ -219,6 +219,23 @@ async def test_units_read_by_key(station):
     assert schedule["chargingSchedulePeriod"][0]["limit"] == 6900
 
 
+async def test_stack_level_read_by_key(station):
+    """A reply that lists another key first does not set the stack level."""
+    cp, _, frames = station()
+    cp._max_stack_level = None
+    cp._connection.reply = "Accepted"
+    cp._connection.config_reply = {
+        "configurationKey": [
+            {"key": "HeartbeatInterval", "readonly": False, "value": "60"},
+            {"key": "ChargeProfileMaxStackLevel", "readonly": True, "value": "3"},
+        ]
+    }
+    assert await cp.set_charge_rate(limit_amps=10)
+    action, payload = frames[-1]
+    assert action == "SetChargingProfile"
+    assert payload["csChargingProfiles"]["stackLevel"] == 3
+
+
 @pytest.mark.parametrize("three_phase", [False, True])
 async def test_refuse_amps_on_watts_only(station, three_phase):
     """Refuse limit_amps with nothing sent on a watts-only charger."""
