@@ -686,7 +686,10 @@ class ChargePoint(cp):
 
     def _end_transaction_on_available(self, connector_id: int, timestamp) -> None:
         """End a live transaction when a connector reports Available without a stop."""
-        tx_id = int(self._active_tx.get(connector_id, 0) or 0)
+        tx_id = self._active_tx.get(connector_id)
+        if tx_id is None:
+            # First message after a restart: the session is only in the store.
+            tx_id = self._persisted_tx.get(connector_id, (0, 0.0))[0]
         if not tx_id:
             return
         # A status queued while offline can be older than the running session.
@@ -757,6 +760,7 @@ class ChargePoint(cp):
             conn = awaiting[0]
             self._metrics[(conn, cstat.stop_reason)].value = reason
             self._apply_stop_energy(conn, meter_stop)
+            self._zero_flow_measurands(conn)
             _LOGGER.info(
                 "%s: late StopTransaction for id=%s applied to connector %s",
                 self.id,

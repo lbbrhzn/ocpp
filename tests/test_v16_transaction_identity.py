@@ -2058,3 +2058,43 @@ async def test_an_earlier_unattributed_stop_is_not_given_to_the_held_connector(
 
     assert cp._active_tx == {1: 0, 2: 0, 3: tx3}
     assert cp._metrics[(2, cstat.stop_reason)].value is None
+
+
+async def test_available_right_after_a_restart_ends_the_stored_session(
+    hass, hass_storage, frozen_time
+):
+    """The cable can be removed while Home Assistant is down."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+
+    cp = await _restart(hass, hass_storage, cp)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    cp.on_meter_values(**_flow_and_energy_meter_values(tx))
+    await hass.async_block_till_done()
+    assert cp._active_tx[1] == 0
+    assert cp._metrics[(1, csess.transaction_id)].value == 0
+
+    cp.on_stop_transaction(
+        meter_stop=5000, timestamp=None, transaction_id=tx, reason="EVDisconnected"
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, cstat.stop_reason)].value == "EVDisconnected"
+    assert cp._metrics[(1, csess.session_energy)].value == 4.0
+
+
+async def test_late_stop_clears_power_and_current(hass, frozen_time):
+    """A reading without an id can set them again after Available."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    tx = cp.on_start_transaction(1, "tag-a", 1000).transaction_id
+    cp.on_status_notification(1, "NoError", ChargePointStatus.available.value)
+    cp.on_meter_values(**_flow_and_energy_meter_values(0))
+    assert cp._metrics[(1, "Power.Active.Import")].value != 0
+
+    cp.on_stop_transaction(
+        meter_stop=5000, timestamp=None, transaction_id=tx, reason="Remote"
+    )
+    await hass.async_block_till_done()
+    assert cp._metrics[(1, "Power.Active.Import")].value == 0
+    assert cp._metrics[(1, "Current.Import")].value == 0
