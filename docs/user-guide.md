@@ -96,6 +96,20 @@ ocpp:
 
 The configuration schema now only accepts the mapping, so convert such a list by giving each entry a key, as above.
 
+## Remote ID tag
+
+Starts from Home Assistant, for example with the Charge Control switch or a dashboard, send an ID tag to the charger. By default the integration generates a random tag for each charger. Set `remote_id_tag` to use the same fixed tag instead. This is useful when a charger, a proxy or a billing service expects a known tag.
+
+```yaml
+ocpp:
+  remote_id_tag: "MYHOMEASSISTANT"
+```
+
+* The tag applies to all chargers and, by default, to every start from Home Assistant. A restart of Home Assistant is needed after a change.
+* Put the tag in quotes and use at most 20 characters (spaces around the tag are removed first). An empty, non-text or longer value is ignored with a warning in the log, and a random tag is used.
+* With OCPP 1.6, `id_tag` in the `ocpp.start_transaction` action overrides this tag for one start.
+* The tag is accepted when the charger presents it, unless `authorization_list` has an entry for the same tag. Use a tag that is not a real card, or give the card the status you want in the list.
+
 ## Authorization events
 
 Every authorization decision fires an `ocpp_authorization` event, so automations can react to accepted and rejected tags, for example to notify you when an unknown card is presented. With OCPP 1.6 this includes tags the charger accepts from its own list, which skip Authorize and only arrive with StartTransaction.

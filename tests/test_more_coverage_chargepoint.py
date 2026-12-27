@@ -460,6 +460,7 @@ async def test_process_measurands_defaults_and_session_energy_v2x(hass, monkeypa
     # Minimal CP instance not bound to a real socket.
     version = SimpleNamespace(value="2.0.1")
     fake_hass = SimpleNamespace(
+        data={},
         async_create_task=lambda c: asyncio.create_task(c),
         helpers=SimpleNamespace(
             entity_component=SimpleNamespace(async_update_entity=lambda eid: None)
@@ -528,6 +529,7 @@ async def test_session_and_lifetime_eair_distinction(hass):
     # Minimal CP instance not bound to a real socket.
     version = SimpleNamespace(value="1.6")
     fake_hass = SimpleNamespace(
+        data={},
         async_create_task=lambda c: asyncio.create_task(c),
         helpers=SimpleNamespace(
             entity_component=SimpleNamespace(async_update_entity=lambda eid: None)

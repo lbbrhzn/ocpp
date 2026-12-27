@@ -365,8 +365,8 @@ class ChargePoint(cp):
         self._metrics[(conn_id, csess.meter_start)].unit = HA_ENERGY_UNIT
 
     def get_remote_id_tag(self) -> str:
-        """Get remote id tag from configuration.yaml or generate a random 20 char one."""
-        config = self.hass.data[DOMAIN].get(CONFIG, {})
+        """Get the remote id tag from configuration.yaml, or generate a random 16 char one."""
+        config = self.hass.data.get(DOMAIN, {}).get(CONFIG, {})
         alphabet = string.ascii_uppercase + string.digits
         # Stay short of the 20 character IdToken limit, for non-compliant
         # chargers that read past their own tag buffer when it is filled
@@ -389,6 +389,7 @@ class ChargePoint(cp):
             )
 
         return fallback
+
     async def get_number_of_connectors(self) -> int:
         """Return number of connectors on this charger."""
         return self.num_connectors
@@ -1414,10 +1415,7 @@ class ChargePoint(cp):
 
     def _lookup_authorization_status(self, id_tag):
         """Look up the authorization status for an id_tag."""
-        # authorize if its the tag of this charger used for remote start_transaction
-        if id_tag == self._remote_id_tag:
-            return AuthorizationStatus.accepted.value
-        config = self.hass.data[DOMAIN].get(CONFIG, {})
+        config = self.hass.data.get(DOMAIN, {}).get(CONFIG, {})
         # get the default authorization status. Use accept if not configured
         default_auth_status = config.get(
             CONF_DEFAULT_AUTH_STATUS, AuthorizationStatus.accepted.value
@@ -1441,6 +1439,12 @@ class ChargePoint(cp):
                 break
 
         if auth_status is None:
+            # The tag of this charger used for remote start_transaction is
+            # accepted unless the authorization list says otherwise, so a
+            # configured remote_id_tag that is also a real card keeps its
+            # list entry (for example Blocked).
+            if id_tag == self._remote_id_tag:
+                return AuthorizationStatus.accepted.value
             auth_status = default_auth_status
             _LOGGER.debug(
                 f"id_tag='{id_tag}' not found in auth_list, default authorization_status='{auth_status}'"
