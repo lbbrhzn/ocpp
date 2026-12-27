@@ -1560,7 +1560,7 @@ class ChargePoint(cp):
 
         Rules:
         - Voltage: average (L1-N/L2-N/L3-N or L-L divided by √3); fall back to averaging L1/L2/L3 if needed.
-        - Current.*: average of L1/L2/L3 (ignore N).
+        - Current.*: average of L1/L2/L3 above 0.1 A (ignore N).
         - Power.Factor: **average** of L1/L2/L3 (ignore N). *Do not sum; unit is dimensionless and may be missing.*
         - Other (e.g. Power.Active.*): sum of L1/L2/L3 (ignore N).
         """
@@ -1574,10 +1574,10 @@ class ChargePoint(cp):
             except Exception:
                 target_cid = 1 if n_connectors == 1 else 0
 
-        def average_of_nonzero(values: list[float]) -> float:
-            """Average only non-zero values; return 0.0 if all are zero or list is empty."""
-            nonzero = [v for v in values if v != 0.0]
-            return (sum(nonzero) / len(nonzero)) if nonzero else 0.0
+        def average_of_nonzero(values: list[float], threshold: float = 0.0) -> float:
+            """Average values above threshold; return 0.0 if there are none."""
+            active = [v for v in values if abs(v) > threshold]
+            return (sum(active) / len(active)) if active else 0.0
 
         measurand_data: dict[str, dict[str, float]] = {}
 
@@ -1615,9 +1615,9 @@ class ChargePoint(cp):
         line_to_neutral_phases = [Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value]
         line_to_line_phases = [Phase.l1_l2.value, Phase.l2_l3.value, Phase.l3_l1.value]
 
-        def _avg_l123(phase_info: dict) -> float:
+        def _avg_l123(phase_info: dict, threshold: float = 0.0) -> float:
             return average_of_nonzero(
-                [phase_info.get(phase, 0.0) for phase in phases_l123]
+                [phase_info.get(phase, 0.0) for phase in phases_l123], threshold
             )
 
         def _sum_l123(phase_info: dict) -> float:
@@ -1654,15 +1654,17 @@ class ChargePoint(cp):
                 is_current = mname.lower().startswith("current")
                 if is_current:
                     # Current.* shown per phase -> avg of L1/L2/L3, ignore N
+                    # and near-zero noise on idle phases
                     if not phase_info.keys().isdisjoint(phases_l123):
-                        metric_value = _avg_l123(phase_info)
+                        metric_value = _avg_l123(phase_info, 0.1)
                     elif not phase_info.keys().isdisjoint(line_to_neutral_phases):
                         # Workaround for some chargers that erroneously use line to neutral for current
                         metric_value = average_of_nonzero(
                             [
                                 phase_info.get(phase, 0.0)
                                 for phase in line_to_neutral_phases
-                            ]
+                            ],
+                            0.1,
                         )
 
                 # Special-case: Power.Factor must be averaged, never summed
