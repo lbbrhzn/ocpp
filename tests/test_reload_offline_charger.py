@@ -26,7 +26,7 @@ tracks Home Assistant core wording via lifecycle_asserts.
 """
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 import websockets.asyncio.server
@@ -55,12 +55,9 @@ def bypass_websockets_fixture():
     what the shared fixture carries.
     """
     future = asyncio.Future()
-    future.set_result(websockets.asyncio.server.Server)
-    with (
-        patch("websockets.asyncio.server.serve", return_value=future),
-        patch("websockets.asyncio.server.Server.close"),
-        patch("websockets.asyncio.server.Server.wait_closed"),
-    ):
+    # An instance, as Home Assistant closes the server when it stops.
+    future.set_result(create_autospec(websockets.asyncio.server.Server, instance=True))
+    with patch("websockets.asyncio.server.serve", return_value=future):
         yield
 
 
