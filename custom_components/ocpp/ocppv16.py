@@ -1683,6 +1683,8 @@ class ChargePoint(cp):
                 tx_id = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
             except ValueError:
                 tx_id = 0
+            if tx_id > 0 and tx_id == self._ended_tx.get(1):
+                return True
             if tx_id <= 0 or tx_id in unsafe:
                 await self.notify_ha(
                     "Warning: Stop transaction not sent: transaction id unknown"
@@ -2357,6 +2359,9 @@ class ChargePoint(cp):
                     live,
                 )
             else:
+                if int(self.num_connectors or 1) == 1:
+                    # Home Assistant may still hold this id after a restart.
+                    self._ended_tx[1] = int(transaction_id or 0)
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s with no "
                     "transaction recorded on any connector; nothing to end",

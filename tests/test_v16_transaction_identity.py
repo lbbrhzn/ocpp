@@ -1454,3 +1454,20 @@ async def test_restored_id_is_not_used_without_a_reason(
     await hass.async_block_till_done()
 
     assert sent == [] and notices == []
+
+
+async def test_remote_stop_after_restart_ignores_an_already_stopped_id(
+    hass, frozen_time, monkeypatch
+):
+    """A StopTransaction with no recorded owner still ends the restored id."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.charging.value)
+    cp.on_stop_transaction(meter_stop=5000, timestamp=None, transaction_id=1234567890)
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is True
+    await hass.async_block_till_done()
+
+    assert sent == [] and notices == []
