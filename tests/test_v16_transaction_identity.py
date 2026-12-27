@@ -1364,3 +1364,93 @@ async def test_station_meter_values_ignore_a_session_id(hass, frozen_time):
 
     assert cp._tx_indeterminate == set()
     assert cp._active_tx == {1: 0, 0: 0}
+
+
+# --------------------------------------------------------------------------
+# Remote stop after a restart, before the first MeterValues (#2353)
+# --------------------------------------------------------------------------
+
+
+def _capture_stop(cp, monkeypatch):
+    sent, notices = [], []
+
+    async def accept(req):
+        sent.append(req)
+        return SimpleNamespace(status=RemoteStartStopStatus.accepted)
+
+    async def note(msg, title="Ocpp integration"):
+        notices.append(msg)
+        return True
+
+    monkeypatch.setattr(cp, "call", accept)
+    monkeypatch.setattr(cp, "notify_ha", note)
+    return sent, notices
+
+
+@pytest.mark.parametrize("connector_id", [None, 0, 1])
+@pytest.mark.parametrize(
+    "status",
+    [
+        ChargePointStatus.charging,
+        ChargePointStatus.suspended_ev,
+        ChargePointStatus.suspended_evse,
+    ],
+)
+async def test_remote_stop_after_restart_uses_the_restored_id(
+    hass, frozen_time, monkeypatch, connector_id, status
+):
+    """The running transaction is stopped before any MeterValues arrives."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", status.value)
+    sent, _ = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id) is True
+    await hass.async_block_till_done()
+
+    assert [req.transaction_id for req in sent] == [1234567890]
+
+
+@pytest.mark.parametrize("restored", [None, "0", "unknown", "n/a"])
+async def test_remote_stop_after_restart_without_an_id_is_not_a_success(
+    hass, frozen_time, monkeypatch, restored
+):
+    """A running charge with no known id reports the failed stop."""
+    if restored is not None:
+        hass.states.async_set("sensor.test_cpid_transaction_id", restored)
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.charging.value)
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is False
+    await hass.async_block_till_done()
+
+    assert sent == []
+    assert notices and "unknown" in notices[0]
+
+
+@pytest.mark.parametrize(
+    "connectors, status, recorded",
+    [
+        (1, ChargePointStatus.preparing, None),
+        (1, ChargePointStatus.charging, 0),
+        (2, ChargePointStatus.charging, None),
+    ],
+)
+async def test_restored_id_is_not_used_without_a_reason(
+    hass, frozen_time, monkeypatch, connectors, status, recorded
+):
+    """Idle, already ended or multi-connector: stopping nothing stays a no-op."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=connectors)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", status.value)
+    cp._metrics[(1, csess.transaction_id)].value = recorded
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is True
+    await hass.async_block_till_done()
+
+    assert sent == [] and notices == []
