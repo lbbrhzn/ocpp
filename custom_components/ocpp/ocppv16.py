@@ -1671,6 +1671,31 @@ class ChargePoint(cp):
             else:
                 tx_id = candidates[0] if candidates else 0
 
+        status = self._metrics[(1, cstat.status_connector)].value
+        if (
+            tx_id == 0
+            and connector_id in (None, 0, 1)
+            and int(self.num_connectors or 1) == 1
+            and status in _TX_RUNNING_STATUSES
+            # Nothing seen since a restart; 0 would mean the session ended.
+            and self._metrics[(1, csess.transaction_id)].value is None
+        ):
+            # Until the first MeterValues only Home Assistant knows the id.
+            try:
+                tx_id = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
+            except ValueError:
+                tx_id = 0
+            if tx_id > 0 and tx_id == self._ended_tx.get(1):
+                return True
+            if tx_id <= 0 or tx_id in unsafe:
+                await self.notify_ha(
+                    "Warning: Stop transaction not sent: transaction id unknown"
+                )
+                return False
+            self._metrics[(1, csess.transaction_id)].value = tx_id
+            self._active_tx[1] = tx_id
+            self._note_transaction_id(tx_id)
+
         # Nothing to stop - succeed as no-op
         if tx_id == 0:
             return True
@@ -2352,6 +2377,9 @@ class ChargePoint(cp):
                     live,
                 )
             else:
+                if int(self.num_connectors or 1) == 1:
+                    # Home Assistant may still hold this id after a restart.
+                    self._ended_tx[1] = int(transaction_id or 0)
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s with no "
                     "transaction recorded on any connector; nothing to end",
