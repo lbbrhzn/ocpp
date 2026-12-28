@@ -41,6 +41,7 @@ from .const import (
 from .enums import Profiles
 
 MAX_SESSION_CONNECTORS = 10
+_TX_PROFILE = "TxProfile"
 _TX_DEFAULT_PROFILE = "TxDefaultProfile"
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -542,6 +543,7 @@ class SessionCurrentLimitNumber(NumberEntity):
     def extra_state_attributes(self) -> dict:
         """Expose what the request is bound to."""
         return {
+            "profile_purpose": _TX_PROFILE,
             "transaction_id": self._current_transaction(),
             "charger_generation": self.central_system.charger_generation(self.cpid),
             "profile_id": session_profile_id(self.connector_id),

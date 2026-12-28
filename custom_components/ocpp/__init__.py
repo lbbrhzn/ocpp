@@ -4,12 +4,17 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
+    Event,
     HomeAssistant,
     ServiceCall,
     ServiceResponse,
     SupportsResponse,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import slugify
 from homeassistant.helpers.typing import ConfigType
@@ -124,7 +129,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     hass.data[DOMAIN][CONFIG] = ocpp_config
-    _LOGGER.info(f"config = {ocpp_config}")
     return True
 
 
@@ -190,6 +194,34 @@ def _resolve_central_system(hass: HomeAssistant, devid: str):
     )
 
 
+async def _start_with_tag(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Bind the RFID start to one live HA charger."""
+    devid = call.data["devid"]
+    owner = _resolve_central_system(hass, devid)
+    identity = owner.cpids.get(devid)
+    target = owner.charge_points.get(identity)
+
+    def check_target() -> None:
+        """Keep the original HA binding through discovery and the send queue."""
+        if (
+            target is None
+            or _resolve_central_system(hass, devid) is not owner
+            or owner.cpids.get(devid) != identity
+            or owner.charge_points.get(identity) is not target
+            or any(
+                (devid in cs.charge_points or devid in cs.cpids.values())
+                and (cs is not owner or identity != devid)
+                for cs in _iter_central_systems(hass)
+            )
+        ):
+            raise HomeAssistantError(
+                "Tagged starts require an unambiguous HA charger ID"
+            )
+
+    check_target()
+    await owner.handle_start_transaction(call, check_target=check_target)
+
+
 def _register_domain_services(hass: HomeAssistant) -> list[str]:
     """Register global domain services that route to the correct CentralSystem.
 
@@ -226,7 +258,10 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         await _route("handle_clear_profile", call)
 
     async def _route_start_transaction(call: ServiceCall) -> None:
-        await _route("handle_start_transaction", call)
+        if "id_tag" not in call.data:
+            await _route("handle_start_transaction", call)
+            return
+        await _start_with_tag(hass, call)
 
     async def _route_set_charge_rate(call: ServiceCall) -> None:
         await _route("handle_set_charge_rate", call)
@@ -321,9 +356,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up this integration from config entry."""
     if hass.data.get(DOMAIN) is None:
         hass.data.setdefault(DOMAIN, {})
-        _LOGGER.info(entry.data)
 
     central_sys = await CentralSystem.create(hass, entry)
+
+    async def async_stop_server(_event: Event) -> None:
+        """Stop listening as soon as Home Assistant starts to stop.
+
+        Entries are not unloaded on shutdown. A port left open accepts a
+        reconnecting charger's connection but may never answer its handshake,
+        and some chargers then stop trying. A refused connection is retried.
+        """
+        central_sys._server.close()
+        await central_sys._server.wait_closed()
+
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, async_stop_server)
+    )
 
     dr = device_registry.async_get(hass)
 

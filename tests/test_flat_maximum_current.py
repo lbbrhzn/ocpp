@@ -284,7 +284,7 @@ async def test_new_master_ignores_old_restore_data(
     cp = _attach_protocol(hass, flat_entry, central)
     cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
     cp.get_configuration = AsyncMock(
-        side_effect=lambda key: (
+        side_effect=lambda key, match_key=False: (
             "Current"
             if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit
             else "3"
@@ -304,7 +304,7 @@ async def slider16(hass, flat_entry, setup_flat):
     cp = _attach_protocol(hass, flat_entry, central)
     cp._active_tx = {1: 111, 2: 222}
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         return (
             "Current"
             if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit
@@ -613,7 +613,7 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     sent = []
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ConfigurationKey.charge_profile_max_stack_level:
@@ -629,6 +629,9 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     await entity.async_set_native_value(10)
     assert entity.native_value == 10
+    assert (
+        hass.states.get(entity.entity_id).attributes["profile_purpose"] == "TxProfile"
+    )
     profile = sent[-1].cs_charging_profiles
     assert sent[-1].connector_id == 1
     assert profile["chargingProfileId"] == 3001
@@ -680,7 +683,7 @@ async def test_session_entity_reports_charger_errors_and_reverts(
     cp = _attach_protocol(hass, flat_entry, central)
     _charging(cp, 1, 55)
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         return "Current" if "Unit" in str(key) else "3"
 
     async def accept(_request):
@@ -872,7 +875,7 @@ async def test_default_profile_session_entity_needs_no_transaction(
 
     sent = []
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ConfigurationKey.charge_profile_max_stack_level:
@@ -992,6 +995,7 @@ async def test_default_profile_session_entity_waits_for_the_evse_mapping_on_201(
     [
         ({"profile_purpose": "TxDefaultProfile"}, 12),
         ({"transaction_id": "55", "profile_id": 3001}, None),
+        ({"profile_purpose": "TxProfile", "transaction_id": "55"}, None),
         ({}, None),
     ],
 )

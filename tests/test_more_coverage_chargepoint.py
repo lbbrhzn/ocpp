@@ -22,11 +22,10 @@ from .test_charge_point_v16 import wait_ready, ChargePoint
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9410, "cp_id": "CP_cov_base_defaults", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_base_defaults", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_base_defaults"])
-@pytest.mark.parametrize("port", [9410])
 async def test_base_default_methods_return_values(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -70,11 +69,10 @@ async def test_base_default_methods_return_values(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9413, "cp_id": "CP_cov_handle_call", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_handle_call", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_handle_call"])
-@pytest.mark.parametrize("port", [9413])
 async def test_handle_call_notimplemented_sends_call_error(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -133,11 +131,10 @@ async def test_handle_call_notimplemented_sends_call_error(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9414, "cp_id": "CP_cov_run_paths", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_run_paths", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_run_paths"])
-@pytest.mark.parametrize("port", [9414])
 async def test_run_handles_timeout_and_other_exception(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -199,11 +196,10 @@ async def test_run_handles_timeout_and_other_exception(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9415, "cp_id": "CP_cov_update_early", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_update_early", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_update_early"])
-@pytest.mark.parametrize("port", [9415])
 async def test_update_returns_early_when_root_device_missing(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -306,11 +302,10 @@ async def test_update_returns_early_when_root_device_missing(
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9416, "cp_id": "CP_cov_update_walk", "cms": "cms_services"}],
+    [{"cp_id": "CP_cov_update_walk", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_cov_update_walk"])
-@pytest.mark.parametrize("port", [9416])
 async def test_update_traverses_children_and_skips_visited(
     hass, socket_enabled, cp_id, port, setup_config_entry, monkeypatch
 ):
@@ -556,7 +551,7 @@ async def test_session_and_lifetime_eair_distinction(hass):
     srv._ocpp_version = "1.6"
 
     # Simulate charger that reports session energy directly (meter_start == 0).
-    srv._charger_reports_session_energy = True
+    srv._session_energy_sources.add(1)
 
     # 1) In-transaction EAIR reading (5000 Wh -> 5.0 kWh).
     tx_samples = [[MeasurandValue(None, 5000.0, None, None, None, None)]]
@@ -594,7 +589,6 @@ async def test_session_and_lifetime_eair_distinction(hass):
         fake_settings,
     )
     srv2._ocpp_version = "1.6"
-    srv2._charger_reports_session_energy = False
 
     # 1) In-transaction EAIR reading (5000 Wh -> 5.0 kWh) should write lifetime EAIR metric.
     tx_samples2 = [[MeasurandValue(None, 5000.0, None, None, None, None)]]
@@ -624,7 +618,6 @@ async def test_session_and_lifetime_eair_distinction(hass):
         fake_settings,
     )
     srv3._ocpp_version = "1.6"
-    srv3._charger_reports_session_energy = False
 
     # 1) Set baseline meter_start (Car plugged in at 10.0 kWh)
     # The correct string key is "Energy.Meter.Start"
@@ -705,6 +698,45 @@ async def test_process_phases_neutral_shield():
     assert cp._metrics[(1, Measurand.voltage.value)].value == 241.5
 
 
+@pytest.mark.parametrize(
+    "phases",
+    [
+        (Phase.l1.value, Phase.l2.value, Phase.l3.value),
+        (Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value),
+    ],
+)
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((12.948, 12.434, -0.001), 12.691),  # two phases, recorded values
+        ((12.948, 12.434, 0.001), 12.691),
+        ((16.0, 0.011, 0.010), 16.0),  # one phase
+        ((16.0, 15.0, 14.0), 15.0),  # three phases
+        ((0.001, -0.001, 0.001), 0.0),  # only noise
+    ],
+)
+def test_process_phases_ignores_idle_phase_current(phases, values, expected):
+    """Near-zero noise on an idle phase must not lower the average current."""
+    cp = MagicMock(spec=BaseCP)
+    metric = SimpleNamespace(value=None, unit=None, extra_attr={})
+    key = Measurand.current_import.value
+    cp._metrics = {(1, key): metric}
+
+    BaseCP.process_phases(
+        cp,
+        [
+            MeasurandValue(key, value, phase, "A", None, None)
+            for phase, value in zip(phases, values, strict=True)
+        ],
+        connector_id=1,
+    )
+
+    assert metric.value == pytest.approx(expected)
+    # The raw readings stay available as attributes
+    for phase, value in zip(phases, values, strict=True):
+        assert metric.extra_attr[phase] == value
+
+
 @pytest.mark.timeout(5)
 async def test_ocppv16_clean_measurands_logic():
     """Test that get_supported_measurands strips illegal phases and drops garbage."""
@@ -757,11 +789,10 @@ async def test_ocppv16_clean_measurands_logic():
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": 9417, "cp_id": "CP_real_registry", "cms": "cms_services"}],
+    [{"cp_id": "CP_real_registry", "cms": "cms_services"}],
     indirect=True,
 )
 @pytest.mark.parametrize("cp_id", ["CP_real_registry"])
-@pytest.mark.parametrize("port", [9417])
 @pytest.mark.parametrize("legacy_mapping", [False, True])
 async def test_update_real_registry_includes_child_device(
     hass, socket_enabled, cp_id, port, setup_config_entry, legacy_mapping

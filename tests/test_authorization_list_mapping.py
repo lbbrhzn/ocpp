@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from ocpp.v16.enums import AuthorizationStatus
 
-from custom_components.ocpp import CONFIG_SCHEMA
+from custom_components.ocpp import CONFIG_SCHEMA, async_setup
 from custom_components.ocpp.chargepoint import ChargePoint
 from custom_components.ocpp.const import (
     CONF_AUTH_LIST,
@@ -72,3 +72,34 @@ def test_a_plain_list_of_entries_still_works(tag: str) -> None:
     }
     expected = {"A": "Expired", "B": "Blocked"}[tag]
     assert _lookup(config, tag) == expected
+
+
+async def test_setup_keeps_authorization_list_out_of_logs(hass, caplog):
+    """Loading YAML must not log card IDs, entry keys or display names."""
+    config = _yaml_config()
+    with caplog.at_level("DEBUG", logger="custom_components.ocpp"):
+        assert await async_setup(hass, {DOMAIN: config})
+    assert hass.data[DOMAIN][CONFIG] == _yaml_config()
+    for private in (
+        "46aa1ad9",
+        "TAG_NO_STATUS",
+        "whisky_room",
+        "no_status",
+        "Guest Room",
+    ):
+        assert private not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [
+        ("46aa1ad9", "Accepted"),
+        ("TAG_NO_STATUS", "Invalid"),
+        ("UNKNOWN_CARD", "Invalid"),
+    ],
+)
+def test_authorization_lookup_keeps_tag_out_of_logs(caplog, tag, expected):
+    """Protect both configured and unrecognized tags without changing decisions."""
+    with caplog.at_level("DEBUG", logger="custom_components.ocpp"):
+        assert _lookup(_yaml_config(), tag) == expected
+    assert tag not in caplog.text

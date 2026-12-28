@@ -1,7 +1,59 @@
 Supported devices
 =================
 
-All OCPP 1.6j compatible devices should be supported, but not every device offers the same level of functionality. So far, we've tried:
+The integration supports **OCPP 1.6J**, **OCPP 2.0.1** and **OCPP 2.1** (experimental). Chargers that comply with OCPP 1.6J should work even if they are not listed below. Available features vary by model and firmware.
+
+Find your charger below and select its name for setup instructions and known issues. Where only the model is listed, the link goes to the manufacturer.
+
+**Reported to work** summarizes user reports for the models and firmware described on this page. A dash means no specific functions were reported. Other functions may also work.
+
+**Should work** means an owner has tested this model with another OCPP system. The features in those reports still need confirmation with this integration.
+
+**First listed** shows when the charger first appeared on the supported devices list, with a link to the original pull request where available. The charger may also work with earlier releases. A dash in this column means the entry has yet to appear in a release.
+
+| Charger | Reported to work | Good to know | First listed |
+| --- | --- | --- | --- |
+| [ABB Terra AC](#abb-terra-ac-chargers) | Meter readings | Manual measurand setup | 0.3.2 |
+| [Alfen Eve Single Pro-line](https://alfen.com/en/ev-charge-points/alfen-product-range) | — |  | 0.3.2 |
+| [Alfen Eve Single S-line](https://alfen.com/en/ev-charge-points/alfen-product-range) | — |  | 0.3.2 |
+| [Autel MaxiCharger](#autel-maxicharger) | Start, stop, limits | Use an absolute schedule for station limits | 0.11.1 ([#2072](https://github.com/lbbrhzn/ocpp/pull/2072)) |
+| [Charge Amps Halo](#charge-amps-halo) | Meter readings | Current can read half the actual value | — |
+| [CTEK Chargestorm Connected 1](#ctek-chargestorm-connected-1-dual-connectors) | — | Setup guide | 0.10.3 ([#1722](https://github.com/lbbrhzn/ocpp/pull/1722)) |
+| [CTEK Chargestorm Connected 2](#ctek-chargestorm-connected-2) | — | Setup guide | 0.4.4 |
+| [Easee Home](#easee-home) | Remote start | Tested with a registered RFID card | 0.15.1 ([#2330](https://github.com/lbbrhzn/ocpp/pull/2330)) |
+| [EN+ Caro](#en-caro-series-home-wallbox) | Meter readings | Some sensors stay unknown | 0.8.0 ([#1519](https://github.com/lbbrhzn/ocpp/pull/1519)) |
+| [EntraTek Power Dot Fix](#entratek-power-dot-fix-iocharger-ioch10-22t) | Start, stop, current limits | Select measurands if only voltage appears | — |
+| [Etrel Inch Pro](#etrel---inch-pro) | — | Check the authorization mode | 0.5.1 ([#1011](https://github.com/lbbrhzn/ocpp/pull/1011)) |
+| [EVBox Elvi](https://evbox.com/en/ev-chargers/elvi) | — |  | 0.3.24 |
+| [EVBox Livo](#evbox-livo-tested-three-phase-16-a-ocpp-201-over-wss) | Charging, RFID, remote stop | OCPP 2.0.1, energy readings only | 0.15.1 ([#2336](https://github.com/lbbrhzn/ocpp/pull/2336)) |
+| [Evnex E and X](#evnex-e-series--x-series-charging-stations) | — | Custom server support is being phased out | 0.3.2 |
+| [FoxESS A-series](#foxess-a-series-tested-a022kp1-firmware-110106) | Start, stop, limits, metering | Use OCPP 1.6J | 0.11.1 ([#2073](https://github.com/lbbrhzn/ocpp/pull/2073)) |
+| [Fronius Wattpilot Home 22J](#fronius-wattpilot-home-22j) | Connection | Some entities stay unknown | — |
+| [Garo Entity Pro](https://www.garo.se/en/professional/products/e-mobility/wallbox/entity-pro/wallbox-entity-pro-22-sigi-o) | — |  | 0.5.1 ([#1034](https://github.com/lbbrhzn/ocpp/pull/1034)) |
+| [go-e Charger PRO](#go-e-charger-pro) | **Should work** | Phase switching failed in the test | — |
+| [Grizzl-E](#united-chargers-inc---grizzl-e) | Depends on firmware | Firmware 03.09.0 ignores current changes | 0.4.37 ([#675](https://github.com/lbbrhzn/ocpp/pull/675)) |
+| [Growatt THOR 22AS](#growatt-thor-22as) | Meter readings | No battery state of charge reported | — |
+| [Hager Witty](#hager-witty) | Readings, start (Witty One) | Results vary by model and firmware | — |
+| [Huawei SCharger](#huawei-scharger-fusioncharge) | Start, stop, limits, metering | Check the supply phase setting | 0.13.0 ([#2254](https://github.com/lbbrhzn/ocpp/pull/2254)) |
+| [MaXpeedingrods](https://www.maxpeedingrods.com/category/ev-charger.html) | — |  | 0.5.1 ([#1023](https://github.com/lbbrhzn/ocpp/pull/1023)) |
+| [Mennekes Amtron Charge Control](https://www.mennekes.de/emobility/produkte/charge-control/) | — |  | 0.9.0 ([#1575](https://github.com/lbbrhzn/ocpp/pull/1575)) |
+| [Morek Smart AC](#morek-smart-ac-charger) | Connection | Requires firmware A0-MEV-V2.0.9 or later | 0.9.0 ([#1628](https://github.com/lbbrhzn/ocpp/pull/1628)) |
+| [myenergi Zappi 2](#myenergi-zappi-2) | Readings, current limits | Use a connector profile via the cloud | — |
+| [NEcharge Pro](#necharge-pro) | **Should work** | Fixed current steps | — |
+| [Ocular LTE Plus v3](#ocular-lte-plus-v3-tested-reports-as-bs-ev22-firmware-44832510q03197) | Charging | Use a zero limit to pause | 0.11.1 ([#2075](https://github.com/lbbrhzn/ocpp/pull/2075)) |
+| [Rheidon PC200 Pro (11 kW)](#rheidon-pc200-pro-11-kw) | **Should work** | External control required | — |
+| [Rolec EVO](#rolec-evo) | Charging | The app can cap Maximum Current | 0.10.0 ([#1695](https://github.com/lbbrhzn/ocpp/pull/1695)) |
+| [Schneider EVlink ProAC](#schneider-electric-evlink-proac) | — | Set the Supervision URL | 0.10.17 ([#2019](https://github.com/lbbrhzn/ocpp/pull/2019)) |
+| [Schneider EVlink Wallbox Plus](#schneider-electric-evlink-wallbox-plus) | — | Discontinued | 0.3.2 |
+| [Sigenergy Sigen EV DC](#sigenergy-sigen-ev-dc-charger-tested-sigen-evdc-25-75s2) | Charge and discharge readings | No current control in the test | 0.12.1 ([#2181](https://github.com/lbbrhzn/ocpp/pull/2181)) |
+| [Simpson & Partners](#simpson--partners) | Basic functions |  | 0.5.4 ([#1173](https://github.com/lbbrhzn/ocpp/pull/1173)) |
+| [SyncEV Compact](#syncev-compact-evcp) | Limits, meter readings | Force SMART mode and request readings | 0.8.4 ([#1568](https://github.com/lbbrhzn/ocpp/pull/1568)) |
+| [Teison Smart MINI](#teison-smart-mini-wallbox) | Meter readings | May need manual reconnection | 0.5.13 ([#1329](https://github.com/lbbrhzn/ocpp/pull/1329)) |
+| [Timxon EAW-A007S (A0)](#timxon-eaw-a007s-a0) | Offered current | Check the profile stack level | — |
+| [V2C Trydan](https://v2charge.com/trydan) | — |  | 0.4.33 ([#563](https://github.com/lbbrhzn/ocpp/pull/563)) |
+| [Vestel EVC04-AC22SW](https://www.vestel-echarger.com/EVC04_HomeSmart22kW.html) | — |  | 0.3.22 ([#215](https://github.com/lbbrhzn/ocpp/pull/215)) |
+| [Wallbox Pulsar and Copper SB](#wallbox-pulsar--copper-sb) | Verified by users |  | Pulsar 0.3.2, Copper SB 0.5.4 ([#1174](https://github.com/lbbrhzn/ocpp/pull/1174)) |
+| [ZJ Beny BCP-A2N-P](#zj-beny-bcp-a2n-p) | — | OCPP availability varies by model | 0.8.3 ([#1556](https://github.com/lbbrhzn/ocpp/pull/1556)) |
 
 Running several of these at once? See [Multiple central systems](https://github.com/lbbrhzn/ocpp/blob/main/docs/multiple-central-systems.md) for how actions are routed when more than one central system is configured.
 
@@ -93,11 +145,21 @@ When writing automations against the MaxiCharger:
 - If a session is stopped via `switch.<cpid>_charge_control` while the car stays plugged in (e.g. leaving an off-peak window), the connector sits in `Finishing` rather than going back to `Available`. It won't accept a new session on its own when charging should resume (e.g. the next off-peak window) - press `button.<cpid>_reset` to start a new session without unplugging the car.
 - Gate on `sensor.<cpid>_status_connector`, not `sensor.<cpid>_status`. The latter can read `Available` while a car is plugged in and simply not drawing current; the connector sensor reported `SuspendedEV` for the same charger at the same moment.
 
+## Charge Amps Halo
+
+An owner with [two Halos on a single-phase supply](https://github.com/lbbrhzn/ocpp/issues/2348) sometimes saw about 12.6 A in `Current.Import` while the car was drawing 25.2 A. Check the individual phase readings before using the average for load balancing. [PR #2356](https://github.com/lbbrhzn/ocpp/pull/2356) excludes phase readings within 0.1 A of zero from the average.
+
 ## [CTEK Chargestorm Connected 1, dual connectors](https://www.ctek.com/uk/ev-charging/chargestorm-connected-1)
 See CTEK Chargestorm Connected 2 below for getting started instructions.
 
 ## [CTEK Chargestorm Connected 2](https://www.ctek.com/uk/ev-charging/chargestorm%C2%AE-connected-2)
 [Jonas Karlsson](https://github.com/jonasbkarlsson) has written a [getting started guide](https://github.com/jonasbkarlsson/ocpp/wiki/CTEK-Chargestorm-Connected-2) for connecting CTEK Chargestorm Connected 2.
+
+## Easee Home
+
+A user tested `ocpp.start_transaction` with an existing RFID card ID in `id_tag` using the [#2326 test build](https://github.com/lbbrhzn/ocpp/pull/2326). [Easee assigned the session to the correct user account](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7918421111). The user [also confirmed remote starts with a second car](https://github.com/lbbrhzn/ocpp/issues/2317#issuecomment-7922576059).
+
+During some early attempts, Home Assistant reported `Rejected` even though charging started. Check whether the car is already charging before retrying.
 
 ## [EN+ Caro Series Home Wallbox](https://www.en-plustech.com/product/caro-series-wallbox/)
 This charger is often white-labelled by other vendors, including [cord](https://www.cord-ev.com/cord-one.html) and [EV Switch](https://www.evswitchstore.com.au/pages/ev-charger-range).
@@ -135,12 +197,20 @@ Even though the device accepts all measurands, the key working ones are
 
 You may wish to disable sensors that show `Unknown` after you've completed a charging session, as they will never provide data with the current firmware 1.0.25.130.
 
+## EntraTek Power Dot Fix (IOCharger IOCH10-22T)
+
+An owner could [start and stop charging and adjust the three-phase current from 6 A up to the maximum](https://github.com/lbbrhzn/ocpp/issues/1124). If you [only see voltage](https://github.com/lbbrhzn/ocpp/issues/1150#issuecomment-2212399432), try [selecting measurands manually](installation.md#measurands).
+
 ## [Etrel - Inch Pro](https://etrel.com/charging-solutions/inch-pro/)
 To allow a custom OCPP server such as HA to set up a transaction ID, it is necessary to set under Users > Charging Authorization the
 authorization type to either `Central system only` or `Charger whitelist and central system` otherwise the OCPP integration won't
 match transactions and it won't report some meter values such as session time.
 
 ## [EVBox Elvi](https://evbox.com/en/ev-chargers/elvi)
+
+## EVBox Livo (tested: three-phase, 16 A, OCPP 2.0.1 over `wss`)
+
+Connecting, charging, RFID authorization and remote stop work. During a session the charger only reports energy, so Power, Current and Voltage stay `Unknown`. RFID is only checked after enabling `AuthCtrlr.Enabled` on the charger.
 
 ## [Evnex E Series & X Series Charging Stations](https://www.evnex.com/)
 (Ability to configure a custom OCPP server such as HA is being discontinued)
@@ -157,7 +227,20 @@ Works well on OCPP 1.6J: remote start/stop, status, metering and the `Maximum Cu
 
 Reconnection (either protocol): the charger's OCPP client does not reliably redial after an established connection drops. After a Home Assistant restart or an integration reload, silent gaps of ~6 to 19+ minutes before the next connection attempt have been observed (occasionally it reconnects immediately), while a *refused* handshake - e.g. a protocol mismatch - is retried every ~10 seconds indefinitely. If the charger's entities stay unavailable after an HA restart, re-apply the protocol setting in the FoxESS app: that forces a reconnect within ~90 seconds.
 
+## Fronius Wattpilot Home 22J
+
+With firmware 42.5, the charger [connected over OCPP 1.6J](https://github.com/lbbrhzn/ocpp/issues/1711). Home Assistant created entities, but some stayed `Unknown`. The report does not cover charging controls.
+
 ## [Garo Entity Pro](https://www.garo.se/en/professional/products/e-mobility/wallbox/entity-pro/wallbox-entity-pro-22-sigi-o)
+
+## Growatt THOR 22AS
+
+With firmware `THOR_22AS-V2.2.16-20240902`, an owner saw [voltage, current, power and temperature](https://github.com/lbbrhzn/ocpp/issues/1514) in Home Assistant after upgrading to integration version 0.8.2. [Battery state of charge remained unavailable](https://github.com/lbbrhzn/ocpp/issues/1514#issuecomment-2705706089).
+
+## Hager Witty
+
+- **Witty One**. An owner saw [voltage and offered current after charging](https://github.com/lbbrhzn/ocpp/issues/1811#issuecomment-3574280370) and [started charging with Charge Control](https://github.com/lbbrhzn/ocpp/issues/1811#issuecomment-3575568854) when the connector entered `Preparing`. Another owner reported [unexpected reboots interrupting sessions](https://github.com/lbbrhzn/ocpp/issues/2276) on model XVR107STP1 with firmware V1.2.2.9.
+- **XVL122C**. On firmware V1.2.2.2, [selecting measurands manually](https://github.com/lbbrhzn/ocpp/issues/1983#issuecomment-4811733600) restored the readings.
 
 ## Huawei SCharger (FusionCharge)
 
@@ -175,6 +258,14 @@ Successful connection requires firmware version **A0-MEV-V2.0.9** or newer.
 The "Charger idle sampling interval" is not supported. Set this to **0** to avoid a "ClockAlignedDataInterval is read-only" warning.
 
 The MEV11 (firmware A0-MEV-V2.1.8) reports `ChargeProfileMaxStackLevel` 5 but rejects charging profiles at level 5. Enable **Charger accepts only stack levels below its reported maximum** in the charger options (see [Charging profile stack level](Charge_automation.md#charging-profile-stack-level)).
+
+## myenergi Zappi 2
+
+An owner [tested a single-phase Zappi 2](https://github.com/lbbrhzn/ocpp/issues/2290) with firmware 5.560 through the myenergi cloud over OCPP 1.6J.
+
+- Configuration and charging profile changes took tens of seconds to confirm. The owner used a local patch to raise the timeout to 90 seconds. The integration now provides **Charger response timeout (seconds)** in the charger options.
+- For charging without payment in this setup, the owner set `FreeCharging` to `True` before enabling `CommercialMode`. Enabling commercial mode first left the charger waiting for authorization.
+- The charger rejected **Maximum Current**. The measured current followed 16, 10 and 24 A limits sent with `ocpp.set_charge_rate` using a custom `TxDefaultProfile` on connector 1. See [Session Current Limit as a default profile](Charge_automation.md#session-current-limit-as-a-default-profile) for a related option.
 
 ## [Ocular LTE Plus v3](https://evse.com.au/) (tested: reports as BS-EV22, firmware 448.3251.0Q03197)
 Works, with some firmware quirks worth knowing about. The same behaviour has been seen on the BS-EV07, so it likely applies to other chargers reporting the vendor `BS AC EV Charger`.
@@ -295,6 +386,13 @@ for the dated sensor observations and their limitations.
 ## [Simpson & Partners](https://simpson-partners.com/home-ev-charger/)
 All basic functions work properly
 
+## Sungrow AC22E-01 (tested: firmware LE-01.1E1.001.101.50)
+Works over OCPP 1.6J on plain `ws://`, with some firmware quirks:
+
+- Enable **Skip OCPP schema validation** in the OCPP charge point settings. Values the charger leaves blank, such as `SoC`, appear as `0` in Home Assistant.
+- With `FreeVendModeEn` set to `true` the charger starts charging as soon as a car is plugged in. Set it to `false` with `ocpp.configure` to control charging from Home Assistant.
+- A current limit set in the vendor app is stored as a charging profile and caps any limit set from Home Assistant. Remove it with `ocpp.clear_profile`.
+
 ## [SyncEV Compact EVCP](https://sync.energy/support/instruction-manuals)
 These are a discontinued (but cheap) 7kw 1PH smart charger, with an OCPP implementation that's seemingly quite close to standard, and tolerent.
 Mine works well with the plugin, OCPP setup is done through the local AP-Wifi. The admin panel password is admin.
@@ -325,6 +423,10 @@ Even though the device accepts all measurands, the working ones are
 
 If the devices loses connection to Home Assistant (due to Wi-Fi disconnection or update, for example) it doesn't seem to reconnect automatically. It is necessary to reboot the charger via Bluetooth for it to reconnect.
 
+## Timxon EAW-A007S (A0)
+
+On a single-phase unit with firmware A0-V2.2.4, [Current Offered followed the limit in integration version 0.11.4](https://github.com/lbbrhzn/ocpp/issues/2158). In 0.12.0 the charger rejected **Maximum Current**. If limits fail, first check the [charging profile stack level](Charge_automation.md#charging-profile-stack-level), then see [Session Current Limit as a default profile](Charge_automation.md#session-current-limit-as-a-default-profile).
+
 ## [United Chargers Inc. - Grizzl-E](https://grizzl-e.com/about/)
 
 Grizzl-E chargers with firmware 3.x.x work mostly without issue, such as the following:
@@ -349,6 +451,22 @@ In the OCPP-config, leave the password field empty.
 
 ## [ZJ Beny BCP-A2N-P](https://ultipower.com.au/products/zj-beny-home-charging-station-ac-7kw-32a-type-2-ocpp)
 Note that there are different models with similar model names, some of which support OCPP and some with other features.
+
+## Should work
+
+These reports come from another OCPP system. Its charging profiles differ from those used by **Maximum Current** in Home Assistant. If you have tried one of these models with this integration, please [share your results](https://github.com/lbbrhzn/ocpp/discussions) with the model, firmware, settings and functions you tested.
+
+### go-e Charger PRO
+
+On firmware 60.5, an owner [reported charging, meter readings and current control](https://github.com/evcc-io/evcc/discussions/34513). The charger accepted a request to switch from one to three phases, but charging continued on one phase.
+
+### NEcharge Pro
+
+An owner [reported current steps of 6, 8, 10, 13 and 16 A](https://github.com/evcc-io/evcc/pull/31631). The charger rounded intermediate values down to the next lower step.
+
+### Rheidon PC200 Pro (11 kW)
+
+With **External control** enabled in the app, the [11 kW Pro test](https://github.com/evcc-io/evcc/pull/35511) required a remote start and showed current control from 6 to 16 A. A 0 A limit paused charging on firmware 2.1.7.2.1.9. Older firmware ignored it. The charger reported identical current on all three phases.
 
 ## Others
 When a charger is not listed as a supported charger it simply means that it has not been reported to work. Whether it will work or not in practice really depends on whether it is compliant with the OCPP standard. Some vendors claim their device is compliant without bothering to do a compliance test, because that takes time and costs money!

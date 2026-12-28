@@ -4,25 +4,28 @@ import asyncio
 import base64
 import contextlib
 import logging
+from unittest.mock import patch
 
 import pytest
 import websockets
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 from websockets.exceptions import InvalidStatus
 from websockets.headers import build_authorization_basic
 from websockets.protocol import State
 
-from custom_components.ocpp.const import CONF_AUTHORIZATION_KEY
+from custom_components.ocpp import async_setup_entry
+from custom_components.ocpp.const import CONF_AUTHORIZATION_KEY, CONF_CPIDS, DOMAIN
 
+from .const import MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
 CP_ID = "CP_auth"
 KEY = "0123456789abcdef"
 
 
-def config(port: int, cms: str) -> dict:
+def config(cms: str) -> dict:
     """Return setup_config_entry parameters for a charger with a key."""
     return {
-        "port": port,
         "cp_id": CP_ID,
         "cms": cms,
         "cp_settings": {CONF_AUTHORIZATION_KEY: KEY},
@@ -36,9 +39,8 @@ def headers(username: str, password: str) -> dict[str, str]:
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9470, "cms_auth_refused")], indirect=True
+    "setup_config_entry", [config("cms_auth_refused")], indirect=True
 )
-@pytest.mark.parametrize("port", [9470])
 @pytest.mark.parametrize(
     "auth",
     [
@@ -68,9 +70,8 @@ async def test_charger_with_bad_credentials_is_refused(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9471, "cms_auth_accepted")], indirect=True
+    "setup_config_entry", [config("cms_auth_accepted")], indirect=True
 )
-@pytest.mark.parametrize("port", [9471])
 async def test_impostor_cannot_replace_authenticated_session(
     hass, socket_enabled, port, setup_config_entry
 ):
@@ -105,9 +106,8 @@ async def test_impostor_cannot_replace_authenticated_session(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9472, "cms_auth_unknown")], indirect=True
+    "setup_config_entry", [config("cms_auth_unknown")], indirect=True
 )
-@pytest.mark.parametrize("port", [9472])
 async def test_unconfigured_charger_needs_no_credentials(
     hass, socket_enabled, port, setup_config_entry
 ):
@@ -130,10 +130,7 @@ def debug_logs(caplog):
 
 
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize(
-    "setup_config_entry", [config(9473, "cms_auth_logs")], indirect=True
-)
-@pytest.mark.parametrize("port", [9473])
+@pytest.mark.parametrize("setup_config_entry", [config("cms_auth_logs")], indirect=True)
 async def test_authorization_key_is_not_logged(
     hass, debug_logs, socket_enabled, port, setup_config_entry
 ):
@@ -170,9 +167,8 @@ async def test_authorization_key_is_not_logged(
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "setup_config_entry", [config(9474, "cms_auth_strict_utf8")], indirect=True
+    "setup_config_entry", [config("cms_auth_strict_utf8")], indirect=True
 )
-@pytest.mark.parametrize("port", [9474])
 async def test_strictly_decoded_password_is_refused(
     hass, socket_enabled, port, setup_config_entry, monkeypatch
 ):
@@ -198,3 +194,21 @@ async def test_strictly_decoded_password_is_refused(
             pass
     assert err.value.response.status_code == 401
     assert CP_ID not in cs.charge_points
+
+
+async def test_entry_setup_without_yaml_keeps_key_out_of_logs(hass, caplog):
+    """Even a failed first setup must keep the charger's key private."""
+    data = MOCK_CONFIG_DATA.copy()
+    data[CONF_CPIDS] = [{CP_ID: {CONF_AUTHORIZATION_KEY: KEY}}]
+    entry = MockConfigEntry(domain=DOMAIN, data=data)
+    assert DOMAIN not in hass.data
+    with (
+        caplog.at_level(logging.DEBUG, logger="custom_components.ocpp"),
+        patch(
+            "custom_components.ocpp.CentralSystem.create",
+            side_effect=OSError("offline"),
+        ),
+        pytest.raises(OSError, match="offline"),
+    ):
+        await async_setup_entry(hass, entry)
+    assert KEY not in caplog.text
