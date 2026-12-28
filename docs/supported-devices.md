@@ -147,7 +147,7 @@ When writing automations against the MaxiCharger:
 
 ## Charge Amps Halo
 
-An owner with [two Halos on a single-phase supply](https://github.com/lbbrhzn/ocpp/issues/2348) sometimes saw about 12.6 A in `Current.Import` while the car was drawing 25.2 A. Check the individual phase readings before using the average for load balancing. [PR #2356](https://github.com/lbbrhzn/ocpp/pull/2356) tracks the proposed fix.
+An owner with [two Halos on a single-phase supply](https://github.com/lbbrhzn/ocpp/issues/2348) sometimes saw about 12.6 A in `Current.Import` while the car was drawing 25.2 A. Check the individual phase readings before using the average for load balancing. [PR #2356](https://github.com/lbbrhzn/ocpp/pull/2356) excludes phase readings within 0.1 A of zero from the average.
 
 ## [CTEK Chargestorm Connected 1, dual connectors](https://www.ctek.com/uk/ev-charging/chargestorm-connected-1)
 See CTEK Chargestorm Connected 2 below for getting started instructions.
