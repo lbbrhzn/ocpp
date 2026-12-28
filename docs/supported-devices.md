@@ -1,7 +1,47 @@
 Supported devices
 =================
 
-All OCPP 1.6j compatible devices should be supported, but not every device offers the same level of functionality. So far, we've tried:
+The integration supports **OCPP 1.6J**, **OCPP 2.0.1** and **OCPP 2.1** (experimental). Chargers that comply with OCPP 1.6J should work even if they are not listed below. Available features vary by model and firmware.
+
+Find your charger below and select its name for setup instructions and known issues. Where only the model is listed, the link goes to the manufacturer.
+
+**Reported to work** summarizes user reports for the models and firmware described on this page. A dash means no specific functions were reported. Other functions may also work.
+
+**First listed** shows when the charger first appeared on the supported devices list, with a link to the original pull request where available. The charger may also work with earlier releases.
+
+| Charger | Reported to work | Good to know | First listed |
+| --- | --- | --- | --- |
+| [ABB Terra AC](#abb-terra-ac-chargers) | Meter readings | Manual measurand setup | 0.3.2 |
+| [Alfen Eve Single Pro-line](https://alfen.com/en/ev-charge-points/alfen-product-range) | — |  | 0.3.2 |
+| [Alfen Eve Single S-line](https://alfen.com/en/ev-charge-points/alfen-product-range) | — |  | 0.3.2 |
+| [Autel MaxiCharger](#autel-maxicharger) | Start, stop, limits | Use an absolute schedule for station limits | 0.11.1 ([#2072](https://github.com/lbbrhzn/ocpp/pull/2072)) |
+| [CTEK Chargestorm Connected 1](#ctek-chargestorm-connected-1-dual-connectors) | — | Setup guide | 0.10.3 ([#1722](https://github.com/lbbrhzn/ocpp/pull/1722)) |
+| [CTEK Chargestorm Connected 2](#ctek-chargestorm-connected-2) | — | Setup guide | 0.4.4 |
+| [Easee Home](#easee-home) | Remote start | Tested with a registered RFID card | 0.15.1 ([#2330](https://github.com/lbbrhzn/ocpp/pull/2330)) |
+| [EN+ Caro](#en-caro-series-home-wallbox) | Meter readings | Some sensors stay unknown | 0.8.0 ([#1519](https://github.com/lbbrhzn/ocpp/pull/1519)) |
+| [Etrel Inch Pro](#etrel---inch-pro) | — | Check the authorization mode | 0.5.1 ([#1011](https://github.com/lbbrhzn/ocpp/pull/1011)) |
+| [EVBox Elvi](https://evbox.com/en/ev-chargers/elvi) | — |  | 0.3.24 |
+| [EVBox Livo](#evbox-livo-tested-three-phase-16-a-ocpp-201-over-wss) | Charging, RFID, remote stop | OCPP 2.0.1, energy readings only | 0.15.1 ([#2336](https://github.com/lbbrhzn/ocpp/pull/2336)) |
+| [Evnex E and X](#evnex-e-series--x-series-charging-stations) | — | Custom server support is being phased out | 0.3.2 |
+| [FoxESS A-series](#foxess-a-series-tested-a022kp1-firmware-110106) | Start, stop, limits, metering | Use OCPP 1.6J | 0.11.1 ([#2073](https://github.com/lbbrhzn/ocpp/pull/2073)) |
+| [Garo Entity Pro](https://www.garo.se/en/professional/products/e-mobility/wallbox/entity-pro/wallbox-entity-pro-22-sigi-o) | — |  | 0.5.1 ([#1034](https://github.com/lbbrhzn/ocpp/pull/1034)) |
+| [Grizzl-E](#united-chargers-inc---grizzl-e) | Depends on firmware | Firmware 03.09.0 ignores current changes | 0.4.37 ([#675](https://github.com/lbbrhzn/ocpp/pull/675)) |
+| [Huawei SCharger](#huawei-scharger-fusioncharge) | Start, stop, limits, metering | Check the supply phase setting | 0.13.0 ([#2254](https://github.com/lbbrhzn/ocpp/pull/2254)) |
+| [MaXpeedingrods](https://www.maxpeedingrods.com/category/ev-charger.html) | — |  | 0.5.1 ([#1023](https://github.com/lbbrhzn/ocpp/pull/1023)) |
+| [Mennekes Amtron Charge Control](https://www.mennekes.de/emobility/produkte/charge-control/) | — |  | 0.9.0 ([#1575](https://github.com/lbbrhzn/ocpp/pull/1575)) |
+| [Morek Smart AC](#morek-smart-ac-charger) | Connection | Requires firmware A0-MEV-V2.0.9 or later | 0.9.0 ([#1628](https://github.com/lbbrhzn/ocpp/pull/1628)) |
+| [Ocular LTE Plus v3](#ocular-lte-plus-v3-tested-reports-as-bs-ev22-firmware-44832510q03197) | Charging | Use a zero limit to pause | 0.11.1 ([#2075](https://github.com/lbbrhzn/ocpp/pull/2075)) |
+| [Rolec EVO](#rolec-evo) | Charging | The app can cap Maximum Current | 0.10.0 ([#1695](https://github.com/lbbrhzn/ocpp/pull/1695)) |
+| [Schneider EVlink ProAC](#schneider-electric-evlink-proac) | — | Set the Supervision URL | 0.10.17 ([#2019](https://github.com/lbbrhzn/ocpp/pull/2019)) |
+| [Schneider EVlink Wallbox Plus](#schneider-electric-evlink-wallbox-plus) | — | Discontinued | 0.3.2 |
+| [Sigenergy Sigen EV DC](#sigenergy-sigen-ev-dc-charger-tested-sigen-evdc-25-75s2) | Charge and discharge readings | No current control in the test | 0.12.1 ([#2181](https://github.com/lbbrhzn/ocpp/pull/2181)) |
+| [Simpson & Partners](#simpson--partners) | Basic functions |  | 0.5.4 ([#1173](https://github.com/lbbrhzn/ocpp/pull/1173)) |
+| [SyncEV Compact](#syncev-compact-evcp) | Limits, meter readings | Force SMART mode and request readings | 0.8.4 ([#1568](https://github.com/lbbrhzn/ocpp/pull/1568)) |
+| [Teison Smart MINI](#teison-smart-mini-wallbox) | Meter readings | May need manual reconnection | 0.5.13 ([#1329](https://github.com/lbbrhzn/ocpp/pull/1329)) |
+| [V2C Trydan](https://v2charge.com/trydan) | — |  | 0.4.33 ([#563](https://github.com/lbbrhzn/ocpp/pull/563)) |
+| [Vestel EVC04-AC22SW](https://www.vestel-echarger.com/EVC04_HomeSmart22kW.html) | — |  | 0.3.22 ([#215](https://github.com/lbbrhzn/ocpp/pull/215)) |
+| [Wallbox Pulsar and Copper SB](#wallbox-pulsar--copper-sb) | Verified by users |  | Pulsar 0.3.2, Copper SB 0.5.4 ([#1174](https://github.com/lbbrhzn/ocpp/pull/1174)) |
+| [ZJ Beny BCP-A2N-P](#zj-beny-bcp-a2n-p) | — | OCPP availability varies by model | 0.8.3 ([#1556](https://github.com/lbbrhzn/ocpp/pull/1556)) |
 
 Running several of these at once? See [Multiple central systems](https://github.com/lbbrhzn/ocpp/blob/main/docs/multiple-central-systems.md) for how actions are routed when more than one central system is configured.
 
