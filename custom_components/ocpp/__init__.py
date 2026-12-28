@@ -4,12 +4,17 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
+    Event,
     HomeAssistant,
     ServiceCall,
     ServiceResponse,
     SupportsResponse,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import slugify
 from homeassistant.helpers.typing import ConfigType
@@ -353,6 +358,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         hass.data.setdefault(DOMAIN, {})
 
     central_sys = await CentralSystem.create(hass, entry)
+
+    async def async_stop_server(_event: Event) -> None:
+        """Stop listening as soon as Home Assistant starts to stop.
+
+        Entries are not unloaded on shutdown. A port left open accepts a
+        reconnecting charger's connection but may never answer its handshake,
+        and some chargers then stop trying. A refused connection is retried.
+        """
+        central_sys._server.close()
+        await central_sys._server.wait_closed()
+
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, async_stop_server)
+    )
 
     dr = device_registry.async_get(hass)
 

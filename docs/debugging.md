@@ -126,6 +126,18 @@ charger connects and completes its setup, so reconnecting the charger is
 usually enough. If the charger cannot complete setup, removing the
 integration and adding it back also clears it.
 
+Charger stays offline after a Home Assistant restart
+----------------------------------------------------
+
+The integration closes its server as soon as Home Assistant starts to stop.
+Connected chargers are disconnected with close code 1001, and new connections
+are refused until Home Assistant is running again. Chargers are expected to keep
+retrying and reconnect on their own.
+
+Older versions kept accepting connections during shutdown without always
+answering them, and some chargers then stopped trying. If a charger is still
+offline after updating and restarting, power-cycle it once.
+
 Session time unit repair
 ------------------------
 

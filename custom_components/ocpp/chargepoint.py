@@ -328,6 +328,10 @@ class ChargePoint(cp):
         self.triggered_boot_notification = False
         self.received_boot_notification = False
         self.post_connect_success = False
+        # The latest setup's task, with the connection that it started on
+        self._setup: tuple[object, asyncio.Task | None] | None = None
+        # The running setup that is followed by another one if it fails
+        self._retried_setup: asyncio.Task | None = None
         # Set once every sensor requested by a targeted refresh has
         # resolved; bounds the full-update fallback to the startup window.
         self._targeted_refresh_ready = False
@@ -409,6 +413,7 @@ class ChargePoint(cp):
             _LOGGER.debug("'%s' starting post connection setup", self.id)
             # What this setup started on, so a late result can be told apart
             connection = self._connection
+            self._setup = (connection, asyncio.current_task())
             self.status = STATE_OK
             await self.fetch_supported_features()
             self.num_connectors = await self.get_number_of_connectors()
@@ -919,8 +924,7 @@ class ChargePoint(cp):
         # Add backstop to start post connect for non-compliant chargers
         # after 10s to allow for when a boot notification has not been received
         await asyncio.sleep(MONITOR_BACKSTOP_DELAY)
-        if not self.post_connect_success:
-            self.hass.async_create_task(self.post_connect())
+        self._complete_setup()
 
         while connection.state is State.OPEN:
             try:
@@ -1293,6 +1297,35 @@ class ChargePoint(cp):
         self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
         if not self.post_connect_success:
             self.hass.async_create_task(self.post_connect())
+            self._report_reboot()
+
+    def _report_reboot(self):
+        """Tell the user about a reboot, and complete the setup if needed."""
+        self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
+        if not self.post_connect_success:
+            self.hass.async_create_task(self.post_connect())
+
+    def _complete_setup(self):
+        """Run an incomplete setup again, after the one that is running, if any."""
+        if self.post_connect_success:
+            return
+        if self._setup is not None:
+            connection, task = self._setup
+            if connection is self._connection and task and not task.done():
+                if self._retried_setup is not task:
+                    self._retried_setup = task
+                    task.add_done_callback(self._setup_ended)
+                return
+        self.hass.async_create_task(self.post_connect())
+
+    def _setup_ended(self, task: asyncio.Task):
+        """Try again if the setup failed and its connection is still the live one."""
+        if (
+            not task.cancelled()
+            and self._setup == (self._connection, task)
+            and self._connection.state is State.OPEN
+        ):
+            self._complete_setup()
 
     def _async_refresh_metric_entities(
         self, metrics: list[str], *, fallback_to_full_update: bool = True
@@ -1570,7 +1603,7 @@ class ChargePoint(cp):
 
         Rules:
         - Voltage: average (L1-N/L2-N/L3-N or L-L divided by √3); fall back to averaging L1/L2/L3 if needed.
-        - Current.*: average of L1/L2/L3 (ignore N).
+        - Current.*: average of L1/L2/L3 above 0.1 A (ignore N).
         - Power.Factor: **average** of L1/L2/L3 (ignore N). *Do not sum; unit is dimensionless and may be missing.*
         - Other (e.g. Power.Active.*): sum of L1/L2/L3 (ignore N).
         """
@@ -1584,10 +1617,10 @@ class ChargePoint(cp):
             except Exception:
                 target_cid = 1 if n_connectors == 1 else 0
 
-        def average_of_nonzero(values: list[float]) -> float:
-            """Average only non-zero values; return 0.0 if all are zero or list is empty."""
-            nonzero = [v for v in values if v != 0.0]
-            return (sum(nonzero) / len(nonzero)) if nonzero else 0.0
+        def average_of_nonzero(values: list[float], threshold: float = 0.0) -> float:
+            """Average values above threshold; return 0.0 if there are none."""
+            active = [v for v in values if abs(v) > threshold]
+            return (sum(active) / len(active)) if active else 0.0
 
         measurand_data: dict[str, dict[str, float]] = {}
 
@@ -1633,9 +1666,9 @@ class ChargePoint(cp):
         line_to_neutral_phases = [Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value]
         line_to_line_phases = [Phase.l1_l2.value, Phase.l2_l3.value, Phase.l3_l1.value]
 
-        def _avg_l123(phase_info: dict) -> float:
+        def _avg_l123(phase_info: dict, threshold: float = 0.0) -> float:
             return average_of_nonzero(
-                [phase_info.get(phase, 0.0) for phase in phases_l123]
+                [phase_info.get(phase, 0.0) for phase in phases_l123], threshold
             )
 
         def _sum_l123(phase_info: dict) -> float:
@@ -1672,15 +1705,17 @@ class ChargePoint(cp):
                 is_current = mname.lower().startswith("current")
                 if is_current:
                     # Current.* shown per phase -> avg of L1/L2/L3, ignore N
+                    # and near-zero noise on idle phases
                     if not phase_info.keys().isdisjoint(phases_l123):
-                        metric_value = _avg_l123(phase_info)
+                        metric_value = _avg_l123(phase_info, 0.1)
                     elif not phase_info.keys().isdisjoint(line_to_neutral_phases):
                         # Workaround for some chargers that erroneously use line to neutral for current
                         metric_value = average_of_nonzero(
                             [
                                 phase_info.get(phase, 0.0)
                                 for phase in line_to_neutral_phases
-                            ]
+                            ],
+                            0.1,
                         )
 
                 # Special-case: Power.Factor must be averaged, never summed
@@ -1805,6 +1840,54 @@ class ChargePoint(cp):
         """Scope OCPP 1.6 detection to a connector and keep 2.x station-wide."""
         return connector_id if self._ocpp_version == OcppVersion.V16 else 0
 
+    @staticmethod
+    def _best_energy_index(bucket: list[MeasurandValue], *, exclude=None) -> int | None:
+        """Rank eligible import registers by context, then by energy in kWh."""
+        best_eair_idx = None
+        best_pr = -1
+        best_val = None
+        for j, sv in enumerate(bucket):
+            meas = sv.measurand if sv.measurand is not None else DEFAULT_MEASURAND
+            if meas != DEFAULT_MEASURAND:
+                continue
+            ctx = sv.context or ReadingContext.sample_periodic.value
+            # Always ignore Transaction.Begin for EAIR (prevents resets to 0)
+            if ctx == ReadingContext.transaction_begin.value:
+                continue
+            try:
+                kwh = float(
+                    ChargePoint.get_energy_kwh(
+                        MeasurandValue(
+                            meas,
+                            sv.value,
+                            sv.phase,
+                            sv.unit,
+                            ctx,
+                            sv.location,
+                        )
+                    )
+                )
+            except Exception:
+                continue
+            if kwh < 0.0 or kwh != kwh:
+                continue
+            if exclude is not None and exclude(sv, kwh, ctx):
+                continue
+            pr = 0
+            if ctx == ReadingContext.transaction_end.value:
+                pr = 3
+            elif ctx == ReadingContext.sample_periodic.value:
+                pr = 2
+            elif ctx == ReadingContext.sample_clock.value:
+                pr = 1
+            if (pr > best_pr) or (
+                pr == best_pr and (best_val is None or kwh > best_val)
+            ):
+                best_pr = pr
+                best_val = kwh
+                best_eair_idx = j
+        return best_eair_idx
+
     def process_measurands(
         self,
         meter_values: list[list[MeasurandValue]],
@@ -1845,6 +1928,28 @@ class ChargePoint(cp):
                 # Filter before ranking so a valid clock total can still win.
                 return self._eair_phase(
                     sample.phase, eair_phases
+            # Pre-scan: Count how many distinct phases are reported for the main energy register
+            eair_phases = set()
+            for v in bucket:
+                v_measurand = getattr(v, "measurand", None) or DEFAULT_MEASURAND
+                if v_measurand == DEFAULT_MEASURAND and getattr(v, "phase", None):
+                    eair_phases.add(v.phase)
+
+            def exclude(sv, kwh, ctx):
+                # A charger can send a sample that is not attributed to the
+                # running transaction: one tagged with an id that is no longer
+                # the connector's (two StartTransactions seconds apart), or one
+                # with no id at all (#2233). On a charger that reports session
+                # energy in this measurand, it carries session energy. Below
+                # the lifetime total it cannot be the current total on any
+                # charger. Writing it would make the total_increasing sensor
+                # drop and climb back, and statistics count the whole lifetime
+                # total again on the way up. Chargers that report session
+                # energy send the lifetime total clock-aligned, so a
+                # Sample.Clock reading is always a candidate, and a
+                # clock-aligned total beside such a reading is still taken.
+                if self._eair_phase(
+                    sv.phase, eair_phases
                 ) is None and self._unattributed_session_energy(
                     connector_id,
                     kwh,
@@ -1857,6 +1962,20 @@ class ChargePoint(cp):
             best_eair_idx = self._best_energy_index(
                 bucket, exclude=exclude if in_session and not is_transaction else None
             )
+                ):
+                    _LOGGER.debug(
+                        "%s[%s]: Energy.Active.Import.Register sample %s kWh "
+                        "during a transaction it is not attributed to is below "
+                        "the lifetime total. Treating it as session energy and "
+                        "not as the lifetime total.",
+                        self.id,
+                        connector_id,
+                        kwh,
+                    )
+                    return True
+                return False
+
+            best_eair_idx = self._best_energy_index(bucket, exclude=exclude)
 
             unprocessed: list[MeasurandValue] = []
 

@@ -252,11 +252,11 @@ start_transaction:
         text:
     limit_watts:
       name: Power limit
-      description: Maximum power in whole watts. Leave empty when specifying current.
+      description: Maximum power in whole watts, for chargers that report support for watts. Not converted to amps. Leave empty when specifying current.
       example: 6900
     limit_amps:
       name: Current limit
-      description: Maximum current in amps, with up to one decimal place. Leave empty when specifying power.
+      description: Maximum current in amps, with up to one decimal place. Refused for chargers that report watts only. Leave empty when specifying power.
       example: 10
     duration:
       name: Limit duration
