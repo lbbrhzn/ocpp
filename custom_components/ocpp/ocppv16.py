@@ -183,6 +183,7 @@ class ChargePoint(cp):
         )
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
+        self._start_requests: dict[int, tuple[int, tuple]] = {}  # not yet confirmed
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -480,6 +481,7 @@ class ChargePoint(cp):
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
+        self._start_requests.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
             # One for a later transaction is kept: HA can be a session behind,
@@ -1917,6 +1919,9 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
+        if tx_has_id and transaction_id == self._active_tx.get(connector_id):
+            # The charger knows the id, so it will not repeat that start.
+            self._start_requests.pop(connector_id, None)
         tx_end_context = any(
             sampled_value.get(om.context) == ReadingContext.transaction_end.value
             for bucket in meter_value
@@ -2250,8 +2255,21 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
+            # A charger that gets no reply sends the same message again (OCPP 1.6
+            # section 3.7.1). Answer with the id the first attempt was given.
+            request = (id_tag, meter_start, kwargs)
+            active_tx = self._active_tx.get(connector_id)
+            if (
+                kwargs.get("timestamp")
+                and connector_id not in self._tx_indeterminate
+                and self._start_requests.get(connector_id) == (active_tx, request)
+            ):
+                return call_result.StartTransaction(
+                    id_tag_info={om.status: auth_status}, transaction_id=active_tx
+                )
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
+            self._start_requests[connector_id] = (tx_id, request)
             self._ended_tx.pop(connector_id, None)
             self._persisted_meter_start.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
