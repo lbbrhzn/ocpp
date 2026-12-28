@@ -1591,10 +1591,8 @@ class ChargePoint(cp):
             if measurand not in measurand_data:
                 measurand_data[measurand] = {}
 
-            if unit is None and measurand in POWER_MEASURANDS_DEFAULT_W:
-                unit = DEFAULT_POWER_UNIT
-
-            if unit is not None:
+            # An empty unit counts as a missing one
+            if unit:
                 measurand_data[measurand][om.unit] = unit
                 self._metrics[(target_cid, measurand)].unit = unit
                 self._metrics[(target_cid, measurand)].extra_attr[om.unit] = unit
@@ -1691,6 +1689,11 @@ class ChargePoint(cp):
 
             if metric_value is not None:
                 metric_unit = phase_info.get(om.unit)
+                # Power without a unit is in W. Defaulted only here, for an
+                # accepted value, so a skipped N-only or unit-less sample
+                # can't change the unit of the stored value or the bucket
+                if metric_unit is None and metric in POWER_MEASURANDS_DEFAULT_W:
+                    metric_unit = DEFAULT_POWER_UNIT
 
                 if metric_unit == DEFAULT_POWER_UNIT:
                     self._metrics[(target_cid, metric)].value = metric_value / 1000
@@ -1811,7 +1814,7 @@ class ChargePoint(cp):
 
                 # Power without a unit is in W; without this it was kept
                 # as W but published under the kW device-class default
-                if measurand in POWER_MEASURANDS_DEFAULT_W and unit is None:
+                if measurand in POWER_MEASURANDS_DEFAULT_W and not unit:
                     unit = DEFAULT_POWER_UNIT
 
                 # Normalize units
