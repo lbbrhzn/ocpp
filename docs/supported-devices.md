@@ -35,6 +35,7 @@ Find your charger below and select its name for setup instructions and known iss
 | [Garo Entity Pro](https://www.garo.se/en/professional/products/e-mobility/wallbox/entity-pro/wallbox-entity-pro-22-sigi-o) | Phase switching |  | [PR #1050](https://github.com/lbbrhzn/ocpp/pull/1050) ([#1035](https://github.com/lbbrhzn/ocpp/issues/1035#issuecomment-1912829361)) |
 | [go-e Charger PRO](#go-e-charger-pro) | **Should work** | Phase switching failed in the test | — |
 | [Grizzl-E](#united-chargers-inc---grizzl-e) | Depends on firmware | Firmware 03.09.0 ignores current changes | [v0.4.36](https://github.com/lbbrhzn/ocpp/releases/tag/v0.4.36) ([#675](https://github.com/lbbrhzn/ocpp/pull/675)) |
+| [Grizzl-E GRU 48A 2024](#grizzl-e-gru-48a-2024) | Readings, start | Optional automatic start on plug-in | [v0.15.0](https://github.com/lbbrhzn/ocpp/releases/tag/v0.15.0) ([#2358](https://github.com/lbbrhzn/ocpp/issues/2358)) |
 | [Growatt THOR 22AS](#growatt-thor-22as) | Meter readings | No battery state of charge reported | [v0.8.2](https://github.com/lbbrhzn/ocpp/releases/tag/v0.8.2) ([#1514](https://github.com/lbbrhzn/ocpp/issues/1514#issuecomment-2704848580)) |
 | [Hager Witty](#hager-witty) | Readings, start (Witty One) | Results vary by model and firmware | One, [25 Nov 2025](https://github.com/lbbrhzn/ocpp/issues/1811#issuecomment-3575568854) / XVL122C, [v0.10.15](https://github.com/lbbrhzn/ocpp/releases/tag/v0.10.15) ([#1983](https://github.com/lbbrhzn/ocpp/issues/1983#issuecomment-4812390444)) |
 | [Huawei SCharger](#huawei-scharger-fusioncharge) | Start, stop, limits, metering | Check the supply phase setting | [7bd6938](https://github.com/lbbrhzn/ocpp/commit/7bd69389d1d660e1b79811a4aceed56698012900) ([PR #2272](https://github.com/lbbrhzn/ocpp/pull/2272)) |
@@ -490,6 +491,29 @@ Supported OCPP requests for the 3.x.x firmware are documented in a PDF on their 
 Other Grizzl-E chargers on the 5.x.x firmware have some defects in OCPP implementation, which can be worked around. See [User Guide](https://github.com/lbbrhzn/ocpp/blob/main/docs/user-guide.md) section in Documentation for details.)
 
 Grizzl-E has now locked OCPP support behind a $200 paywall https://grizzl-e.com/ocpp-access/ (support may [unlock](https://community.home-assistant.io/t/grizzl-e-charger-and-has-ocpp-integration/804698/23) access for devices purchased before Sept 2025).
+
+### Grizzl-E GRU 48A 2024
+
+An owner [reported](https://github.com/lbbrhzn/ocpp/issues/2358) the following behaviour with firmware `ULGRW000A-03.07.0` and OCPP 1.6.
+
+**Meter readings**
+
+The charger does not recognise `MeterValuesSampledData` or `ClockAlignedDataInterval`. Despite the startup warning, the integration automatically detects current, voltage, power and energy during charging.
+
+**Automatic start on plug-in**
+
+By default, the charger stays in `Preparing` until it receives a `RemoteStartTransaction`.
+
+To start charging automatically when the vehicle is plugged in, run the following action once in **Developer Tools → Actions**.
+
+```yaml
+action: ocpp.configure
+data:
+  ocpp_key: StartChargingAfterConnect
+  value: "true"
+```
+
+The setting survives charger restarts. If you have multiple chargers, specify `devid` under `data`.
 
 ## [V2C Trydan](https://v2charge.com/trydan)
 
