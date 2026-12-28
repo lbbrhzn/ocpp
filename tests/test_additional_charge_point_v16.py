@@ -478,8 +478,8 @@ async def test_get_configuration_match_key_is_opt_in(
 ):
     """Test only a caller asking for it gets the row for the requested key.
 
-    Other callers, such as manual measurands and smart charging, read the
-    first row as before, and a row without a value still raises.
+    Other callers, such as manual measurands, read the first row as before,
+    and a row without a value still raises.
     """
     cs = setup_config_entry
     async with websockets.connect(

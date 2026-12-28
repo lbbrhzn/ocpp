@@ -212,6 +212,7 @@ class ChargePoint(cp):
         self._boot_requests: list[_BootRequest] = []
         # One at a time, so that a report before the answer has a single owner
         self._boot_request_lock = asyncio.Lock()
+        self._start_requests: dict[int, tuple[int, tuple]] = {}  # not yet confirmed
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -511,6 +512,7 @@ class ChargePoint(cp):
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._periodic_registers.pop(connector_id, None)
+        self._start_requests.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
             # One for a later transaction is kept: HA can be a session behind,
@@ -1086,7 +1088,7 @@ class ChargePoint(cp):
         A failed read raises, naming the key.
         """
         try:
-            value = await self.get_configuration(key)
+            value = await self.get_configuration(key, match_key=True)
         except Exception as ex:
             raise HomeAssistantError(f"Could not read {key} ({ex!r})") from ex
         return value if isinstance(value, str) and value else None
@@ -1603,8 +1605,16 @@ class ChargePoint(cp):
             unit, value, _ = await self._resolve_charge_rate(
                 limit_amps, limit_watts, connector_id
             )
-            if not math.isfinite(value) or value <= 0:
-                raise HomeAssistantError("Invalid charging limit after unit conversion")
+            if limit_watts is not None and unit != ChargingRateUnitType.watts.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in watts; "
+                    "use limit_amps instead"
+                )
+            if limit_amps is not None and unit != ChargingRateUnitType.amps.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in amps; "
+                    "use limit_watts instead"
+                )
             schedule = {
                 om.charging_rate_unit: unit,
                 om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],
@@ -1762,6 +1772,31 @@ class ChargePoint(cp):
                 tx_id = legacy
             else:
                 tx_id = candidates[0] if candidates else 0
+
+        status = self._metrics[(1, cstat.status_connector)].value
+        if (
+            tx_id == 0
+            and connector_id in (None, 0, 1)
+            and int(self.num_connectors or 1) == 1
+            and status in _TX_RUNNING_STATUSES
+            # Nothing seen since a restart; 0 would mean the session ended.
+            and self._metrics[(1, csess.transaction_id)].value is None
+        ):
+            # Until the first MeterValues only Home Assistant knows the id.
+            try:
+                tx_id = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
+            except ValueError:
+                tx_id = 0
+            if tx_id > 0 and tx_id == self._ended_tx.get(1):
+                return True
+            if tx_id <= 0 or tx_id in unsafe:
+                await self.notify_ha(
+                    "Warning: Stop transaction not sent: transaction id unknown"
+                )
+                return False
+            self._metrics[(1, csess.transaction_id)].value = tx_id
+            self._active_tx[1] = tx_id
+            self._note_transaction_id(tx_id)
 
         # Nothing to stop - succeed as no-op
         if tx_id == 0:
@@ -2117,6 +2152,9 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
+        if tx_has_id and transaction_id == self._active_tx.get(connector_id):
+            # The charger knows the id, so it will not repeat that start.
+            self._start_requests.pop(connector_id, None)
         tx_end_context = any(
             sampled_value.get(om.context) == ReadingContext.transaction_end.value
             for bucket in meter_value
@@ -2481,8 +2519,21 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
+            # A charger that gets no reply sends the same message again (OCPP 1.6
+            # section 3.7.1). Answer with the id the first attempt was given.
+            request = (id_tag, meter_start, kwargs)
+            active_tx = self._active_tx.get(connector_id)
+            if (
+                kwargs.get("timestamp")
+                and connector_id not in self._tx_indeterminate
+                and self._start_requests.get(connector_id) == (active_tx, request)
+            ):
+                return call_result.StartTransaction(
+                    id_tag_info={om.status: auth_status}, transaction_id=active_tx
+                )
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
+            self._start_requests[connector_id] = (tx_id, request)
             self._ended_tx.pop(connector_id, None)
             self._persisted_meter_start.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
@@ -2565,6 +2616,9 @@ class ChargePoint(cp):
                     live,
                 )
             else:
+                if int(self.num_connectors or 1) == 1:
+                    # Home Assistant may still hold this id after a restart.
+                    self._ended_tx[1] = int(transaction_id or 0)
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s with no "
                     "transaction recorded on any connector; nothing to end",

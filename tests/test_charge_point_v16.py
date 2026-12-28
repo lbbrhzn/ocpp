@@ -2547,7 +2547,7 @@ async def test_set_charge_rate_units_none_fallback_to_amps_and_accept_first(
             srv_cp: ServerCP = cs.charge_points[cp_id]
 
             # Force the unit fallback; the stack level has no fallback.
-            async def fake_get_conf(key):
+            async def fake_get_conf(key, match_key=False):
                 return "3" if key == "ChargeProfileMaxStackLevel" else None
 
             monkeypatch.setattr(
@@ -4610,7 +4610,7 @@ async def test_set_charge_rate_with_active_transaction(
             await client.send_start_transaction(0)
 
             # Mock get_configuration so set_charge_rate doesn't hit srv.call for these
-            async def fake_get_configuration(key: str = "") -> str:
+            async def fake_get_configuration(key: str = "", match_key=False) -> str:
                 # units: pretend charger supports Amps
                 if key == ckey.charging_schedule_allowed_charging_rate_unit:
                     return "A"  # same as om.current.value
@@ -4680,7 +4680,7 @@ async def test_set_charge_rate_exception_paths(
             # Ensure smart charging available
             srv._attr_supported_features = {prof.SMART}
 
-            async def fake_get_configuration(key: str = "") -> str:
+            async def fake_get_configuration(key: str = "", match_key=False) -> str:
                 if key == ckey.charging_schedule_allowed_charging_rate_unit:
                     return "A"
                 if key == ckey.charge_profile_max_stack_level:
