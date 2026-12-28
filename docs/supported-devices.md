@@ -386,6 +386,13 @@ for the dated sensor observations and their limitations.
 ## [Simpson & Partners](https://simpson-partners.com/home-ev-charger/)
 All basic functions work properly
 
+## Sungrow AC22E-01 (tested: firmware LE-01.1E1.001.101.50)
+Works over OCPP 1.6J on plain `ws://`, with some firmware quirks:
+
+- Enable **Skip OCPP schema validation** in the OCPP charge point settings. Values the charger leaves blank, such as `SoC`, appear as `0` in Home Assistant.
+- With `FreeVendModeEn` set to `true` the charger starts charging as soon as a car is plugged in. Set it to `false` with `ocpp.configure` to control charging from Home Assistant.
+- A current limit set in the vendor app is stored as a charging profile and caps any limit set from Home Assistant. Remove it with `ocpp.clear_profile`.
+
 ## [SyncEV Compact EVCP](https://sync.energy/support/instruction-manuals)
 These are a discontinued (but cheap) 7kw 1PH smart charger, with an OCPP implementation that's seemingly quite close to standard, and tolerent.
 Mine works well with the plugin, OCPP setup is done through the local AP-Wifi. The admin panel password is admin.
