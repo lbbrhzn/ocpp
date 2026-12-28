@@ -1,6 +1,8 @@
 Supported devices
 =================
 
+The integration supports **OCPP 1.6J**, **OCPP 2.0.1** and **OCPP 2.1** (experimental). Chargers that comply with OCPP 1.6J should work even if they are not listed below. Available features vary by model and firmware.
+
 Find your charger below and select its name for setup instructions and known issues. Where only the model is listed, the link goes to the manufacturer.
 
 **Reported to work** summarizes user reports for the models and firmware described on this page. A dash means no specific functions were reported. Other functions may also work.
