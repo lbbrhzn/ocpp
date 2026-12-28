@@ -62,6 +62,7 @@ from .const import (
     CONF_AUTH_STATUS,
     CONF_DEFAULT_AUTH_STATUS,
     CONF_ID_TAG,
+    CONF_REMOTE_ID_TAG,
     CONF_MONITORED_VARIABLES,
     CONF_MONITORED_VARIABLES_AUTOCONFIG,
     CONF_NUM_CONNECTORS,
@@ -354,13 +355,7 @@ class ChargePoint(cp):
         self._metrics[(0, cstat.reconnects)].value = 0
 
         self._attr_supported_features = prof.NONE
-        alphabet = string.ascii_uppercase + string.digits
-        # Stay short of the 20 character IdToken limit, for non-compliant
-        # chargers that read past their own tag buffer when it is filled
-        # exactly: they echo a longer tag back in StopTransaction than the spec
-        # allows, which the payload validator rejects, so the stop never
-        # completes and charging continues.
-        self._remote_id_tag = "".join(secrets.choice(alphabet) for i in range(16))
+        self._remote_id_tag = self.get_remote_id_tag()
         self.num_connectors: int = DEFAULT_NUM_CONNECTORS
         # Measurands seen in meter values, so each is checked once per load
         self._received_measurands: set[str] = set()
@@ -378,6 +373,32 @@ class ChargePoint(cp):
         self._metrics[(conn_id, csess.session_time)].unit = TIME_MINUTES
         self._metrics[(conn_id, csess.session_energy)].unit = HA_ENERGY_UNIT
         self._metrics[(conn_id, csess.meter_start)].unit = HA_ENERGY_UNIT
+
+    def get_remote_id_tag(self) -> str:
+        """Get the remote id tag from configuration.yaml, or generate a random 16 char one."""
+        config = self.hass.data.get(DOMAIN, {}).get(CONFIG, {})
+        alphabet = string.ascii_uppercase + string.digits
+        # Stay short of the 20 character IdToken limit, for non-compliant
+        # chargers that read past their own tag buffer when it is filled
+        # exactly: they echo a longer tag back in StopTransaction than the spec
+        # allows, which the payload validator rejects, so the stop never
+        # completes and charging continues.
+        fallback = "".join(secrets.choice(alphabet) for _ in range(16))
+        remote_id_tag = config.get(CONF_REMOTE_ID_TAG)
+
+        if isinstance(remote_id_tag, str):
+            remote_id_tag = remote_id_tag.strip()
+            if 0 < len(remote_id_tag) <= 20:
+                return remote_id_tag
+
+        if remote_id_tag is not None:
+            _LOGGER.warning(
+                "Invalid %s configured for charge point %s; using generated fallback tag",
+                CONF_REMOTE_ID_TAG,
+                self.id,
+            )
+
+        return fallback
 
     async def get_number_of_connectors(self) -> int:
         """Return number of connectors on this charger."""
@@ -1433,10 +1454,7 @@ class ChargePoint(cp):
 
     def _lookup_authorization_status(self, id_tag):
         """Look up the authorization status for an id_tag."""
-        # authorize if its the tag of this charger used for remote start_transaction
-        if id_tag == self._remote_id_tag:
-            return AuthorizationStatus.accepted.value
-        config = self.hass.data[DOMAIN].get(CONFIG, {})
+        config = self.hass.data.get(DOMAIN, {}).get(CONFIG, {})
         # get the default authorization status. Use accept if not configured
         default_auth_status = config.get(
             CONF_DEFAULT_AUTH_STATUS, AuthorizationStatus.accepted.value
@@ -1458,6 +1476,12 @@ class ChargePoint(cp):
                 break
 
         if auth_status is None:
+            # The tag of this charger used for remote start_transaction is
+            # accepted unless the authorization list says otherwise, so a
+            # configured remote_id_tag that is also a real card keeps its
+            # list entry (for example Blocked).
+            if id_tag == self._remote_id_tag:
+                return AuthorizationStatus.accepted.value
             auth_status = default_auth_status
             _LOGGER.debug("Card absent from authorization list, using default")
         return auth_status
