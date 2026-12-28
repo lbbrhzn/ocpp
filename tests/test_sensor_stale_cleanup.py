@@ -18,7 +18,7 @@ the cleanup targets.
 """
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 import websockets.asyncio.server
@@ -36,12 +36,9 @@ from .lifecycle_asserts import assert_no_swallowed_lifecycle_errors
 def bypass_websockets_fixture():
     """Stub only the websocket server; the real state machine stays."""
     future = asyncio.Future()
-    future.set_result(websockets.asyncio.server.Server)
-    with (
-        patch("websockets.asyncio.server.serve", return_value=future),
-        patch("websockets.asyncio.server.Server.close"),
-        patch("websockets.asyncio.server.Server.wait_closed"),
-    ):
+    # An instance, as Home Assistant closes the server when it stops.
+    future.set_result(create_autospec(websockets.asyncio.server.Server, instance=True))
+    with patch("websockets.asyncio.server.serve", return_value=future):
         yield
 
 
