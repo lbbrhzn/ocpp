@@ -284,7 +284,7 @@ async def test_new_master_ignores_old_restore_data(
     cp = _attach_protocol(hass, flat_entry, central)
     cp.call = AsyncMock(return_value=SimpleNamespace(status="Accepted"))
     cp.get_configuration = AsyncMock(
-        side_effect=lambda key: (
+        side_effect=lambda key, match_key=False: (
             "Current"
             if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit
             else "3"
@@ -304,7 +304,7 @@ async def slider16(hass, flat_entry, setup_flat):
     cp = _attach_protocol(hass, flat_entry, central)
     cp._active_tx = {1: 111, 2: 222}
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         return (
             "Current"
             if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit
@@ -613,7 +613,7 @@ async def test_session_entity_follows_the_displayed_transaction(
 
     sent = []
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ConfigurationKey.charge_profile_max_stack_level:
@@ -683,7 +683,7 @@ async def test_session_entity_reports_charger_errors_and_reverts(
     cp = _attach_protocol(hass, flat_entry, central)
     _charging(cp, 1, 55)
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         return "Current" if "Unit" in str(key) else "3"
 
     async def accept(_request):
@@ -875,7 +875,7 @@ async def test_default_profile_session_entity_needs_no_transaction(
 
     sent = []
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ConfigurationKey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ConfigurationKey.charge_profile_max_stack_level:

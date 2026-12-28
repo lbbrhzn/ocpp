@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -168,6 +168,19 @@ class _Register:
     transaction_id: int
     stamp: tuple[datetime, str]
     kwh: Decimal
+    # The total was read after stamp, but at a time that cannot be compared
+    ahead: bool = False
+
+
+@dataclass(eq=False)
+class _BootRequest:
+    """A boot notification that was asked for on the current connection."""
+
+    # Set when the charger accepts: the time until which a report is expected
+    deadline: float | None = None
+    reported: bool = False
+    # The register order when an unanswered request's report arrived
+    registers: dict[int, dict[str, _Register]] = field(default_factory=dict)
 
 
 class ChargePoint(cp):
@@ -196,6 +209,10 @@ class ChargePoint(cp):
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
         self._periodic_registers: dict[int, dict[str, _Register]] = {}
+        self._boot_requests: list[_BootRequest] = []
+        # One at a time, so that a report before the answer has a single owner
+        self._boot_request_lock = asyncio.Lock()
+        self._start_requests: dict[int, tuple[int, tuple]] = {}  # not yet confirmed
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -481,6 +498,30 @@ class ChargePoint(cp):
             return live[0]
         return None
 
+    def _persisted_stop_connector(self, transaction_id: int) -> int | None:
+        """Return connector 1 when a queued stop closes its sole stored session."""
+        tx = int(transaction_id or 0)
+        if (
+            tx <= 0
+            or self.settings.num_connectors != 1
+            or self.num_connectors != 1
+            or self._live_connectors()
+        ):
+            return None
+        if list(self._persisted_tx) != [1] or self._persisted_tx[1][0] != tx:
+            return None
+        for key in ((1, csess.transaction_id), (1, csess.meter_start)):
+            metric = self._metrics.get(key)
+            if metric is not None and metric.value is not None:
+                return None
+        try:
+            ha_tx = int(self.get_ha_metric(csess.transaction_id, 1))
+        except (TypeError, ValueError):
+            ha_tx = 0
+        if ha_tx > tx:
+            return None
+        return 1
+
     def _clear_transaction_state(
         self, connector_id: int, transaction_id: int, stop_reason=None
     ) -> None:
@@ -495,6 +536,7 @@ class ChargePoint(cp):
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._periodic_registers.pop(connector_id, None)
+        self._start_requests.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
             # One for a later transaction is kept: HA can be a session behind,
@@ -921,14 +963,74 @@ class ChargePoint(cp):
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
+        request = _BootRequest()
+        connection = self._connection
+        self._expected_boot()
+
+        def mark_sent():
+            # A boot before this point cannot answer the request.
+            if self._connection is not connection:
+                raise HomeAssistantError(
+                    "Charger connection changed during boot request"
+                )
+            self._boot_requests.append(request)
+
+        async with self._boot_request_lock:
+            task = asyncio.current_task()
+            self._send_checks[task] = mark_sent
+            accepted = False
+            try:
+                resp = await self.call(req)
+                if self._connection is not connection:
+                    return False
+                status = getattr(resp, "status", None)
+                accepted = status == TriggerMessageStatus.accepted
+                if not accepted:
+                    _LOGGER.warning("Failed with response: %s", status)
+                return accepted
+            finally:
+                del self._send_checks[task]
+                if self._connection is connection:
+                    self._settle_boot_request(request, accepted)
+
+    def _settle_boot_request(self, request: _BootRequest, accepted: bool) -> None:
+        """Apply the charger's answer, also to a report that came before it."""
+        if request in self._boot_requests:
+            self._boot_requests.remove(request)
+        if accepted and not request.reported:
+            self._boot_requests.append(request)
+            request.deadline = self.hass.loop.time() + self._response_timeout
             self.triggered_boot_notification = True
-            return True
-        else:
+        elif accepted:
+            # Not a reboot. Go on from the old order where nothing was read since.
+            for connector_id, registers in request.registers.items():
+                since = self._periodic_registers.get(connector_id, {})
+                self._periodic_registers[connector_id] = registers | since
+            self._complete_setup()
+        elif request.reported:
+            self._report_reboot()
+
+    def _expected_boot(self) -> _BootRequest | None:
+        """Return the oldest request that a boot notification can answer."""
+        now = self.hass.loop.time()
+        self._boot_requests = [
+            request
+            for request in self._boot_requests
+            if request.deadline is None or now <= request.deadline
+        ]
+        waiting = [request for request in self._boot_requests if not request.reported]
+        if not any(request.deadline is not None for request in waiting):
             self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+        return waiting[0] if waiting else None
+
+    def _reset_protocol_generation_state(self) -> None:
+        """Forget boot requests that were sent on the previous connection."""
+        rebooted = [request for request in self._boot_requests if request.reported]
+        self._boot_requests.clear()
+        self.triggered_boot_notification = False
+        if rebooted:
+            # The answer that would have explained the report is lost.
+            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -973,6 +1075,9 @@ class ChargePoint(cp):
             _LOGGER.warning("Unsupported TriggerMessage: %s", requested_message)
             return False
 
+        if trig == MessageTrigger.boot_notification:
+            return await self.trigger_boot_notification()
+
         req = call.TriggerMessage(requested_message=trig)
         resp = await self.call(req)
         _LOGGER.debug("TriggerMessage %s to %s answered: %s", trig, self.id, resp)
@@ -1007,7 +1112,7 @@ class ChargePoint(cp):
         A failed read raises, naming the key.
         """
         try:
-            value = await self.get_configuration(key)
+            value = await self.get_configuration(key, match_key=True)
         except Exception as ex:
             raise HomeAssistantError(f"Could not read {key} ({ex!r})") from ex
         return value if isinstance(value, str) and value else None
@@ -1524,8 +1629,16 @@ class ChargePoint(cp):
             unit, value, _ = await self._resolve_charge_rate(
                 limit_amps, limit_watts, connector_id
             )
-            if not math.isfinite(value) or value <= 0:
-                raise HomeAssistantError("Invalid charging limit after unit conversion")
+            if limit_watts is not None and unit != ChargingRateUnitType.watts.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in watts; "
+                    "use limit_amps instead"
+                )
+            if limit_amps is not None and unit != ChargingRateUnitType.amps.value:
+                raise HomeAssistantError(
+                    "This charger does not report support for limits in amps; "
+                    "use limit_watts instead"
+                )
             schedule = {
                 om.charging_rate_unit: unit,
                 om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],
@@ -1683,6 +1796,31 @@ class ChargePoint(cp):
                 tx_id = legacy
             else:
                 tx_id = candidates[0] if candidates else 0
+
+        status = self._metrics[(1, cstat.status_connector)].value
+        if (
+            tx_id == 0
+            and connector_id in (None, 0, 1)
+            and int(self.num_connectors or 1) == 1
+            and status in _TX_RUNNING_STATUSES
+            # Nothing seen since a restart; 0 would mean the session ended.
+            and self._metrics[(1, csess.transaction_id)].value is None
+        ):
+            # Until the first MeterValues only Home Assistant knows the id.
+            try:
+                tx_id = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
+            except ValueError:
+                tx_id = 0
+            if tx_id > 0 and tx_id == self._ended_tx.get(1):
+                return True
+            if tx_id <= 0 or tx_id in unsafe:
+                await self.notify_ha(
+                    "Warning: Stop transaction not sent: transaction id unknown"
+                )
+                return False
+            self._metrics[(1, csess.transaction_id)].value = tx_id
+            self._active_tx[1] = tx_id
+            self._note_transaction_id(tx_id)
 
         # Nothing to stop - succeed as no-op
         if tx_id == 0:
@@ -2011,6 +2149,26 @@ class ChargePoint(cp):
                 # Accept the advance without reopening the replay window.
                 stamp = previous.stamp
         registers[location] = _Register(transaction_id, stamp, kwh)
+        if sample.unit not in (None, "Wh", "kWh"):
+            return
+        previous = registers.get(location)
+        if previous is None or previous.transaction_id != transaction_id:
+            if stamp is not None:
+                registers[location] = _Register(transaction_id, stamp, kwh)
+        elif stamp is not None and stamp > previous.stamp:
+            # After a clock change, a queued total can have a later timestamp.
+            if previous.ahead and kwh < previous.kwh:
+                ignore(f"below {previous.kwh} kWh, which has no comparable time")
+            else:
+                registers[location] = _Register(transaction_id, stamp, kwh)
+        elif kwh > previous.kwh:
+            # Accept the advance without reopening the replay window.
+            ahead = previous.ahead or stamp != previous.stamp
+            registers[location] = replace(previous, kwh=kwh, ahead=ahead)
+        elif previous.ahead or (stamp is not None and stamp < previous.stamp):
+            ignore(f"not above {previous.kwh} kWh and not known to be newer")
+        elif stamp is not None:
+            registers[location] = replace(previous, kwh=kwh)
 
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
@@ -2029,6 +2187,9 @@ class ChargePoint(cp):
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
         tx_has_id: bool = transaction_id not in (None, 0)
+        if tx_has_id and transaction_id == self._active_tx.get(connector_id):
+            # The charger knows the id, so it will not repeat that start.
+            self._start_requests.pop(connector_id, None)
         tx_end_context = any(
             sampled_value.get(om.context) == ReadingContext.transaction_end.value
             for bucket in meter_value
@@ -2292,7 +2453,23 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
         self._periodic_registers.clear()
+        request = self._expected_boot()
+        if request is not None:
+            self.triggered_boot_notification = True
+        if request is not None and request.deadline is not None:
+            self._boot_requests.remove(request)
+        elif request is not None:
+            # It was a reboot unless the charger accepts the request.
+            request.reported = True
+            request.registers, self._periodic_registers = self._periodic_registers, {}
+        else:
+            self._periodic_registers.clear()
+            for pending in self._boot_requests:
+                pending.registers = {}
         self._register_boot_notification()
+        if request is not None and request.deadline is not None:
+            self._complete_setup()
+        self._expected_boot()
         return resp
 
     @on(Action.status_notification)
@@ -2378,8 +2555,21 @@ class ChargePoint(cp):
         self._ensure_tx_store_loaded()
         auth_status = self.get_authorization_status(id_tag, connector_id)
         if auth_status == AuthorizationStatus.accepted.value:
+            # A charger that gets no reply sends the same message again (OCPP 1.6
+            # section 3.7.1). Answer with the id the first attempt was given.
+            request = (id_tag, meter_start, kwargs)
+            active_tx = self._active_tx.get(connector_id)
+            if (
+                kwargs.get("timestamp")
+                and connector_id not in self._tx_indeterminate
+                and self._start_requests.get(connector_id) == (active_tx, request)
+            ):
+                return call_result.StartTransaction(
+                    id_tag_info={om.status: auth_status}, transaction_id=active_tx
+                )
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
+            self._start_requests[connector_id] = (tx_id, request)
             self._ended_tx.pop(connector_id, None)
             self._persisted_meter_start.pop(connector_id, None)
             if connector_id in self._tx_indeterminate:
@@ -2435,6 +2625,9 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         conn = self._resolve_stop_connector(transaction_id)
+        from_store = conn is None
+        if from_store:
+            conn = self._persisted_stop_connector(transaction_id)
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
@@ -2462,6 +2655,9 @@ class ChargePoint(cp):
                     live,
                 )
             else:
+                if int(self.num_connectors or 1) == 1:
+                    # Home Assistant may still hold this id after a restart.
+                    self._ended_tx[1] = int(transaction_id or 0)
                 _LOGGER.warning(
                     "%s: StopTransaction for unknown transaction id=%s with no "
                     "transaction recorded on any connector; nothing to end",
@@ -2482,7 +2678,10 @@ class ChargePoint(cp):
             conn, transaction_id, kwargs.get(om.reason.name, None)
         )
         self.active_transaction_id = 0
-        self._apply_stop_energy(conn, meter_stop)
+        # A saved meter start of 0 marks a charger that reports session energy
+        # itself, while meterStop can still be its lifetime total.
+        if not (from_store and self._metrics[(conn, csess.meter_start)].value == 0):
+            self._apply_stop_energy(conn, meter_stop)
 
         self._zero_flow_measurands(conn)
         self._schedule_tx_store_save()
