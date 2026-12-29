@@ -766,6 +766,24 @@ async def test_invalid_session_limit(hass, station, data):
     assert not frames
 
 
+async def test_session_limit_requires_smart_charging(hass, station):
+    """Reject the action before sending a profile to a non-smart charger."""
+    cp, frames = _session(station)
+    cp._attr_supported_features = Profiles.NONE
+    with pytest.raises(HomeAssistantError, match="Smart charging is not supported"):
+        await _limit(hass, limit_watts=6900)
+    assert not frames
+
+
+@pytest.mark.parametrize("data", [{}, {"limit_amps": 10, "limit_watts": 6900}])
+async def test_direct_session_limit_requires_one_unit(station, data):
+    """Protect callers that bypass the Home Assistant service schema."""
+    cp, frames = _session(station)
+    with pytest.raises(HomeAssistantError, match="Provide exactly one"):
+        await cp.set_session_limit(2, **data)
+    assert not frames
+
+
 async def test_queued_watts_cannot_follow_a_new_transaction(hass, station):
     """Recheck the transaction after waiting for the OCPP send lock."""
     cp, frames = _session(station)
