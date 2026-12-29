@@ -502,7 +502,7 @@ The charger does not recognise `MeterValuesSampledData` or `ClockAlignedDataInte
 
 **Automatic start on plug-in**
 
-By default, the charger stays in `Preparing` until it receives a `RemoteStartTransaction`.
+`StartChargingAfterConnect` defaults to `"false"`. With this setting, the charger stays in `Preparing` until it receives a `RemoteStartTransaction`.
 
 To start charging automatically when the vehicle is plugged in, run the following action once in **Developer Tools → Actions**.
 
