@@ -736,6 +736,21 @@ async def test_session_limit(hass, station, version, units, field, value, unit):
     assert schedule["chargingSchedulePeriod"] == [{"startPeriod": 0, "limit": value}]
 
 
+async def test_session_limit_without_reported_units_v201(hass, station):
+    """Accept only amps when the OCPP 2.0.1 inventory reports no rate units."""
+    _, frames = _session(station, V201, units="")
+    with pytest.raises(HomeAssistantError, match="use limit_amps"):
+        await _limit(hass, limit_watts=6900)
+    assert not frames
+
+    await _limit(hass, limit_amps=10.5)
+    ((action, payload),) = frames
+    assert action == "SetChargingProfile"
+    (schedule,) = payload["chargingProfile"]["chargingSchedule"]
+    assert schedule["chargingRateUnit"] == "A"
+    assert schedule["chargingSchedulePeriod"] == [{"startPeriod": 0, "limit": 10.5}]
+
+
 @pytest.mark.parametrize("version", [V16, V201])
 @pytest.mark.parametrize(
     "units, data", [("A", {"limit_watts": 6900}), ("W", {"limit_amps": 10})]
