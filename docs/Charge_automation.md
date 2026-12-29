@@ -125,7 +125,9 @@ data:
   limit_watts: 6900
 ```
 
-The action rejects a limit that would require conversion. If the charger reports no units, only amps are accepted. The action replaces the same transaction profile as the Session Current Limit slider without updating its display. Use one control per session.
+The action rejects a limit that would require conversion. If the charger reports no usable units, only amps are accepted.
+
+The action always writes a `TxProfile` for the active transaction. In transaction mode, it can replace the Session Current Limit slider's profile without updating the displayed value. Use one control per session in this mode. If the slider uses a `TxDefaultProfile`, that default remains in place for future sessions.
 
 ### Charging profile stack level
 
