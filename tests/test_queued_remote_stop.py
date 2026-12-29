@@ -65,7 +65,7 @@ async def test_stale_finishing(charger, boundary):
     cp, frames = charger
     cp.on_status_notification(1, "NoError", "Finishing")
     if boundary == "boot":
-        cp.triggered_boot_notification = True
+        cp.post_connect_success = True  # Setup is complete before the unsolicited boot.
         cp.on_boot_notification()
     else:
 
