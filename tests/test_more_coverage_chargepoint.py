@@ -455,6 +455,7 @@ async def test_process_measurands_defaults_and_session_energy_v2x(hass, monkeypa
     # Minimal CP instance not bound to a real socket.
     version = SimpleNamespace(value="2.0.1")
     fake_hass = SimpleNamespace(
+        data={},
         async_create_task=lambda c: asyncio.create_task(c),
         helpers=SimpleNamespace(
             entity_component=SimpleNamespace(async_update_entity=lambda eid: None)
@@ -523,6 +524,7 @@ async def test_session_and_lifetime_eair_distinction(hass):
     # Minimal CP instance not bound to a real socket.
     version = SimpleNamespace(value="1.6")
     fake_hass = SimpleNamespace(
+        data={},
         async_create_task=lambda c: asyncio.create_task(c),
         helpers=SimpleNamespace(
             entity_component=SimpleNamespace(async_update_entity=lambda eid: None)
@@ -694,6 +696,45 @@ async def test_process_phases_neutral_shield():
 
     # Shield should protect the 241.5 value!
     assert cp._metrics[(1, Measurand.voltage.value)].value == 241.5
+
+
+@pytest.mark.parametrize(
+    "phases",
+    [
+        (Phase.l1.value, Phase.l2.value, Phase.l3.value),
+        (Phase.l1_n.value, Phase.l2_n.value, Phase.l3_n.value),
+    ],
+)
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((12.948, 12.434, -0.001), 12.691),  # two phases, recorded values
+        ((12.948, 12.434, 0.001), 12.691),
+        ((16.0, 0.011, 0.010), 16.0),  # one phase
+        ((16.0, 15.0, 14.0), 15.0),  # three phases
+        ((0.001, -0.001, 0.001), 0.0),  # only noise
+    ],
+)
+def test_process_phases_ignores_idle_phase_current(phases, values, expected):
+    """Near-zero noise on an idle phase must not lower the average current."""
+    cp = MagicMock(spec=BaseCP)
+    metric = SimpleNamespace(value=None, unit=None, extra_attr={})
+    key = Measurand.current_import.value
+    cp._metrics = {(1, key): metric}
+
+    BaseCP.process_phases(
+        cp,
+        [
+            MeasurandValue(key, value, phase, "A", None, None)
+            for phase, value in zip(phases, values, strict=True)
+        ],
+        connector_id=1,
+    )
+
+    assert metric.value == pytest.approx(expected)
+    # The raw readings stay available as attributes
+    for phase, value in zip(phases, values, strict=True):
+        assert metric.extra_attr[phase] == value
 
 
 @pytest.mark.timeout(5)

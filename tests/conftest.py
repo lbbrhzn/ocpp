@@ -3,7 +3,7 @@
 import asyncio
 import copy
 from collections.abc import AsyncGenerator
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 import pytest
 import websockets
@@ -69,17 +69,15 @@ def skip_notifications_fixture():
 def bypass_get_data_fixture():
     """Skip calls to get data from API."""
     future = asyncio.Future()
-    future.set_result(websockets.asyncio.server.Server)
+    # An instance, not the class: Home Assistant also closes the server when it
+    # stops, which for a test that leaves its entry loaded is after this fixture.
+    future.set_result(create_autospec(websockets.asyncio.server.Server, instance=True))
     # No StateMachine.get patch here: it used to return a synthetic State
     # for EVERY hass.states.get in the process, which poisoned core's
     # duplicate-entity checks on reload and shadowed the real state the
     # migration test seeds - hiding a genuine migration bug behind it.
     # The migration test provides its own state; nothing else needs one.
-    with (
-        patch("websockets.asyncio.server.serve", return_value=future),
-        patch("websockets.asyncio.server.Server.close"),
-        patch("websockets.asyncio.server.Server.wait_closed"),
-    ):
+    with patch("websockets.asyncio.server.serve", return_value=future):
         yield
 
 

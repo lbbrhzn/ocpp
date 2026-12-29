@@ -92,7 +92,7 @@ data:
 
 * On OCPP 1.6, a remote start waiting to be sent fails if the charger reconnects, announces a new boot or becomes unavailable. Check the current charger state before requesting another start. This also applies to the Charge Control switch.
 * Identify the charger with `devid`. The connector defaults to 1. Without either limit the action sends a plain remote start.
-* Supply at most one positive limit, in whole watts or amps with up to one decimal place. The integration uses the same [unit conversion](#what-ocppset_charge_rate-does-with-limit_amps) as managed limits.
+* Supply at most one positive limit, in whole watts or amps with up to one decimal place. The action does not convert between them: the start fails if the charger does not report support for the unit. A charger that reports no unit takes amps.
 * A limit requires Smart Charging. Its optional `duration` is a positive whole number of seconds from transaction start. **Charging can continue at a higher rate after expiry.** Keep an independent station ceiling where needed.
 * The action sends a relative `TxProfile` at stack level 0 with id `4000+n` for connector `n`. The charger associates it with the new transaction. The [Session Current Limit](#session-current-limit) slider does not display the initial limit. A later slider adjustment uses its own profile id and takes priority at a higher stack level, or replaces the profile at the same level.
 
