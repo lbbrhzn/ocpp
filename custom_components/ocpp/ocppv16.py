@@ -1748,6 +1748,8 @@ class ChargePoint(cp):
                     "Remote stop not sent: connection or transaction changed"
                 )
             if self._finishing_tx.get(owner) == tx_id:
+                if connection.state is not State.OPEN:
+                    raise HomeAssistantError("Remote stop not sent: connection closed")
                 _LOGGER.debug(
                     "%s: skipping remote stop on connector %s (Finishing)",
                     self.id,

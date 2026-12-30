@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from websockets.protocol import State
 
 from custom_components.ocpp.const import DOMAIN
 from custom_components.ocpp.enums import HAChargerSession as Session, HAChargerStatuses
@@ -104,11 +105,17 @@ async def test_finishing_tracks_legacy_transaction(charger):
     assert frames == [("RemoteStopTransaction", {"transactionId": 43})]
 
 
-async def test_offline_finishing(charger):
+@pytest.mark.parametrize("state", [State.OPEN, State.CLOSING, State.CLOSED])
+async def test_offline_finishing(charger, state):
     """A finishing status must not hide a disconnected charger."""
     cp, frames = charger
     cp.on_status_notification(1, "NoError", "Finishing")
-    cp.status = STATE_UNAVAILABLE
+    if state is State.OPEN:
+        cp.status = STATE_UNAVAILABLE
+    else:
+        # The socket can close before the session cleanup updates HA.
+        assert cp.status != STATE_UNAVAILABLE
+        cp._connection.state = state
     with pytest.raises(HomeAssistantError, match="Remote stop not sent"):
         await cp.stop_transaction(1)
     assert not frames
