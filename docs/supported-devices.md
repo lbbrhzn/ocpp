@@ -46,7 +46,7 @@ Find your charger below and select its name for setup instructions and known iss
 | Hager Witty Plus | Charging | May reboot on first charge after idle | [06 Oct 2026](https://github.com/lbbrhzn/ocpp/discussions/2189) |
 | [Huawei SCharger](#huawei-scharger-fusioncharge) | Start, stop, measured power response | Three-phase supply option for 22KT [#2254](https://github.com/lbbrhzn/ocpp/pull/2254) | [7bd6938](https://github.com/lbbrhzn/ocpp/commit/7bd69389d1d660e1b79811a4aceed56698012900) ([PR #2272](https://github.com/lbbrhzn/ocpp/pull/2272)) |
 | IYILO RA48 | Owner reports normal use | Firmware 1.2.9, 1.2.10 and 1.3.29 | [14 Aug 2026](https://github.com/lbbrhzn/ocpp/discussions/2074) |
-| KEBA P30 | Charging, [6 A accepted, still drawing 6.6 A](https://github.com/lbbrhzn/ocpp/issues/2312) | [Default profile](https://github.com/lbbrhzn/ocpp/issues/2312#issuecomment-7911486389) during charging, v0.14.0 [#2272](https://github.com/lbbrhzn/ocpp/pull/2272) | [18 Dec 2026](https://github.com/lbbrhzn/ocpp/issues/2312) |
+| KEBA P30 | Charging, current control on v0.13.0 | v0.14.0 rejects station limits and may disconnect on retries. [Open issue #2312](https://github.com/lbbrhzn/ocpp/issues/2312) | [18 Dec 2026](https://github.com/lbbrhzn/ocpp/issues/2312) |
 | [Legrand Green’Up](#legrand-greenup) | Current limits | Check the IP kit firmware | [23 Sep 2024](https://github.com/lbbrhzn/ocpp/issues/1248#issuecomment-2367315640) |
 | Malmberg Evon One | Use with EV Smart Charging | Individual commands unconfirmed | [25 Jun 2025](https://github.com/lbbrhzn/ocpp/discussions/1645) |
 | [MaXpeedingrods](https://www.maxpeedingrods.com/category/ev-charger.html) | Charging power adjustment |  | [25 Dec 2023](https://github.com/lbbrhzn/ocpp/issues/1022) |
