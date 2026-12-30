@@ -670,6 +670,23 @@ class ChargePoint(cp):
         finally:
             del self._held_commands[task]
 
+    def _boot_wait_for_reconnect(
+        self, connection: ServerConnection, token: object
+    ) -> _BootWait | None:
+        """Allow time for a late boot after a restart (#2319).
+
+        A network reconnect alone may never produce a BootNotification.
+        Start one bounded wait per connection, shared by all pending commands.
+        """
+        if self._ocpp_version != OcppVersion.V16:
+            return None
+        return _BootWait(
+            connection,
+            token,
+            asyncio.get_running_loop().time() + BOOT_REPLY_WAIT,
+            asyncio.Event(),
+        )
+
     def _waiting_for_boot_reply(self) -> bool:
         """Return whether the current connection still waits for its boot."""
         wait = self._boot_wait
@@ -1324,13 +1341,7 @@ class ChargePoint(cp):
             # Before the update below: an automation reacting to it can send a
             # command at once, which must wait on the new connection.
             self._connection = connection
-            if self._ocpp_version == OcppVersion.V16:
-                self._boot_wait = _BootWait(
-                    connection,
-                    token,
-                    asyncio.get_running_loop().time() + BOOT_REPLY_WAIT,
-                    asyncio.Event(),
-                )
+            self._boot_wait = self._boot_wait_for_reconnect(connection, token)
             # A reconnecting charger may stay silent for a long time.
             self.hass.async_create_task(self.update(self.settings.cpid))
             self._metrics[(0, cstat.reconnects)].value += 1

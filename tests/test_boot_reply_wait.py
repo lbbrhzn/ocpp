@@ -374,13 +374,16 @@ async def test_command_waits_until_the_boot_reply_is_written(hass, rig):
     assert order[-2:] == [("reply", "BootNotification"), ("CALL", "SetChargingProfile")]
 
 
-async def test_configuration_reads_also_wait(hass, rig):
+@pytest.mark.parametrize("delay_ms", [0, 22], ids=["immediate", "wallbox-2319"])
+async def test_configuration_reads_also_wait(hass, rig, delay_ms):
     """Managed current reads the configuration first; those reads wait too."""
     cp, old = await rig.first_connection()
     cp._rate_units = cp._max_stack_level = None
     wire = await rig.reconnect(cp, old)
+    if delay_ms:
+        await rig.clock.at(delay_ms)
     task = await rig.run(cp.set_charge_rate(limit_amps=10, conn_id=0))
-    await rig.clock.at(1)
+    await rig.clock.at(delay_ms + 1)
     assert rig.calls() == []
     await rig.clock.at(BOOT_MS)
     wire.boot()
