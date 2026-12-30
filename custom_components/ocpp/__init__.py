@@ -27,6 +27,7 @@ from ocpp.v16.enums import AuthorizationStatus
 from .api import (
     CentralSystem,
     CHRGR_SERVICE_DATA_SCHEMA,
+    SET_SESSION_LIMIT_SERVICE_DATA_SCHEMA,
     START_TRANSACTION_SERVICE_DATA_SCHEMA,
     CLEAR_PROFILE_SERVICE_DATA_SCHEMA,
     CONF_SERVICE_DATA_SCHEMA,
@@ -266,6 +267,9 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
     async def _route_set_charge_rate(call: ServiceCall) -> None:
         await _route("handle_set_charge_rate", call)
 
+    async def _route_set_session_limit(call: ServiceCall) -> None:
+        await _route("handle_set_session_limit", call)
+
     async def _route_update_firmware(call: ServiceCall) -> None:
         await _route("handle_update_firmware", call)
 
@@ -281,6 +285,7 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         csvcs.service_clear_profile,
         csvcs.service_charge_start,
         csvcs.service_set_charge_rate,
+        csvcs.service_set_session_limit,
         csvcs.service_update_firmware,
         csvcs.service_get_diagnostics,
     ]
@@ -335,6 +340,12 @@ def _register_domain_services(hass: HomeAssistant) -> list[str]:
         csvcs.service_set_charge_rate,
         _route_set_charge_rate,
         CHRGR_SERVICE_DATA_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        csvcs.service_set_session_limit,
+        _route_set_session_limit,
+        SET_SESSION_LIMIT_SERVICE_DATA_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN,

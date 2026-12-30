@@ -50,6 +50,7 @@ from ocpp.v16.enums import (
 
 from .chargepoint import (
     OcppVersion,
+    check_limit_unit,
     MeasurandValue,
     SetVariableResult,
 )
@@ -1304,14 +1305,26 @@ class ChargePoint(cp):
 
         return check
 
-    async def set_session_limit(self, connector_id: int, limit_amps: float) -> bool:
+    async def set_session_limit(
+        self,
+        connector_id: int,
+        limit_amps: float | None = None,
+        *,
+        limit_watts: float | None = None,
+        strict_unit: bool = False,
+    ) -> bool:
         """Keep the original session across preparation and the OCPP call queue."""
         # python-ocpp awaits _send in the calling task. Other calls on this
         # charger, including replies to incoming messages, keep their own task.
         task = asyncio.current_task()
         self._send_checks[task] = self.session_limit_check(connector_id)
         try:
-            return await super().set_session_limit(connector_id, limit_amps)
+            return await super().set_session_limit(
+                connector_id,
+                limit_amps,
+                limit_watts=limit_watts,
+                strict_unit=strict_unit,
+            )
         finally:
             del self._send_checks[task]
 
@@ -1629,16 +1642,7 @@ class ChargePoint(cp):
             unit, value, _ = await self._resolve_charge_rate(
                 limit_amps, limit_watts, connector_id
             )
-            if limit_watts is not None and unit != ChargingRateUnitType.watts.value:
-                raise HomeAssistantError(
-                    "This charger does not report support for limits in watts; "
-                    "use limit_amps instead"
-                )
-            if limit_amps is not None and unit != ChargingRateUnitType.amps.value:
-                raise HomeAssistantError(
-                    "This charger does not report support for limits in amps; "
-                    "use limit_watts instead"
-                )
+            check_limit_unit(unit, limit_amps, limit_watts)
             schedule = {
                 om.charging_rate_unit: unit,
                 om.charging_schedule_period: [{om.start_period: 0, om.limit: value}],

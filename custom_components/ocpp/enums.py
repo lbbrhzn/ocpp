@@ -11,6 +11,7 @@ class HAChargerServices(StrEnum):
     service_charge_stop = "stop_transaction"
     service_availability = "availability"
     service_set_charge_rate = "set_charge_rate"
+    service_set_session_limit = "set_session_limit"
     service_reset = "reset"
     service_unlock = "unlock"
     service_update_firmware = "update_firmware"
