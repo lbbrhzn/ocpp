@@ -18,14 +18,16 @@ messages would, without a websocket.
 """
 
 import asyncio
+import json
 import logging
 from datetime import datetime, UTC
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import HomeAssistant
 from ocpp.charge_point import ChargePoint as LibChargePoint
+from ocpp.messages import Call
 from ocpp.v16.enums import ChargePointStatus, RemoteStartStopStatus
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -135,6 +137,148 @@ async def _settle(hass: HomeAssistant, cp: ChargePoint) -> None:
 # --------------------------------------------------------------------------
 # Identity
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("meter_between", [False, True])
+async def test_retry_after_failed_reply(hass, frozen_time, meter_between):
+    """A start repeated after a lost reply keeps its transaction id."""
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp._send = AsyncMock(side_effect=[ConnectionError(), None])
+    payload = {
+        "connectorId": 1,
+        "idTag": "tag-a",
+        "meterStart": 0,
+        "timestamp": "2026-01-01T00:00:00Z",
+    }
+    with pytest.raises(ConnectionError):
+        await cp._handle_call(Call("first", "StartTransaction", payload))
+    first = cp._active_tx[1]
+    if meter_between:
+        hass.states.async_set("sensor.test_cpid_transaction_id", "0")
+        values = _meter_values(0)
+        values.pop("transaction_id")
+        cp.on_meter_values(**values)
+    await cp._handle_call(Call("retry", "StartTransaction", payload))
+    response = json.loads(cp._send.await_args_list[1].args[0])
+    assert response[2]["transactionId"] == first
+    assert response[2]["idTagInfo"]["status"] == "Accepted"
+    assert cp._active_tx[1] == first
+
+
+async def test_retry_preserves_session(hass, frozen_time):
+    """A repeated start does not reset the running session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp._report_transaction_start = Mock()
+    timestamp = "2026-01-01T00:00:00Z"
+    first = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    cp._metrics[(1, csess.session_energy)].value = 2.5
+    token = cp._session_tokens[1]
+    started = cp._tx_started_at[1]
+    frozen_time["now"] += 100
+    retry = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp)
+    assert retry.transaction_id == first
+    assert cp._metrics[(1, csess.session_energy)].value == 2.5
+    assert cp._tx_started_at[1] == started
+    assert cp._session_tokens[1] is token
+    cp._report_transaction_start.assert_called_once_with(1, first, 1)
+
+
+@pytest.mark.parametrize(
+    ("tag", "meter", "timestamp"),
+    [
+        ("tag-b", 0, "2026-01-01T00:00:00Z"),
+        ("tag-a", 1, "2026-01-01T00:00:00Z"),
+        ("tag-a", 0, "2026-01-01T00:00:01Z"),
+        ("tag-a", 0, None),
+    ],
+)
+async def test_changed_start_gets_new_id(hass, frozen_time, tag, meter, timestamp):
+    """A start that differs from the last one is a new transaction."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(
+        1, "tag-a", 0, timestamp="2026-01-01T00:00:00Z"
+    ).transaction_id
+    second = cp.on_start_transaction(1, tag, meter, timestamp=timestamp).transaction_id
+    assert second != first
+
+
+async def test_connectors_keep_their_own_starts(hass, frozen_time):
+    """A start on one connector does not hide a repeat on the other."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    start = {"id_tag": "tag-a", "meter_start": 0, "timestamp": "2026-01-01T00:00:00Z"}
+    first = cp.on_start_transaction(1, **start).transaction_id
+    second = cp.on_start_transaction(2, **start).transaction_id
+    assert second != first
+    assert cp.on_start_transaction(1, **start).transaction_id == first
+    assert cp.on_start_transaction(2, **start).transaction_id == second
+
+
+async def test_start_without_timestamp_is_always_new(hass, frozen_time):
+    """Without a timestamp, a repeat cannot be told from a new session."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    first = cp.on_start_transaction(1, "tag-a", 0).transaction_id
+    assert cp.on_start_transaction(1, "tag-a", 0).transaction_id != first
+
+
+async def test_start_is_new_once_the_charger_has_used_the_id(hass, frozen_time):
+    """A charger with a stuck clock can start again after its stop was lost."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    timestamp = "1970-01-01T00:00:00Z"
+    first = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    cp.on_meter_values(**_meter_values(first))
+    second = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    assert second != first
+    assert cp._metrics[(1, csess.session_energy)].value == 0
+
+
+async def test_start_on_a_held_connector_is_new(hass, frozen_time):
+    """A start settles a connector held by an unknown stop."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    timestamp = "1970-01-01T00:00:00Z"
+    first = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    cp.on_start_transaction(2, "tag-b", 0, timestamp=timestamp)
+    cp.on_stop_transaction(meter_stop=5000, timestamp=timestamp, transaction_id=9999)
+    assert 1 in cp._tx_indeterminate
+    second = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    assert second != first
+    assert 1 not in cp._tx_indeterminate
+    assert not cp._pending_stops
+
+
+async def test_identical_start_after_stop_is_new(hass, frozen_time):
+    """The same start after a stop opens a new transaction."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    timestamp = "2026-01-01T00:00:00Z"
+    first = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    cp.on_stop_transaction(meter_stop=0, timestamp=timestamp, transaction_id=first)
+    second = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    assert second != first
+    assert cp._active_tx[1] == second
+    assert cp._metrics[(1, csess.transaction_id)].value == second
+    retry = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp)
+    assert retry.transaction_id == second
+
+
+async def test_retry_checks_authorization_again(hass, frozen_time):
+    """A repeated start is refused if the tag is no longer accepted."""
+    cp = _mk_cp(hass)
+    await _settle(hass, cp)
+    cp.get_authorization_status = Mock(side_effect=["Accepted", "Blocked"])
+    timestamp = "2026-01-01T00:00:00Z"
+    first = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp).transaction_id
+    retry = cp.on_start_transaction(1, "tag-a", 0, timestamp=timestamp)
+    assert retry.transaction_id == 0
+    assert retry.id_tag_info["status"] == "Blocked"
+    assert cp._active_tx[1] == first
+    assert cp.get_authorization_status.call_count == 2
 
 
 async def test_simultaneous_starts_get_distinct_ids(hass, frozen_time):
@@ -1364,3 +1508,110 @@ async def test_station_meter_values_ignore_a_session_id(hass, frozen_time):
 
     assert cp._tx_indeterminate == set()
     assert cp._active_tx == {1: 0, 0: 0}
+
+
+# --------------------------------------------------------------------------
+# Remote stop after a restart, before the first MeterValues (#2353)
+# --------------------------------------------------------------------------
+
+
+def _capture_stop(cp, monkeypatch):
+    sent, notices = [], []
+
+    async def accept(req):
+        sent.append(req)
+        return SimpleNamespace(status=RemoteStartStopStatus.accepted)
+
+    async def note(msg, title="Ocpp integration"):
+        notices.append(msg)
+        return True
+
+    monkeypatch.setattr(cp, "call", accept)
+    monkeypatch.setattr(cp, "notify_ha", note)
+    return sent, notices
+
+
+@pytest.mark.parametrize("connector_id", [None, 0, 1])
+@pytest.mark.parametrize(
+    "status",
+    [
+        ChargePointStatus.charging,
+        ChargePointStatus.suspended_ev,
+        ChargePointStatus.suspended_evse,
+    ],
+)
+async def test_remote_stop_after_restart_uses_the_restored_id(
+    hass, frozen_time, monkeypatch, connector_id, status
+):
+    """The running transaction is stopped before any MeterValues arrives."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", status.value)
+    sent, _ = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id) is True
+    await hass.async_block_till_done()
+
+    assert [req.transaction_id for req in sent] == [1234567890]
+
+
+@pytest.mark.parametrize("restored", [None, "0", "unknown", "n/a"])
+async def test_remote_stop_after_restart_without_an_id_is_not_a_success(
+    hass, frozen_time, monkeypatch, restored
+):
+    """A running charge with no known id reports the failed stop."""
+    if restored is not None:
+        hass.states.async_set("sensor.test_cpid_transaction_id", restored)
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.charging.value)
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is False
+    await hass.async_block_till_done()
+
+    assert sent == []
+    assert notices and "unknown" in notices[0]
+
+
+@pytest.mark.parametrize(
+    "connectors, status, recorded",
+    [
+        (1, ChargePointStatus.preparing, None),
+        (1, ChargePointStatus.charging, 0),
+        (2, ChargePointStatus.charging, None),
+    ],
+)
+async def test_restored_id_is_not_used_without_a_reason(
+    hass, frozen_time, monkeypatch, connectors, status, recorded
+):
+    """Idle, already ended or multi-connector: stopping nothing stays a no-op."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=connectors)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", status.value)
+    cp._metrics[(1, csess.transaction_id)].value = recorded
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is True
+    await hass.async_block_till_done()
+
+    assert sent == [] and notices == []
+
+
+async def test_remote_stop_after_restart_ignores_an_already_stopped_id(
+    hass, frozen_time, monkeypatch
+):
+    """A StopTransaction with no recorded owner still ends the restored id."""
+    hass.states.async_set("sensor.test_cpid_transaction_id", "1234567890")
+    cp = _mk_cp(hass, connectors=1)
+    await _settle(hass, cp)
+    cp.on_status_notification(1, "NoError", ChargePointStatus.charging.value)
+    cp.on_stop_transaction(meter_stop=5000, timestamp=None, transaction_id=1234567890)
+    sent, notices = _capture_stop(cp, monkeypatch)
+
+    assert await cp.stop_transaction(connector_id=1) is True
+    await hass.async_block_till_done()
+
+    assert sent == [] and notices == []

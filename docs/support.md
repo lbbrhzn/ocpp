@@ -1,9 +1,9 @@
 # Support
-=======
 
 - [General](#general)
 - [FAQ](#faq)
-  - [too many notifications in home assistant](#too-many-notifications-in-home-assistant)
+  - [Too many notifications in Home Assistant](#too-many-notifications-in-home-assistant)
+  - [Unstable behavior when setting the charger maximum current](#unstable-behavior-when-setting-the-charger-maximum-current)
 
 ## General
 
@@ -11,7 +11,7 @@ If you need help, check out our [forum](https://github.com/lbbrhzn/ocpp/discussi
 
 ## FAQ
 
-### too many notifications in home assistant
+### Too many notifications in Home Assistant
 
 The OCPP integration can send notifications about charger events, including when a charger reboots due to a bad network connection.
 
@@ -43,9 +43,14 @@ mode: parallel
 max: 10
 ```
 
-### unstable behavior when setting the charger maximum current
+### Unstable behavior when setting the charger maximum current
 
-If your charger is acting strange when you're changing the maximum current, or sending an ocpp.set_charge_rate action, it might help to clear the charging profiles from the charger.
+If your charger behaves unexpectedly when you change **Maximum Current** or use `ocpp.set_charge_rate`, clearing stored charging profiles may help.
+
+**Before you run the example below**, make sure you can restore any limits you need. The profiles it clears depend on the OCPP version:
+
+- **OCPP 1.6** clears all charging profiles on the charger, including custom profiles.
+- **OCPP 2.0.1** clears all station-wide maximum profiles (`ChargingStationMaxProfile`), including custom profiles of that type. Transaction and default profiles stay in place.
 
 Run the following action (from Developer Tools):
 

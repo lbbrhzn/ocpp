@@ -24,6 +24,9 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
+On a single-connector OCPP 1.6 charger, a queued `StopTransaction` arriving first after a Home Assistant restart closes the saved session. Without a usable starting reading, the session closes without calculating session energy. If Home Assistant already shows a newer transaction, the queued stop is ignored.
+During an active OCPP 1.6 transaction, Home Assistant ignores an older periodic import total if it does not advance the reading for that connector and meter location. This applies when the timestamp includes a time zone and the group contains a single, unphased import register. Empty, malformed, negative and non-finite periodic totals in such a group are ignored. An explicit zero remains valid. Other measurements in the group are still processed. After a first reading with a usable timestamp, a total can also rise while the charger's clock moves back or has no usable time. Lower totals are ignored until a later reading reaches the highest total. A boot notification clears the ordering history, unless Home Assistant asked for it: an accepted request covers one notification, on the same connection and within the response timeout. If a reading arrives before the charger has answered the request, the order starts over from that reading.
+
 ## Removing a charge point
 
 If you decommission a charger — or it was added by mistake — you can remove its device from Home Assistant: **Settings → Devices**, select the charger's device, open the menu (⋮) and choose **Delete**.
@@ -97,6 +100,20 @@ ocpp:
 ```
 
 The configuration schema now only accepts the mapping, so convert such a list by giving each entry a key, as above.
+
+## Remote ID tag
+
+Starts from Home Assistant, for example with the Charge Control switch or a dashboard, send an ID tag to the charger. By default the integration generates a random tag for each charger. Set `remote_id_tag` to use the same fixed tag instead. This is useful when a charger, a proxy or a billing service expects a known tag.
+
+```yaml
+ocpp:
+  remote_id_tag: "MYHOMEASSISTANT"
+```
+
+* The tag applies to all chargers and, by default, to every start from Home Assistant. A restart of Home Assistant is needed after a change.
+* Put the tag in quotes and use at most 20 characters (spaces around the tag are removed first). An empty, non-text or longer value is ignored with a warning in the log, and a random tag is used.
+* With OCPP 1.6, `id_tag` in the `ocpp.start_transaction` action overrides this tag for one start.
+* The tag is accepted when the charger presents it, unless `authorization_list` has an entry for the same tag. Use a tag that is not a real card, or give the card the status you want in the list.
 
 ## Authorization events
 
