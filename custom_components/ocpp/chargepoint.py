@@ -56,6 +56,7 @@ from .enums import (
 )
 
 from .const import (
+    TIMED_MEASURANDS,
     CentralSystemSettings,
     ChargerSystemSettings,
     CONF_AUTH_LIST,
@@ -141,6 +142,9 @@ class Metric:
     def value(self, value):
         """Set the value of the metric."""
         self._value = value
+        # Never let a synthetic zero or undated replacement inherit a timestamp.
+        if self._extra_attr:
+            self._extra_attr.pop("measured_at", None)
 
     @property
     def unit(self):
@@ -272,6 +276,7 @@ class MeasurandValue:
     unit: str | None
     context: str | None
     location: str | None
+    measured_at: str | None = None
 
 
 class _DeferSchedule(Exception):
@@ -1634,6 +1639,7 @@ class ChargePoint(cp):
             return (sum(active) / len(active)) if active else 0.0
 
         measurand_data: dict[str, dict[str, float]] = {}
+        timestamps = {}
 
         for item in data:
             # create ordered Dict for each measurand, eg {"voltage":{"unit":"V","L1-N":"230"...}}
@@ -1646,6 +1652,8 @@ class ChargePoint(cp):
             if measurand is None or phase is None:
                 continue
 
+            if measurand in TIMED_MEASURANDS:
+                timestamps.setdefault(measurand, set()).add(item.measured_at)
             if measurand not in measurand_data:
                 measurand_data[measurand] = {}
 
@@ -1758,6 +1766,14 @@ class ChargePoint(cp):
                 else:
                     self._metrics[(target_cid, metric)].value = metric_value
                     self._metrics[(target_cid, metric)].unit = metric_unit
+
+                stamps = timestamps.get(metric)
+                if stamps and len(stamps) == 1 and None not in stamps:
+                    attrs = self._metrics[(target_cid, metric)].extra_attr
+                    for phase in Phase:
+                        if phase.value not in phase_info:
+                            attrs.pop(phase.value, None)
+                    attrs["measured_at"] = next(iter(stamps))
 
     @staticmethod
     def get_energy_kwh(measurand_value: MeasurandValue) -> float:
@@ -1994,6 +2010,11 @@ class ChargePoint(cp):
                         # Normal write
                         self._metrics[(target_cid, measurand)].value = value
                         self._metrics[(target_cid, measurand)].unit = unit
+                        if sampled_value.measured_at is not None:
+                            attrs = self._metrics[(target_cid, measurand)].extra_attr
+                            for old_phase in Phase:
+                                attrs.pop(old_phase.value, None)
+                            attrs["measured_at"] = sampled_value.measured_at
                         if location is not None:
                             self._metrics[(target_cid, measurand)].extra_attr[
                                 om.location

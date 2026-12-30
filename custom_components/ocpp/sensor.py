@@ -19,10 +19,14 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import slugify
 
 from .api import CentralSystem
+from .chargepoint import OcppVersion
 from .const import (
+    TIMED_MEASURANDS,
+    meter_signal,
     CONF_CPID,
     CONF_CPIDS,
     CONF_NUM_CONNECTORS,
@@ -388,6 +392,53 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
             self._attr_native_value = restored.native_value
             self._attr_native_unit_of_measurement = restored.native_unit_of_measurement
 
+        def current_charger():
+            central = self.central_system
+            return central.charge_points.get(central.cpids.get(self.cpid, self.cpid))
+
+        def report():
+            return (
+                self.available,
+                self.native_value,
+                self.native_unit_of_measurement,
+                dict(self.extra_state_attributes or {}),
+            )
+
+        coordinator = None
+        if self.metric in TIMED_MEASURANDS:
+            coordinator = DataUpdateCoordinator(
+                self.hass,
+                _LOGGER,
+                name=self.unique_id,
+                config_entry=self.central_system.entry,
+            )
+            coordinator.async_set_updated_data(report())
+
+            @callback
+            def publish():
+                self.async_schedule_update_ha_state(False)
+
+            @callback
+            def refresh():
+                current = report()
+                if current != coordinator.data:
+                    coordinator.async_set_updated_data(current)
+
+            @callback
+            def on_meter(source, connector):
+                if self.connector_id is not None and connector != self.connector_id:
+                    return
+                if current_charger() is not source:
+                    return
+                refresh()
+
+            self.async_on_remove(coordinator.async_add_listener(publish))
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass, meter_signal(self.cpid, self.metric), on_meter
+                )
+            )
+
         @callback
         def _maybe_update(*args):
             active_lookup = None
@@ -398,6 +449,14 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
                     active_lookup = None
 
             if active_lookup is None or self.entity_id in active_lookup:
+                if coordinator is not None:
+                    # Entities can outlive a protocol change on reconnect.
+                    cp = current_charger()
+                    if cp is not None and cp._ocpp_version == OcppVersion.V16:
+                        # Availability and resets still use the general dispatcher.
+                        refresh()
+                        return
+                    coordinator.data = None
                 self.async_schedule_update_ha_state(True)
 
         self.async_on_remove(

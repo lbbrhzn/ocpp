@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.const import STATE_UNAVAILABLE, UnitOfTime
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 import voluptuous as vol
@@ -65,6 +66,8 @@ from .enums import (
 )
 
 from .const import (
+    TIMED_MEASURANDS,
+    meter_signal,
     CentralSystemSettings,
     ChargerSystemSettings,
     CONF_CPIDS,
@@ -2356,23 +2359,44 @@ class ChargePoint(cp):
         registers = self._periodic_registers.get(connector_id, {}).copy()
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
+            stamp = self._register_time(bucket.get("timestamp"))
+            source_time = (
+                stamp[0].isoformat()
+                if stamp and stamp[0].timestamp() <= time.time()
+                else None
+            )
             for sampled_value in bucket.get(om.sampled_value.name, []):
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
+                measured_at = None
+                if (
+                    measurand in TIMED_MEASURANDS
+                    and sampled_value.get("format", "Raw") == "Raw"
+                    and not isinstance(value, bool)
+                ):
+                    measured_at = source_time
                 # Where an empty string is supplied convert to 0
                 try:
                     value = float(value)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
+                    measured_at = None
                     value = 0.0
                 unit = sampled_value.get(om.unit, None)
                 phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
                 context = sampled_value.get(om.context, None)
                 measurands.append(
-                    MeasurandValue(measurand, value, phase, unit, context, location)
+                    MeasurandValue(
+                        measurand,
+                        value,
+                        phase,
+                        unit,
+                        context,
+                        location,
+                        measured_at if math.isfinite(value) else None,
+                    )
                 )
             if transaction_matches and not tx_ended:
-                stamp = self._register_time(bucket.get("timestamp"))
                 self._select_register(
                     connector_id,
                     registers,
@@ -2425,6 +2449,18 @@ class ChargePoint(cp):
                 0, round((time.time() - started_at) / 60)
             )
             self._metrics[session_key].unit = UnitOfTime.MINUTES
+        # Publish only after aggregation and any closing reset. Keep the existing
+        # refresh for session state and sensors outside this push path.
+        changed = {
+            item.measurand
+            for bucket in meter_values
+            for item in bucket
+            if item.measurand in TIMED_MEASURANDS
+        }
+        for name in changed:
+            async_dispatcher_send(
+                self.hass, meter_signal(self.settings.cpid, name), self, connector_id
+            )
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.MeterValues()
 

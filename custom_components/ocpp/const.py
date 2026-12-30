@@ -118,6 +118,11 @@ def sensor_unique_id(cpid: str, metric: str, connector_id: int | None = None) ->
     return ".".join(parts)
 
 
+def meter_signal(cpid: str, metric: str) -> str:
+    """Route one measurement to its charger, including flat sensor layouts."""
+    return f"{DOMAIN}_meter_{sensor_unique_id(cpid, metric)}"
+
+
 ICON = "mdi:ev-station"
 SLEEP_TIME = 60
 
@@ -128,6 +133,14 @@ SWITCH = "switch"
 BUTTON = "button"
 
 PLATFORMS = [SENSOR, SWITCH, NUMBER, BUTTON]
+
+# First set of sensor measurements carrying a source timestamp.
+TIMED_MEASURANDS = {
+    Measurand.current_import.value,
+    Measurand.current_offered.value,
+    Measurand.voltage.value,
+    Measurand.power_active_import.value,
+}
 
 # Ocpp supported measurands
 MEASURANDS = [
