@@ -68,7 +68,7 @@ If your integration shows extra attributes on the connector status sensor like a
   Set a specific connector to `Unavailable`. If that connector currently has an ongoing session, the change is scheduled and will take effect once the session ends.
 
 * **Charge Control switch**<br>
-  Turning off ends the ongoing charging session (remote stop). The connector typically transitions to `Finishing` and then back to its normal idle state once the cable is unplugged. Turning the switch on again resets the session metrics; the charger returns to its previous state (this does not force a new session to start).
+  Turning off requests a remote stop. The connector typically transitions to `Finishing` and then back to its normal idle state once the cable is unplugged. On OCPP 1.6 chargers, turning the switch off again during `Finishing` sends no further stop request for that transaction. You can stop a new transaction even if the previous status is still displayed. Turning the switch on again resets the session metrics; the charger returns to its previous state (this does not force a new session to start).
 
 
 

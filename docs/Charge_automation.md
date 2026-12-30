@@ -202,6 +202,14 @@ transaction while waiting. A pause or a new meter reading alone does not
 invalidate the stop. With only a station-wide transaction ID and no connector
 evidence, a stop requires a single-connector station.
 
+If the connector reports `Finishing` for the selected transaction before
+the stop is requested or while it is queued, the request succeeds without
+sending another `RemoteStopTransaction`. The integration still waits for
+`StopTransaction` to close the session. A different connector status, a new
+transaction, a charger reboot or a reconnect clears this check. After a
+Home Assistant restart, the charger must report `Finishing` again for the
+check to apply.
+
 ### Read the composite schedule
 
 Use `ocpp.get_composite_schedule` to ask the charger how it combines the limits

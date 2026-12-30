@@ -162,6 +162,10 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     return supports_amps, supports_watts
 
 
+class _ConnectorFinishing(Exception):
+    """Skip a remote stop even if the connector started finishing in the queue."""
+
+
 @dataclass(frozen=True)
 class _Register:
     """Latest timestamp and accepted periodic total for one connector and meter location."""
@@ -215,6 +219,7 @@ class ChargePoint(cp):
         self._boot_request_lock = asyncio.Lock()
         self._start_requests: dict[int, tuple[int, tuple]] = {}  # not yet confirmed
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
+        self._finishing_tx: dict[int, int] = {}  # connector_id -> tx at Finishing
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
         # and doubled as the session start epoch: two connectors starting in
@@ -534,6 +539,7 @@ class ChargePoint(cp):
             self._restore_meter_start(connector_id, transaction_id)
         self._report_transaction_end(connector_id, transaction_id)
         self._session_tokens[connector_id] = object()
+        self._finishing_tx.pop(connector_id, None)
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
         self._periodic_registers.pop(connector_id, None)
@@ -1025,7 +1031,8 @@ class ChargePoint(cp):
         return waiting[0] if waiting else None
 
     def _reset_protocol_generation_state(self) -> None:
-        """Forget boot requests that were sent on the previous connection."""
+        """Forget boot requests and Finishing reports from the previous connection."""
+        self._finishing_tx.clear()
         rebooted = [request for request in self._boot_requests if request.reported]
         self._boot_requests.clear()
         self.triggered_boot_notification = False
@@ -1718,6 +1725,7 @@ class ChargePoint(cp):
         owner = self._stop_owner(tx_id, allow_legacy=True)
         if owner is None or connector_id not in (None, 0, owner):
             raise HomeAssistantError("Remote stop not sent: transaction owner unclear")
+
         connection = self._connection
         reconnect = self._reconnect_token
         generation = self.charger_generation
@@ -1743,7 +1751,17 @@ class ChargePoint(cp):
                 raise HomeAssistantError(
                     "Remote stop not sent: connection or transaction changed"
                 )
+            if self._finishing_tx.get(owner) == tx_id:
+                if connection.state is not State.OPEN:
+                    raise HomeAssistantError("Remote stop not sent: connection closed")
+                _LOGGER.debug(
+                    "%s: skipping remote stop on connector %s (Finishing)",
+                    self.id,
+                    owner,
+                )
+                raise _ConnectorFinishing
 
+        check()
         return check
 
     async def stop_transaction(self, connector_id: int | None = None):
@@ -1834,11 +1852,13 @@ class ChargePoint(cp):
         # python-ocpp awaits _send in this task. Other requests and inbound
         # replies must never inherit the stop's precondition.
         task = asyncio.current_task()
-        self._send_checks[task] = self._remote_stop_check(connector_id, tx_id)
         try:
+            self._send_checks[task] = self._remote_stop_check(connector_id, tx_id)
             resp = await self.call(req)
+        except _ConnectorFinishing:
+            return True
         finally:
-            del self._send_checks[task]
+            self._send_checks.pop(task, None)
         if resp.status == RemoteStartStopStatus.accepted:
             return True
 
@@ -2323,6 +2343,10 @@ class ChargePoint(cp):
                 connector_id,
             )
 
+        # MeterValues can adopt a different transaction without a StartTransaction.
+        if self._finishing_tx.get(connector_id) != active_tx:
+            self._finishing_tx.pop(connector_id, None)
+
         # Keep legacy field synced for single-connector chargers,
         # even if self-heal did not run (e.g., values were already restored).
         try:
@@ -2435,6 +2459,7 @@ class ChargePoint(cp):
     @on(Action.boot_notification)
     def on_boot_notification(self, **kwargs):
         """Handle a boot notification."""
+        self._finishing_tx.clear()
         resp = call_result.BootNotification(
             current_time=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             interval=3600,
@@ -2499,6 +2524,18 @@ class ChargePoint(cp):
             elif status in _TX_ENDED_STATUSES:
                 self._resolve_indeterminate(connector_id, running=False)
 
+            # StatusNotification has no transaction ID. Bind it now, because
+            # the displayed connector status can outlive the session.
+            self._finishing_tx.pop(connector_id, None)
+            if status == ChargePointStatus.finishing.value:
+                tx = (
+                    self._active_tx.get(connector_id)
+                    or self._metric_transaction(connector_id)
+                    or self.active_transaction_id
+                )
+                if tx and self._stop_owner(tx, allow_legacy=True) == connector_id:
+                    self._finishing_tx[connector_id] = tx
+
         self.hass.async_create_task(self.update(self.settings.cpid))
         return call_result.StatusNotification()
 
@@ -2561,6 +2598,7 @@ class ChargePoint(cp):
                 )
             tx_id = self._allocate_transaction_id()
             self._session_tokens[connector_id] = object()
+            self._finishing_tx.pop(connector_id, None)
             self._start_requests[connector_id] = (tx_id, request)
             self._ended_tx.pop(connector_id, None)
             self._persisted_meter_start.pop(connector_id, None)
