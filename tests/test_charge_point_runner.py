@@ -53,9 +53,8 @@ async def test_runner_joins_tasks(monkeypatch, failure):
     completed.set_result(None)
     socket = MagicMock()
     monkeypatch.setattr(runner, "connect", lambda *args, **kwargs: socket)
-    entry = SimpleNamespace(data={runner.CONF_PORT: 0})
     run = runner.run_charge_point_test(
-        entry,
+        0,
         "CP",
         None,
         lambda ws: SimpleNamespace(start=receive),

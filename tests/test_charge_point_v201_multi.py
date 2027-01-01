@@ -7,7 +7,7 @@ from datetime import datetime, UTC
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.ocpp.const import CONF_CPIDS, CONF_CPID
+from custom_components.ocpp.const import CONF_CPIDS, CONF_CPID, CONF_PORT
 from custom_components.ocpp.const import (
     DOMAIN as OCPP_DOMAIN,
 )
@@ -53,6 +53,7 @@ from .charge_point_test import (
     run_charge_point_test,
     remove_configuration,
     wait_ready,
+    websocket_port,
 )
 
 
@@ -289,6 +290,7 @@ async def test_v201_multi_connectors_per_evse(hass, socket_enabled, monkeypatch)
     cp_id = "CP_v201_multi"
 
     config_data = copy.deepcopy(MOCK_CONFIG_DATA)
+    config_data[CONF_PORT] = 0
     config_data[CONF_CPIDS].append({cp_id: copy.deepcopy(MOCK_CONFIG_CP_APPEND)})
     config_data[CONF_CPIDS][-1][cp_id][CONF_CPID] = "test_v201_cpid"
 
@@ -364,7 +366,7 @@ async def test_v201_multi_connectors_per_evse(hass, socket_enabled, monkeypatch)
         assert cp.last_start_evse_id == 2
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         "CP_v201_multi",
         ["ocpp2.0.1"],
         lambda ws: MultiConnectorChargePoint("CP_v201_multi_client", ws),

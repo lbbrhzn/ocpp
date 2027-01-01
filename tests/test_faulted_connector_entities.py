@@ -25,7 +25,11 @@ from custom_components.ocpp.const import (
     DOMAIN,
 )
 
-from .charge_point_test import create_configuration, remove_configuration
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+)
 from .const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
@@ -94,11 +98,9 @@ class FaultingCharger(ChargePoint):
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize(
-    ("num_connectors", "port"), [(2, 9531), (1, 9532)], ids=["two", "one"]
-)
+@pytest.mark.parametrize("num_connectors", [2, 1], ids=["two", "one"])
 async def test_fault_mid_charge_stays_visible_until_the_connection_is_lost(
-    hass, socket_enabled, num_connectors, port
+    hass, socket_enabled, num_connectors
 ):
     """A real fault shows on the entities, and current stops being reported."""
     cp_id = "CP_faulted"
@@ -107,7 +109,7 @@ async def test_fault_mid_charge_stays_visible_until_the_connection_is_lost(
     prefix = f"{cpid}_connector_2_" if num_connectors == 2 else f"{cpid}_"
 
     data = copy.deepcopy(MOCK_CONFIG_DATA)
-    data[CONF_PORT] = port
+    data[CONF_PORT] = 0
     data[CONF_CPIDS] = [
         {
             cp_id: {
@@ -130,7 +132,7 @@ async def test_fault_mid_charge_stays_visible_until_the_connection_is_lost(
         return hass.states.get(entity).state
 
     async with websockets.connect(
-        f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
+        f"ws://127.0.0.1:{websocket_port(central)}/{cp_id}", subprotocols=["ocpp1.6"]
     ) as ws:
         charger = FaultingCharger("client", ws, num_connectors)
         task = asyncio.create_task(charger.start())
