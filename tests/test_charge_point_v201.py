@@ -1531,7 +1531,7 @@ async def _incomplete_inventory_late_evidence_test(
 
 
 @pytest.mark.timeout(360)
-async def test_cms_responses_v201(hass, socket_enabled):
+async def test_cms_responses_v201(hass, socket_enabled, monkeypatch):
     """Test central system responses to a charger."""
 
     # Should not have to do this ideally, however web socket in the CSMS
@@ -1556,7 +1556,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     )
     cs: CentralSystem = await create_configuration(hass, config_entry)
     # threading in async validation causes tests to fail
-    ocpp.messages.ASYNC_VALIDATION = False
+    monkeypatch.setattr(ocpp.messages, "ASYNC_VALIDATION", False)
     await run_charge_point_test(
         config_entry,
         cp_id,

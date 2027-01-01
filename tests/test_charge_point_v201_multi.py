@@ -284,7 +284,7 @@ class MultiConnectorChargePoint(cpclass):
 
 
 @pytest.mark.timeout(150)
-async def test_v201_multi_connectors_per_evse(hass, socket_enabled):
+async def test_v201_multi_connectors_per_evse(hass, socket_enabled, monkeypatch):
     """Test multi connector per EVSE functionality."""
     cp_id = "CP_v201_multi"
 
@@ -302,7 +302,7 @@ async def test_v201_multi_connectors_per_evse(hass, socket_enabled):
     )
 
     cs = await create_configuration(hass, config_entry)
-    ocpp.messages.ASYNC_VALIDATION = False
+    monkeypatch.setattr(ocpp.messages, "ASYNC_VALIDATION", False)
 
     async def _scenario(hass, cs, cp: MultiConnectorChargePoint):
         boot = await cp.call(
