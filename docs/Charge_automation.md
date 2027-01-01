@@ -26,6 +26,22 @@ If your charger reports more than one connector, the sensors below are created p
 | `number.<cpid>_maximum_current` | `number.<cpid>_maximum_current` |
 | `number.<cpid>_session_current_limit` | `number.<cpid>_connector_1_session_current_limit` |
 
+## Measurement time on OCPP 1.6
+
+For Current.Import, Current.Offered, Voltage and Power.Active.Import,
+`measured_at` carries the timestamp of the charger measurement group when
+available. A newer measurement may repeat the same numeric value. An update
+to an unrelated energy register leaves the previous power timestamp alone.
+Identical reports with the same or missing timestamp can collapse into one
+state write. If a message contains multiple time groups, the sensor shows
+the final reading. This change does not add timestamps to OCPP 2.x.
+
+Use the timestamp to check the age of an observation. A missing timestamp
+means its age is unknown. A delayed message can carry an older timestamp.
+Home Assistant reporting time can also change when the device reconnects.
+Neither timestamp establishes that multiple sensors belong to the same
+transaction or that a charging limit took effect.
+
 ## Adjusting the charge current
 
 When the OCPP integration is added to your Home Assistant, you get a slider to control the maximum charge current named:
