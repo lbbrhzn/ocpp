@@ -3,7 +3,7 @@
 import asyncio
 import copy
 from collections.abc import AsyncGenerator
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 import pytest
 import websockets
@@ -14,6 +14,7 @@ from tests.const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .charge_point_test import (
     create_configuration,
     remove_configuration,
+    websocket_port,
 )
 
 from .lifecycle_asserts import assert_no_swallowed_lifecycle_errors
@@ -68,17 +69,15 @@ def skip_notifications_fixture():
 def bypass_get_data_fixture():
     """Skip calls to get data from API."""
     future = asyncio.Future()
-    future.set_result(websockets.asyncio.server.Server)
+    # An instance, not the class: Home Assistant also closes the server when it
+    # stops, which for a test that leaves its entry loaded is after this fixture.
+    future.set_result(create_autospec(websockets.asyncio.server.Server, instance=True))
     # No StateMachine.get patch here: it used to return a synthetic State
     # for EVERY hass.states.get in the process, which poisoned core's
     # duplicate-entity checks on reload and shadowed the real state the
     # migration test seeds - hiding a genuine migration bug behind it.
     # The migration test provides its own state; nothing else needs one.
-    with (
-        patch("websockets.asyncio.server.serve", return_value=future),
-        patch("websockets.asyncio.server.Server.close"),
-        patch("websockets.asyncio.server.Server.wait_closed"),
-    ):
+    with patch("websockets.asyncio.server.serve", return_value=future):
         yield
 
 
@@ -106,9 +105,15 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
     # (order-dependent failures that never reproduce in isolation).
     config_data = copy.deepcopy(MOCK_CONFIG_DATA)
     config_data[CONF_CPIDS].append(
-        {request.param["cp_id"]: copy.deepcopy(MOCK_CONFIG_CP_APPEND)}
+        {
+            request.param["cp_id"]: {
+                **copy.deepcopy(MOCK_CONFIG_CP_APPEND),
+                **request.param.get("cp_settings", {}),
+            }
+        }
     )
-    config_data[CONF_PORT] = request.param["port"]
+    # Bind once and keep the socket open so parallel workers cannot claim it.
+    config_data[CONF_PORT] = 0
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=config_data,
@@ -120,3 +125,9 @@ async def setup_config_entry(hass, request) -> AsyncGenerator[CentralSystem, Non
     yield await create_configuration(hass, config_entry)
     # tear down
     await remove_configuration(hass, config_entry)
+
+
+@pytest.fixture
+def port(setup_config_entry: CentralSystem) -> int:
+    """Return the port the OS assigned to the loopback WebSocket server."""
+    return websocket_port(setup_config_entry)

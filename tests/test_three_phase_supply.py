@@ -19,7 +19,12 @@ from custom_components.ocpp.const import (
     DOMAIN,
 )
 
-from .charge_point_test import create_configuration, remove_configuration, wait_ready
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+    wait_ready,
+)
 from .const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint
 
@@ -52,22 +57,22 @@ class PowerOnlyChargePoint(ChargePoint):
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
-    ("stored", "port", "watts"),
-    [({CONF_THREE_PHASE_SUPPLY: True}, 9534, 11040), ({}, 9535, 3680)],
+    ("stored", "watts"),
+    [({CONF_THREE_PHASE_SUPPLY: True}, 11040), ({}, 3680)],
     ids=["option_on", "option_absent"],
 )
 async def test_maximum_current_goes_out_for_three_phases_when_set(
-    hass, socket_enabled, stored, port, watts
+    hass, socket_enabled, stored, watts
 ):
     """The stored option sets the watts sent, before meter values and after."""
     config = copy.deepcopy(MOCK_CONFIG_DATA)
     config[CONF_CPIDS] = [{CP_ID: {**copy.deepcopy(MOCK_CONFIG_CP_APPEND), **stored}}]
-    config[CONF_PORT] = port
+    config[CONF_PORT] = 0
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=config,
-        entry_id=f"cms_three_phase_{port}",
-        title=f"cms_three_phase_{port}",
+        entry_id="cms_three_phase",
+        title="cms_three_phase",
         version=2,
         minor_version=3,
     )
@@ -88,7 +93,8 @@ async def test_maximum_current_goes_out_for_three_phases_when_set(
 
     try:
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}/{CP_ID}", subprotocols=["ocpp1.6"]
+            f"ws://127.0.0.1:{websocket_port(central)}/{CP_ID}",
+            subprotocols=["ocpp1.6"],
         ) as ws:
             charger = PowerOnlyChargePoint(f"{CP_ID}_client", ws)
             task = asyncio.create_task(charger.start())

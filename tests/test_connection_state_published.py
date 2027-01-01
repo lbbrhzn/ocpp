@@ -11,17 +11,16 @@ from .const import MOCK_CONFIG_CP_APPEND
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
 CP_ID = "CP_published"
-PORT = 9533
 
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "setup_config_entry",
-    [{"port": PORT, "cp_id": CP_ID, "cms": "cms_published"}],
+    [{"cp_id": CP_ID, "cms": "cms_published"}],
     indirect=True,
 )
 async def test_lost_connection_and_silent_reconnect_reach_entities(
-    hass, socket_enabled, setup_config_entry
+    hass, socket_enabled, port, setup_config_entry
 ):
     """Entities follow a lost connection and a reconnect nothing else announces."""
     central = setup_config_entry
@@ -37,7 +36,7 @@ async def test_lost_connection_and_silent_reconnect_reach_entities(
                 await asyncio.sleep(0.05)
 
     async with websockets.connect(
-        f"ws://127.0.0.1:{PORT}/{CP_ID}", subprotocols=["ocpp1.6"]
+        f"ws://127.0.0.1:{port}/{CP_ID}", subprotocols=["ocpp1.6"]
     ) as ws:
         charger = ChargePoint(f"{CP_ID}_client", ws)
         task = asyncio.create_task(charger.start())
@@ -54,7 +53,7 @@ async def test_lost_connection_and_silent_reconnect_reach_entities(
     await until(lambda now: set(now) == {STATE_UNAVAILABLE})
 
     async with websockets.connect(
-        f"ws://127.0.0.1:{PORT}/{CP_ID}", subprotocols=["ocpp1.6"]
+        f"ws://127.0.0.1:{port}/{CP_ID}", subprotocols=["ocpp1.6"]
     ) as ws:
         charger = ChargePoint(f"{CP_ID}_client", ws)
         task = asyncio.create_task(charger.start())

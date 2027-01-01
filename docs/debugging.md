@@ -1,96 +1,202 @@
 Debugging
 =========
 
-To enable debug logging for this integration and related libraries you
-need to update your Home Assistant `configuration.yaml` file:
+If you only see ping and pong times, you are looking at the integration log.
+The **`ocpp`** logger shows the messages exchanged with the charger.
+You can enable both loggers temporarily without restarting Home Assistant.
+
+## Capture a short log
+
+1. Note the time, time zone and current log levels for both loggers, including
+   any inherited defaults. Keep the charger settings unchanged.
+2. In **Developer tools → Actions**, switch to YAML mode and run the action below.
+
+```yaml
+action: logger.set_level
+data:
+  custom_components.ocpp: debug
+  ocpp: debug
+```
+
+3. Observe one occurrence of the problem. For missing readings, wait for two
+   sampling intervals during normal charging. With a 60-second interval,
+   allow 3–5 minutes. If the charger is stable with fewer readings enabled,
+   leave it that way.
+4. Open **Settings → System → Logs**, select **Home Assistant Core**, then
+   **Menu → Show raw logs**. Search for `[ocpp]` or the message name.
+   Match the request and reply by their message ID. For example, if Home
+   Assistant sends `SetChargingProfile` with ID `abc`, search for `abc` to
+   find the reply under `receive message`. For `MeterValues` from the charger,
+   look for `receive message` first and `send` second. See
+   [what to collect](#what-to-collect) for your symptom.
+5. Restore the previous log levels as soon as you have the excerpt.
+   If both loggers normally use `warning`, run this in **Actions**.
+
+```yaml
+action: logger.set_level
+data:
+  custom_components.ocpp: warning
+  ocpp: warning
+```
+
+**Before sharing anything**, [remove private data](#share-a-report-safely).
+Debug logs can include messages from every charger on this Home Assistant instance.
+
+## What to collect
+
+Include the timestamp, connector or EVSE number, and the OCPP version used
+for this connection. The [supported devices list](supported-devices.md)
+may already describe a setting for your model.
+
+### Charger does not connect
+
+Note when Home Assistant became available and when the charger first tried
+to reconnect. Look for a WebSocket connection, the negotiated protocol,
+and any rejection or close code. Include `BootNotification` and its reply
+if present. A charger can respond to a network ping while OCPP is offline.
+
+If the connection attempt is missing from the integration log, enable
+the WebSocket logger briefly in **Developer tools → Actions** after
+noting its current level.
+
+```yaml
+action: logger.set_level
+data:
+  websockets.server.ocpp: debug
+```
+
+Restore its previous level afterwards using the same action. Share only the
+connection outcome and relevant errors. Omit the handshake headers and URL.
+
+### Charger disconnects or reboots
+
+Capture the last successful exchange, the disconnect or timeout, and the
+first messages after reconnecting. Include any `Heartbeat`, `StatusNotification`
+or new `BootNotification` around the event. Say whether the charger itself
+restarted or Home Assistant only showed it as unavailable.
+
+### Missing sensor values
+
+Name the missing sensor and include two consecutive messages for the same
+outlet. Keep the timestamps, measurement names, values, units, phases and
+context. If the message ends mid-value, mention whether the raw log also
+ends there.
+
+- **OCPP 1.6J** — Look for `MeterValues`, especially periodic samples
+  with context `Sample.Periodic`. The context may be omitted.
+- **OCPP 2.0.1 and 2.1** — Check the `meterValue` field in `TransactionEvent`
+  during charging as well as separate `MeterValues` messages.
+
+If there are no samples, include the [sampling settings](#read-charger-settings)
+and any validation error. If a car manufacturer's app shows stale battery
+data, say whether Home Assistant still receives current or power readings
+and whether the charger sends `SoC` at all.
+
+### Current limit has no effect
+
+Identify the slider or action, the requested limit and its unit. Include the
+`SetChargingProfile` request and reply, the profile purpose, stack level,
+outlet and readings immediately before and after the change.
+
+**Accepted** means the charger acknowledged the profile. Compare
+`Current.Offered` with `Current.Import` or `Power.Active.Import` to see what
+the car actually drew. A car already drawing less than the limit may show
+no change. If a request caused a disconnect, include that event and avoid
+repeating it.
+
+### Charging will not start or stop
+
+Include the command, its reply, and the next status and transaction messages.
+Say whether charging actually began or ended.
+
+- **OCPP 1.6J** — Look for `RemoteStartTransaction` or `RemoteStopTransaction`,
+  then `StartTransaction` or `StopTransaction` and any `StatusNotification`.
+- **OCPP 2.0.1 and 2.1** — Look for `RequestStartTransaction` or
+  `RequestStopTransaction`, then `TransactionEvent` with event type
+  `Started`, `Updated` or `Ended`.
+
+### Session missing after a restart
+
+Record whether charging continued during the restart. Include the first
+status, meter and transaction messages after reconnection in their original
+order. Mark when you tried to stop charging, especially if it was before
+the first reading. Use consistent replacements for transaction IDs.
+
+Temporary log levels do not survive a Home Assistant restart. To capture
+startup, merge the relevant entries into the existing `logger` section of
+`configuration.yaml` before the next planned restart. Use a single
+`logger` section and keep your other settings.
 
 ```yaml
 logger:
-  default: info
   logs:
     custom_components.ocpp: debug
-```
-See [Home Assistant Logger](https://www.home-assistant.io/integrations/logger/)  for more info.
-
-After a restart detailed log entries will appear in `/config/home-assistant.log`.
-The log file can be displayed in your webbrowser, by selecting:
-
-Configuration / Settings / Logs / LOAD FULL HOME ASSISTANT LOG
-
-![LOAD FULL HOME ASSISTANT LOG](https://user-images.githubusercontent.com/8673442/158488329-64a2e38a-24d2-40ff-8743-643ebb337408.png)
-
-You can filter for OCPP related messages by typing 'ocpp' in the 'search logs' box at the top of the page.
-
-![search logs](https://user-images.githubusercontent.com/8673442/158488440-a5ae8076-5f33-49dd-86cb-7521cc74d96a.png)
-
-A typical log for a working connection should look like this:
-
-```text
-2022-03-16 16:33:08 INFO (MainThread) [custom_components.ocpp] {'host': '0.0.0.0', 'port': 9000, 'csid': 'central', 'cpid': 'pulsar', 'meter_interval': 60, 'idle_interval': 900, 'websocket_close_timeout': 10, 'WEBSOCKET_PING_TRIES': 2, 'websocket_ping_interval': 20, 'websocket_ping_timeout': 20, 'skip_schema_validation': False, 'monitored_variables': 'Energy.Active.Import.Register,Energy.Reactive.Import.Register,Energy.Active.Import.Interval,Energy.Reactive.Import.Interval,Power.Active.Import,Power.Reactive.Import,Power.Offered,Power.Factor,Current.Import,Current.Offered,Voltage,Frequency,RPM,SoC,Temperature,Current.Export,Energy.Active.Export.Register,Energy.Reactive.Export.Register,Energy.Active.Export.Interval,Energy.Reactive.Export.Interval,Power.Active.Export,Power.Reactive.Export'}
-2022-03-16 16:35:40 INFO (MainThread) [custom_components.ocpp] Websocket Subprotocol matched: ocpp1.6
-2022-03-16 16:35:40 INFO (MainThread) [custom_components.ocpp] Charger websocket path=/pulsar
-2022-03-16 16:35:40 INFO (MainThread) [custom_components.ocpp] Charger pulsar connected to 0.0.0.0:9000.
-2022-03-16 16:35:40 DEBUG (MainThread) [custom_components.ocpp] Received boot notification for pulsar: {'charge_point_serial_number': '88034', 'charge_point_vendor': 'Wall Box Chargers', 'meter_type': 'Internal NON compliant', 'meter_serial_number': '', 'charge_point_model': 'PLP1-0-2-4', 'iccid': '', 'charge_box_serial_number': '88034', 'firmware_version': '5.5.10', 'imsi': ''}
-2022-03-16 16:35:40 DEBUG (MainThread) [custom_components.ocpp] Updating device info pulsar: {'charge_point_serial_number': '88034', 'charge_point_vendor': 'Wall Box Chargers', 'meter_type': 'Internal NON compliant', 'meter_serial_number': '', 'charge_point_model': 'PLP1-0-2-4', 'iccid': '', 'charge_box_serial_number': '88034', 'firmware_version': '5.5.10', 'imsi': ''}
-2022-03-16 16:35:42 INFO (MainThread) [custom_components.ocpp] Supported feature profiles: Core,FirmwareManagement,LocalAuthListManagement,SmartCharging,RemoteTrigger
-2022-03-16 16:35:42 INFO (MainThread) [custom_components.ocpp] Supported feature profiles: Core,FirmwareManagement,LocalAuthListManagement,SmartCharging,RemoteTrigger
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] Get Configuration for NumberOfConnectors: 1
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] Get Configuration for NumberOfConnectors: 1
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] Get Configuration for HeartbeatInterval: 3600
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] Get Configuration for HeartbeatInterval: 3600
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] 'pulsar' post connection setup completed successfully
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] trigger status notification for connector=0
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] 'pulsar' post connection setup completed successfully
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] trigger status notification for connector=0
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] trigger status notification for connector=1
-2022-03-16 16:35:42 DEBUG (MainThread) [custom_components.ocpp] trigger status notification for connector=1
-2022-03-16 16:36:00 DEBUG (MainThread) [custom_components.ocpp] Connection latency from 'central' to 'pulsar': ping=2.0 ms, pong=13.0 ms
-2022-03-16 16:36:20 DEBUG (MainThread) [custom_components.ocpp] Connection latency from 'central' to 'pulsar': ping=2.0 ms, pong=9.0 ms
+    ocpp: debug
 ```
 
-To debug issues with establishing the ocpp connection, you can enable debug logging for websockets.server:
+Remove the temporary entries after the capture and restore the running
+log levels using [the action above](#capture-a-short-log). See the
+[Home Assistant logger documentation](https://www.home-assistant.io/integrations/logger/).
+
+### Incorrect session energy
+
+Give the expected and displayed energy, including units. For 1.6J, include
+`meterStart` and `meterStop` if available. For 2.0.1 and 2.1, include the
+first and last readings in `TransactionEvent`. For either version, include
+the relevant `Energy.Active.Import.Register` readings and note whether the
+meter resets each session or accumulates across sessions.
+
+## Read charger settings
+
+Use **Developer tools → Actions** with `ocpp.get_configuration` to read one
+setting at a time. Replace `charger` with the charger identifier configured
+in Home Assistant. Copy the returned `value` or the exact error.
 
 ```yaml
-logger:
-  default: info
-  logs:
-    websockets.server: debug
+action: ocpp.get_configuration
+data:
+  devid: charger
+  ocpp_key: MeterValuesSampledData
 ```
 
-Filtering for websockets.server should yield something like this:
+For **OCPP 1.6J**, choose only the keys relevant to the problem.
+
+- **Missing readings** — `MeterValuesSampledData` and `MeterValueSampleInterval`.
+  For clock-aligned readings, use `MeterValuesAlignedData` and `ClockAlignedDataInterval`.
+- **Missing outlets** — `NumberOfConnectors`.
+- **Connection timing** — `HeartbeatInterval`.
+- **Charging limits** — `SupportedFeatureProfiles`, `ChargeProfileMaxStackLevel`
+  and `ChargingScheduleAllowedChargingRateUnit`.
+
+For **OCPP 2.0.1 and 2.1**, use a component and variable name in the same
+action. For example, set `ocpp_key` to `SampledDataCtrlr/TxUpdatedInterval`
+to check the transaction update interval. Some chargers do not expose every
+setting. Report an unsupported key or timeout separately from a returned zero.
+
+## Share a report safely
+
+Before posting in [Discussions](https://github.com/lbbrhzn/ocpp/discussions)
+or [opening an issue](https://github.com/lbbrhzn/ocpp/issues/new/choose),
+copy just the relevant exchanges into a text editor. Remove passwords,
+authorization headers, tokens, RFID tags, serial numbers, network addresses
+and private URLs. Do not upload a full log or a Home Assistant storage file.
+
+Replace repeated identifiers consistently. For example, use `charger-A`
+for one charger and `101` for one numeric transaction ID throughout. Keep
+the order of messages, matching request and reply IDs, and the distinction
+between a missing value and zero.
+
+Copy this outline into your report and fill in the relevant details.
 
 ```text
-2022-03-16 16:33:08 INFO (MainThread) [websockets.server] server listening on 0.0.0.0:9000
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] = connection is CONNECTING
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < GET /pulsar HTTP/1.1
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Connection: Upgrade
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Host: homeassistant.fritz.box:9000
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Sec-WebSocket-Key: VLpFdctBQgYB6ZokyO2m3Q==
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Sec-WebSocket-Protocol: ocpp1.6
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Sec-WebSocket-Version: 13
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < Upgrade: websocket
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < User-Agent: WebSocket++/0.8.2
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > HTTP/1.1 101 Switching Protocols
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Upgrade: websocket
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Connection: Upgrade
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Sec-WebSocket-Accept: hLE0rT2uOtRgVH4VLWoK8K7McNU=
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Sec-WebSocket-Protocol: ocpp1.6
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Date: Wed, 16 Mar 2022 15:35:40 GMT
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > Server: Python/3.9 websockets/10.2
-2022-03-16 16:35:40 INFO (MainThread) [websockets.server] connection open
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] = connection is OPEN
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"4a7920fe-1ded-48ff-b9c8-ff8f33bc8118","Boot...: "5.5.10","imsi": ""}]' [318 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"4a7920fe-1ded-48ff-b9c8-ff8f33bc8118",{"cur...0,"status":"Accepted"}]' [129 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"336a0acf-3117-4e72-99c6-f4ae31acb131","Stat...2022-03-16T15:35:40Z"}]' [211 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"336a0acf-3117-4e72-99c6-f4ae31acb131",{}]' [45 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"654f6701-639c-4398-8608-a0c7d8287465","Stat...2022-03-16T15:35:40Z"}]' [211 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"654f6701-639c-4398-8608-a0c7d8287465",{}]' [45 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"694f0dac-fad4-44e6-891c-23d535674cfd","Mete... 0,"transactionId": 0}]' [304 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"694f0dac-fad4-44e6-891c-23d535674cfd",{}]' [45 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"c2c18e7a-b6fc-40e4-ba5d-0423bf68d23d","Mete... 1,"transactionId": 0}]' [304 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"c2c18e7a-b6fc-40e4-ba5d-0423bf68d23d",{}]' [45 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] < TEXT '[2,"5191e2e7-f555-48b3-8b08-626679df5a80","Mete... 0,"transactionId": 0}]' [304 bytes]
-2022-03-16 16:35:40 DEBUG (MainThread) [websockets.server] > TEXT '[3,"5191e2e7-f555-48b3-8b08-626679df5a80",{}]' [45 bytes]
+Charger model and firmware:
+Home Assistant Core and OCPP integration versions:
+OCPP version, connection type and number of outlets:
+Relevant settings and any recent changes:
+What I did and when (include time zone):
+What I expected:
+What happened in Home Assistant and at the charger:
+Relevant log excerpt with private data removed:
 ```
 
 No Charge Control switch, and the charger cannot be started
@@ -125,6 +231,18 @@ A charger reporting `0` is affected.
 charger connects and completes its setup, so reconnecting the charger is
 usually enough. If the charger cannot complete setup, removing the
 integration and adding it back also clears it.
+
+Charger stays offline after a Home Assistant restart
+----------------------------------------------------
+
+The integration closes its server as soon as Home Assistant starts to stop.
+Connected chargers are disconnected with close code 1001, and new connections
+are refused until Home Assistant is running again. Chargers are expected to keep
+retrying and reconnect on their own.
+
+Older versions kept accepting connections during shutdown without always
+answering them, and some chargers then stopped trying. If a charger is still
+offline after updating and restarting, power-cycle it once.
 
 Session time unit repair
 ------------------------

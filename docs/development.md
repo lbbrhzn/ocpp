@@ -1,8 +1,8 @@
 Development
 ===========
 
-It is recommended to use Visual Studio Code, and run home assistant in a devcontainer.
-See [https://hacs.xyz/docs/developer/devcontainer](https://hacs.xyz/docs/developer/devcontainer)
+Open the repository in Visual Studio Code with the [Dev Containers extension](https://code.visualstudio.com/docs/devcontainers/containers).
+Run **Dev Containers: Reopen in Container** from the Command Palette to start the project's development environment.
 
 Online development is supported through [GitHub Codespaces](https://github.com/features/codespaces)
 

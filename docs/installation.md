@@ -1,23 +1,22 @@
 Installation
 ============
 
+## Home Assistant 2026.11 and later
 
-## Install HACS
-- If you have not yet installed HACS, go get it at [https://hacs.xyz](https://hacs.xyz/) and walk through the installation and configuration.
+1. As an administrator, open **Settings → Marketplace**.
+2. If this is your first visit, review and accept the [Marketplace warning](https://www.home-assistant.io/integrations/marketplace/) to enable installation.
+3. Search for **OCPP** and select **Open Charge Point Protocol (OCPP)**.
+4. Select **Install**, review the version and select **Install** again.
+5. When setup opens, configure the Central System as described below. If Home Assistant requests a restart, restart it first.
 
-## Install the OCPP Repository
-- In Home Assistant, select HACS / Integrations / + Explore & add repositories.
+If setup doesn't open or you closed it, go to **Settings → Devices & services → Add integration** and search for **OCPP**.
 
-![image](https://user-images.githubusercontent.com/8673442/129494626-6e7a82b3-659f-4c39-a7be-43f70141cc7b.png)
-- Search for 'OCPP' and install the repository.
+## Home Assistant 2026.9 and 2026.10
 
-## Add the OCPP Integration
-- In Home Assistant, select Configuration / Integrations / Add Integration.
-
-![image](https://user-images.githubusercontent.com/8673442/129494673-4718ba88-7872-435b-a331-66c8c34dddeb.png)
-- Search for 'OCPP' and add the integration.
-
-![image](https://user-images.githubusercontent.com/8673442/129494723-80e2e402-7564-4e86-b599-b87f32987ac0.png)
+1. Set up [HACS](https://hacs.xyz/) if you haven't already.
+2. Open HACS, search for **OCPP** and download **Open Charge Point Protocol (OCPP)**.
+3. Restart Home Assistant.
+4. Go to **Settings → Devices & services → Add integration** and search for **OCPP**.
 
 ## Configure the Central System
 ### Host address and port
@@ -38,6 +37,15 @@ If you do not use HTTPS for your Home Assistant instance:
 - _Path to SSL certificate/key_ will be ignored.
 <img width="576" src="https://user-images.githubusercontent.com/25015949/229125441-210554ee-8edf-4c3f-bb27-02c4634f2c6b.png">
 
+
+### Charger authentication
+The integration accepts any device that connects with a charger's id. A device that connects with the id of a charger that is already connected takes over that charger's session: Home Assistant's commands go to that device, and its meter values become the charger's sensors.
+
+To prevent that, set an _Authorization key_ for the charger, and set the same password on the charger (in the charger's settings it may be called the authorization key, the Basic authentication password, or the password for OCPP security profile 1 or 2). The charger then has to connect with HTTP Basic authentication, with its charge point id as the username and the key as the password, and the integration refuses connections without them. Use it together with _Secure connection_ (security profile 2), because without TLS the password is sent unencrypted.
+- The key is set per charger, when you add the charger or in its options. Leave it empty to accept the charger without authentication, as before.
+- Chargers that are not set up yet can still connect, so that they can be discovered.
+- Refused connections are logged as warnings.
+- If the port can be reached from the internet, set a key for every charger.
 
 ### Measurands
 - Most chargers only support a subset of all possible measurands. This depends most on the Feature profiles that are supported by the charger.

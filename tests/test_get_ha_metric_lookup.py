@@ -34,31 +34,36 @@ from custom_components.ocpp.const import (
 )
 from custom_components.ocpp.enums import HAChargerSession as csess
 
-from .charge_point_test import create_configuration, remove_configuration, wait_ready
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+    wait_ready,
+)
 from .const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .test_charge_point_core import _mk_cp
 from .test_charge_point_v16 import ChargePoint
 
 
-def _entry(cpid: str, port: int, num_connectors: int = 1) -> MockConfigEntry:
+def _entry(cpid: str, num_connectors: int = 1) -> MockConfigEntry:
     config_data = copy.deepcopy(MOCK_CONFIG_DATA)
     cp_cfg = copy.deepcopy(MOCK_CONFIG_CP_APPEND)
     cp_cfg[CONF_CPID] = cpid
     cp_cfg[CONF_NUM_CONNECTORS] = num_connectors
     config_data[CONF_CPIDS].append({"CP_A": cp_cfg})
-    config_data[CONF_PORT] = port
+    config_data[CONF_PORT] = 0
     return MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=config_data,
-        entry_id=f"lookup_{port}",
-        title=f"lookup_{port}",
+        entry_id="lookup",
+        title="lookup",
         version=2,
         minor_version=0,
     )
 
 
-async def _setup(hass, cpid: str, port: int, num_connectors: int = 1):
-    entry = _entry(cpid, port, num_connectors)
+async def _setup(hass, cpid: str, num_connectors: int = 1):
+    entry = _entry(cpid, num_connectors)
     await create_configuration(hass, entry)
     cp = _mk_cp(hass)
     cp.settings.cpid = cpid
@@ -74,7 +79,7 @@ def _entity_id(hass, cpid: str, connector_id: int | None = None) -> str:
 
 async def test_cpid_with_space_and_hyphen_is_found(hass, socket_enabled):
     """A cpid that isn't a slug resolves to the sensor the platform made."""
-    entry, cp = await _setup(hass, "Grizzl-e Charger", 9520)
+    entry, cp = await _setup(hass, "Grizzl-e Charger")
     entity_id = _entity_id(hass, "Grizzl-e Charger")
     assert entity_id == "sensor.grizzl_e_charger_energy_meter_start"
 
@@ -86,7 +91,7 @@ async def test_cpid_with_space_and_hyphen_is_found(hass, socket_enabled):
 
 async def test_renamed_entity_is_found_by_unique_id(hass, socket_enabled):
     """An entity id changed by the user still resolves through the registry."""
-    entry, cp = await _setup(hass, "test_cpid", 9521)
+    entry, cp = await _setup(hass, "test_cpid")
     registry = er.async_get(hass)
     old_id = _entity_id(hass, "test_cpid")
     registry.async_update_entity(old_id, new_entity_id="sensor.garage_meter_start")
@@ -101,8 +106,7 @@ async def test_renamed_entity_is_found_by_unique_id(hass, socket_enabled):
 @pytest.mark.parametrize("cpid", ["test_cpid", "Garage Charger"])
 async def test_each_connector_reads_its_own_sensor(hass, socket_enabled, cpid):
     """On a multi-connector charger each connector resolves its own sensor."""
-    port = 9522 if cpid == "test_cpid" else 9523
-    entry, cp = await _setup(hass, cpid, port, num_connectors=2)
+    entry, cp = await _setup(hass, cpid, num_connectors=2)
     hass.states.async_set(_entity_id(hass, cpid, 1), "7.25")
     hass.states.async_set(_entity_id(hass, cpid, 2), "12.5")
 
@@ -187,7 +191,7 @@ async def test_restart_mid_session_restores_meter_start(hass, socket_enabled):
     Mirrors the report in #2163: cpid "Grizzl-e Charger", meterStart
     4562.026 kWh before the restart, first sample after it 4566000 Wh.
     """
-    port, cp_id, restored = 9524, "CP_A", 4562.026
+    cp_id, restored = "CP_A", 4562.026
     mock_restore_cache_with_extra_data(
         hass,
         [
@@ -197,11 +201,11 @@ async def test_restart_mid_session_restores_meter_start(hass, socket_enabled):
             ),
         ],
     )
-    entry = _entry("Grizzl-e Charger", port)
+    entry = _entry("Grizzl-e Charger")
     cs = await create_configuration(hass, entry)
 
     async with websockets.connect(
-        f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
+        f"ws://127.0.0.1:{websocket_port(cs)}/{cp_id}", subprotocols=["ocpp1.6"]
     ) as ws:
         client = ChargePoint(f"{cp_id}_client", ws)
         task = asyncio.create_task(client.start())

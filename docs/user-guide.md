@@ -3,13 +3,8 @@ User guide
 
 ## Installing the OCPP Integration
 
-Follow the steps listed in [README.md](https://github.com/lbbrhzn/ocpp/blob/main/README.md) to get started.  Below are some additional notes which may save you some time.
-
-## Installing HACS (Home Assistant Community Store)
-
-Installation of the HACS integration is a pre-requisite before you can install OCPP.  However, it's worth noting that HACS brings a lot of baggage along with it, which is annoying, but this is the price to pay for using a 3rd party repository installer such as HACS.  Having said that, once it's up and running, HACS stays out of the way unless you need to `Redownload` or `Remove` OCPP.
-
-The 'baggage' referred to above, is every single repository available through HACS.  As you can imagine, this adds up to a huge amount of data being downloaded from the Github servers, and they get upset about it, displaying `Rate Limit` error messages.  You will see these error messages whenever you install HACS, but don't worry, the rate limit will reset after a few hours and HACS will be installed.  It's worth remembering never to remove HACS unless there is no other way to achieve whatever it is you're wanting to do.  Each time you reinstall, you'll be in for a wait of several hours so it's best avoided unless there is no other alternative.
+Follow the [installation guide](installation.md) to install OCPP and connect your charger.
+The sections below explain the configuration options in more detail.
 
 ## Configuring the Central System
 
@@ -26,6 +21,11 @@ Measurands (according to OCPP terminology) are actually metrics provided by the 
 OCPP integration can automatically detect supported measurands. However, some chargers have faulty firmware that causes the detection mechanism to fail. For such chargers, it is possible to disable automatic measurand detection and manually set the measurands to those supported by the charger. When set manually, selected measurands are not checked for compatibility with the charger and are requested from it. See below for OCPP compliance notes and charger-specific instructions in [supported devices](supported-devices).
 
 For chargers with multiple connectors (outlets), the OCPP integration will create one device per connector, named `charger Connector 1`, `charger Connector 2` etc. All measurands and other entities (buttons, numbers, switches, diagnostics sensors) that are connector-specific per the OCPP standard will be found on these devices. Maximum Current is station-wide: every charger has one slider on the charger device, with default entity id `number.<cpid>_maximum_current`, regardless of its connector count. Session Current Limit is per connector: one on the charger device for a single-connector charger, one on each connector device otherwise. See the Maximum Current upgrade notes in the [charge automation guide](Charge_automation) for changes to existing entities and charger compatibility.
+
+On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
+
+On a single-connector OCPP 1.6 charger, a queued `StopTransaction` arriving first after a Home Assistant restart closes the saved session. Without a usable starting reading, the session closes without calculating session energy. If Home Assistant already shows a newer transaction, the queued stop is ignored.
+During an active OCPP 1.6 transaction, Home Assistant ignores an older periodic import total if it does not advance the reading for that connector and meter location. This applies when the timestamp includes a time zone and the group contains a single, unphased import register. Empty, malformed, negative and non-finite periodic totals in such a group are ignored. An explicit zero remains valid. Other measurements in the group are still processed. After a first reading with a usable timestamp, a total can also rise while the charger's clock moves back or has no usable time. Lower totals are ignored until a later reading reaches the highest total. A boot notification clears the ordering history, unless Home Assistant asked for it: an accepted request covers one notification, on the same connection and within the response timeout. If a reading arrives before the charger has answered the request, the order starts over from that reading.
 
 ## Removing a charge point
 
@@ -68,9 +68,52 @@ If your integration shows extra attributes on the connector status sensor like a
   Set a specific connector to `Unavailable`. If that connector currently has an ongoing session, the change is scheduled and will take effect once the session ends.
 
 * **Charge Control switch**<br>
-  Turning off ends the ongoing charging session (remote stop). The connector typically transitions to `Finishing` and then back to its normal idle state once the cable is unplugged. Turning the switch on again resets the session metrics; the charger returns to its previous state (this does not force a new session to start).
+  Turning off requests a remote stop. The connector typically transitions to `Finishing` and then back to its normal idle state once the cable is unplugged. On OCPP 1.6 chargers, turning the switch off again during `Finishing` sends no further stop request for that transaction. You can stop a new transaction even if the previous status is still displayed. Turning the switch on again resets the session metrics; the charger returns to its previous state (this does not force a new session to start).
 
 
+
+## Authorization list
+
+Tags can be accepted or rejected from `configuration.yaml`. `default_authorization_status` is the answer for tags that are not in the list (`Accepted` if not set). `authorization_list` is a mapping: each key is a name of your choice for the entry, and each entry has an `id_tag`, an optional `name` and an optional `authorization_status` (the default status if not set).
+
+```yaml
+ocpp:
+  default_authorization_status: Invalid
+  authorization_list:
+    guest_room:
+      id_tag: "46aa1ad9"
+      name: Guest Room
+      authorization_status: Accepted
+    old_card:
+      id_tag: "12345678"
+      authorization_status: Blocked
+```
+
+Before configuration validation was added in 0.12.0, `authorization_list` was read as a list of entries:
+
+```yaml
+ocpp:
+  authorization_list:
+    - id_tag: "46aa1ad9"
+      name: Guest Room
+      authorization_status: Accepted
+```
+
+The configuration schema now only accepts the mapping, so convert such a list by giving each entry a key, as above.
+
+## Remote ID tag
+
+Starts from Home Assistant, for example with the Charge Control switch or a dashboard, send an ID tag to the charger. By default the integration generates a random tag for each charger. Set `remote_id_tag` to use the same fixed tag instead. This is useful when a charger, a proxy or a billing service expects a known tag.
+
+```yaml
+ocpp:
+  remote_id_tag: "MYHOMEASSISTANT"
+```
+
+* The tag applies to all chargers and, by default, to every start from Home Assistant. A restart of Home Assistant is needed after a change.
+* Put the tag in quotes and use at most 20 characters (spaces around the tag are removed first). An empty, non-text or longer value is ignored with a warning in the log, and a random tag is used.
+* With OCPP 1.6, `id_tag` in the `ocpp.start_transaction` action overrides this tag for one start.
+* The tag is accepted when the charger presents it, unless `authorization_list` has an entry for the same tag. Use a tag that is not a real card, or give the card the status you want in the list.
 
 ## Authorization events
 

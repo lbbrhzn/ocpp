@@ -25,6 +25,7 @@ from custom_components.ocpp.const import (
     CONF_ENABLE_HA_NOTIFICATIONS,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE,
     CONF_STACK_LEVEL_BELOW_MAX,
+    CONF_RESPONSE_TIMEOUT,
     CONF_THREE_PHASE_SUPPLY,
     CONF_FORCE_SMART_CHARGING,
     CONF_IDLE_INTERVAL,
@@ -175,15 +176,18 @@ async def test_editing_absolute_charge_point_max_profile(hass):
 
 
 @pytest.mark.parametrize(
-    "option",
+    ("option", "changed", "default"),
     [
-        CONF_SESSION_LIMIT_DEFAULT_PROFILE,
-        CONF_STACK_LEVEL_BELOW_MAX,
-        CONF_THREE_PHASE_SUPPLY,
+        (CONF_SESSION_LIMIT_DEFAULT_PROFILE, True, False),
+        (CONF_STACK_LEVEL_BELOW_MAX, True, False),
+        (CONF_THREE_PHASE_SUPPLY, True, False),
+        (CONF_RESPONSE_TIMEOUT, 60, 10),
     ],
 )
-async def test_editing_an_option_stored_only_when_on(hass, option):
-    """The toggle round-trips through the options flow and is dropped when off."""
+async def test_editing_an_option_stored_only_when_changed(
+    hass, option, changed, default
+):
+    """The option round-trips through the options flow and is dropped at default."""
     entry = _entry(hass, [{"CP_1": _cp_settings()}])
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
@@ -196,18 +200,18 @@ async def test_editing_an_option_stored_only_when_on(hass, option):
             CONF_IDLE_INTERVAL: 900,
             CONF_SKIP_SCHEMA_VALIDATION: False,
             CONF_FORCE_SMART_CHARGING: True,
-            option: True,
+            option: changed,
         },
     )
 
-    assert _stored(entry, "CP_1")[option] is True
+    assert _stored(entry, "CP_1")[option] == changed
 
-    # The form shows it on, so saving another change doesn't turn it off.
+    # The form shows the stored value, so saving another change keeps it.
     result = await hass.config_entries.options.async_init(entry.entry_id)
     defaults = {str(key): key.default() for key in result["data_schema"].schema}
-    assert defaults[option] is True
+    assert defaults[option] == changed
 
-    # Off again: the key leaves the record, so a rollback can still load it.
+    # Back to default: the key leaves the record, so a rollback can still load it.
     await hass.config_entries.options.async_configure(
         result["flow_id"],
         user_input={
@@ -217,7 +221,7 @@ async def test_editing_an_option_stored_only_when_on(hass, option):
             CONF_IDLE_INTERVAL: 900,
             CONF_SKIP_SCHEMA_VALIDATION: False,
             CONF_FORCE_SMART_CHARGING: True,
-            option: False,
+            option: default,
         },
     )
     assert option not in _stored(entry, "CP_1")

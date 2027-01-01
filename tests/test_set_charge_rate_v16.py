@@ -49,6 +49,12 @@ def cp_v16():
     cp._attr_supported_features = prof.SMART  # can be overridden in tests
     cp._ocpp_version = "1.6"
     cp.active_transaction_id = 0
+    cp._send_checks = {}
+    cp._connection = object()
+    cp._reconnect_token = None
+    cp.status = "ok"
+    cp.charger_generation = 0
+    cp._tx_started_at = {}
     cp._active_tx = {}
     cp._tx_indeterminate = set()
     cp._accepted_stack_levels = set()
@@ -84,7 +90,7 @@ async def test_custom_profile_path_exception_raises_without_notify(cp_v16, monke
         raise RuntimeError("boom")
 
     # get_configuration shouldn't be touched in this path
-    async def fake_get_conf(_key):
+    async def fake_get_conf(_key, match_key=False):
         pytest.fail("get_configuration should not be called for custom profile")
 
     monkeypatch.setattr(cp_v16, "notify_ha", fake_notify)
@@ -126,7 +132,7 @@ async def test_custom_profile_rejected_status_raises_with_the_status(
         call_kwargs.append(kwargs)
         return SimpleNamespace(status=ChargingProfileStatus.rejected.value)
 
-    async def fake_get_conf(_key):
+    async def fake_get_conf(_key, match_key=False):
         pytest.fail("get_configuration should not be called for custom profile")
 
     monkeypatch.setattr(cp_v16, "notify_ha", fake_notify)
@@ -159,7 +165,7 @@ async def test_smart_charging_not_supported_fails_without_requests(cp_v16, monke
 
     cp_v16._attr_supported_features = prof.NONE
 
-    async def fake_get_conf(_key):
+    async def fake_get_conf(_key, match_key=False):
         pytest.fail("get_configuration should not be called when SMART not supported")
 
     async def fake_call(_req, **_kwargs):
@@ -190,7 +196,7 @@ async def test_a_refused_station_ceiling_fails_the_action(cp_v16, monkeypatch, f
     _show_transaction(cp_v16, 2, 55)
     sent = []
 
-    async def fake_get_conf(key: str):
+    async def fake_get_conf(key: str, match_key=False):
         return _station_only_config(key)
 
     async def fake_call(req, **_kwargs):
@@ -282,7 +288,7 @@ def _schedule_limit(req):
 async def _accept_first_profile(cp, monkeypatch, units: str):
     captured = []
 
-    async def fake_get_conf(key: str):
+    async def fake_get_conf(key: str, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return units
         if key == ckey.charge_profile_max_stack_level:
@@ -597,7 +603,7 @@ async def test_power_only_session_conversion_exposes_its_assumptions(
 ):
     """An amp slider converted to watts reports the voltage and phase count."""
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Power"
         if key == ckey.charge_profile_max_stack_level:
@@ -641,7 +647,7 @@ async def test_set_session_limit_v16_binds_the_active_transaction(cp_v16, monkey
     from homeassistant.exceptions import HomeAssistantError
     from ocpp.v16.enums import ChargingProfileStatus
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -744,7 +750,7 @@ async def test_set_session_default_limit_v16_needs_no_transaction(cp_v16, monkey
     """Only an Accepted reply confirms; everything else raises a clear error."""
     from homeassistant.exceptions import HomeAssistantError
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -796,7 +802,7 @@ async def _levels_sent(cp, monkeypatch, reported):
     """
     sent = {}
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -852,7 +858,7 @@ async def test_session_limit_uses_the_level_below_the_maximum(cp_v16, monkeypatc
     """The session sliders resolve the same level as the action."""
     cp_v16.settings.stack_level_below_max = True
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -891,7 +897,7 @@ async def test_a_refused_station_ceiling_points_at_the_stack_level_option(
 
     cp_v16.settings.stack_level_below_max = below_max
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -920,7 +926,7 @@ async def test_a_refused_session_limit_points_at_the_stack_level_option(
 
     _show_transaction(cp_v16, 1, 55)
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -958,7 +964,7 @@ async def test_not_supported_also_points_at_the_stack_level_option(
 
     _show_transaction(cp_v16, 1, 55)
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -982,7 +988,7 @@ async def test_a_level_once_accepted_is_not_blamed_for_a_refusal(cp_v16, monkeyp
 
     _show_transaction(cp_v16, 1, 55)
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         if key == ckey.charging_schedule_allowed_charging_rate_unit:
             return "Current"
         if key == ckey.charge_profile_max_stack_level:
@@ -1009,7 +1015,7 @@ def _counting_configuration(answers):
     """
     reads = {}
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         reads[key] = reads.get(key, 0) + 1
         answer = answers[key]
         if isinstance(answer, list):
@@ -1041,7 +1047,7 @@ async def test_simultaneous_first_writes_read_once(cp_v16, monkeypatch):
     release = asyncio.Event()
     reads = {}
 
-    async def configuration(key):
+    async def configuration(key, match_key=False):
         reads[key] = reads.get(key, 0) + 1
         await release.wait()
         return {_UNITS: "Power", _STACK: "3"}[key]

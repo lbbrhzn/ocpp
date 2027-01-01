@@ -28,6 +28,7 @@ from .charge_point_test import (
     run_charge_point_test,
     remove_configuration,
     wait_ready,
+    websocket_port,
 )
 from .const import MOCK_CONFIG_DATA, MOCK_CONFIG_DATA_3, MOCK_CONFIG_CP_APPEND
 from custom_components.ocpp.const import (
@@ -1110,7 +1111,9 @@ async def _run_test(hass: HomeAssistant, cs: CentralSystem, cp: ChargePoint):
     )
     assert boot_res.status == RegistrationStatusEnumType.accepted.value
     assert boot_res.status_info is None
-    datetime.fromisoformat(boot_res.current_time)
+    # OCPP 2.0.1 allows at most three decimals; the EVBox Livo appears to drop
+    # the connection when it receives microseconds.
+    datetime.strptime(boot_res.current_time, "%Y-%m-%dT%H:%M:%SZ")
     # Regression: a station-level StatusNotification (evseId=0/connectorId=0,
     # which the spec permits and which e.g. the FoxESS A-series sends on every
     # boot) must not enter the per-connector bookkeeping. It previously indexed
@@ -1139,8 +1142,9 @@ async def _run_test(hass: HomeAssistant, cs: CentralSystem, cp: ChargePoint):
 
     # Checking only the reply let a metric-less handler pass for the bug's
     # whole life: the sensor's backing metric must hold the same instant
-    # the charger was told.
-    assert cs.get_metric(cpid, cstat.heartbeat) == heartbeat_time
+    # the charger was told (which is sent in whole seconds).
+    recorded = cs.get_metric(cpid, cstat.heartbeat)
+    assert recorded.replace(microsecond=0) == heartbeat_time
 
     await wait_ready(cs.charge_points[cp_id])
 
@@ -1528,7 +1532,7 @@ async def _incomplete_inventory_late_evidence_test(
 
 
 @pytest.mark.timeout(360)
-async def test_cms_responses_v201(hass, socket_enabled):
+async def test_cms_responses_v201(hass, socket_enabled, monkeypatch):
     """Test central system responses to a charger."""
 
     # Should not have to do this ideally, however web socket in the CSMS
@@ -1541,7 +1545,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     config_data[CONF_CPIDS].append({cp_id: copy.deepcopy(MOCK_CONFIG_CP_APPEND)})
     config_data[CONF_CPIDS][-1][cp_id][CONF_CPID] = "test_v201_cpid"
 
-    config_data[CONF_PORT] = 9080
+    config_data[CONF_PORT] = 0
 
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
@@ -1553,9 +1557,9 @@ async def test_cms_responses_v201(hass, socket_enabled):
     )
     cs: CentralSystem = await create_configuration(hass, config_entry)
     # threading in async validation causes tests to fail
-    ocpp.messages.ASYNC_VALIDATION = False
+    monkeypatch.setattr(ocpp.messages, "ASYNC_VALIDATION", False)
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id,
         ["ocpp2.0.1"],
         lambda ws: ChargePoint("CP_2_client", ws),
@@ -1572,7 +1576,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = hass.data[DOMAIN][entry.entry_id]
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id3,
         ["ocpp2.1"],
         lambda ws: ChargePointAllFeatures("CP_2_1_allfeatures_client", ws),
@@ -1586,7 +1590,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     config_data[CONF_CPIDS].append({cp_id: copy.deepcopy(MOCK_CONFIG_CP_APPEND)})
     config_data[CONF_CPIDS][-1][cp_id][CONF_CPID] = "test_v201_cpid"
 
-    config_data[CONF_PORT] = 9011
+    config_data[CONF_PORT] = 0
 
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
@@ -1599,7 +1603,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = await create_configuration(hass, config_entry)
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id,
         ["ocpp2.0.1"],
         lambda ws: ChargePointReportUnsupported("CP_2_noreport_client", ws),
@@ -1615,7 +1619,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = hass.data[DOMAIN][entry.entry_id]
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id2,
         ["ocpp2.0.1"],
         lambda ws: ChargePointReportFailing("CP_2_report_fail_client", ws),
@@ -1631,7 +1635,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = hass.data[DOMAIN][entry.entry_id]
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id3,
         ["ocpp2.0.1"],
         lambda ws: ChargePointIncompleteInventory("CP_2_incomplete_client", ws),
@@ -1650,7 +1654,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = hass.data[DOMAIN][entry.entry_id]
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id4,
         ["ocpp2.0.1"],
         lambda ws: ChargePointIncompleteInventory("CP_2_incomplete_evse2_client", ws),
@@ -1670,7 +1674,7 @@ async def test_cms_responses_v201(hass, socket_enabled):
     cs = hass.data[DOMAIN][entry.entry_id]
 
     await run_charge_point_test(
-        config_entry,
+        websocket_port(cs),
         cp_id5,
         ["ocpp2.0.1"],
         lambda ws: ChargePointIncompleteInventory("CP_2_incomplete_late_client", ws),
