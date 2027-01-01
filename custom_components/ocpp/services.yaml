@@ -262,3 +262,26 @@ start_transaction:
       name: Limit duration
       description: Positive whole seconds from transaction start. Omit for the entire transaction. Expiry does not stop charging.
       example: 60
+
+set_session_limit:
+  name: Set session limit
+  description: Set a transaction-bound charging limit (TxProfile) for the running session in amps or watts on OCPP 1.6 or 2.0.1.
+  fields:
+    devid:
+      name: Charger identifier
+      description: Home Assistant charger ID or OCPP identity.
+      required: true
+      example: charger
+    conn_id:
+      name: Connector ID
+      description: Connector running the transaction, numbered from 1.
+      default: 1
+      example: 1
+    limit_watts:
+      name: Power limit
+      description: Maximum power in positive whole watts, for chargers that report support for watts. Not converted to amps. Provide either limit_watts or limit_amps, not both.
+      example: 6900
+    limit_amps:
+      name: Current limit
+      description: Maximum current in positive amps, with up to one decimal place. Refused for chargers that report watts only. Provide either limit_amps or limit_watts, not both.
+      example: 10

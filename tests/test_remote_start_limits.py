@@ -1,4 +1,4 @@
-"""Exercise remote starts from the HA action to the OCPP wire."""
+"""Exercise remote starts and session limits from the HA action to the OCPP wire."""
 
 import asyncio
 from copy import deepcopy
@@ -17,7 +17,7 @@ from custom_components.ocpp.api import CentralSystem
 from custom_components.ocpp.const import DOMAIN, ChargerSystemSettings
 from custom_components.ocpp.enums import HAChargerSession, Profiles
 from custom_components.ocpp.ocppv16 import ChargePoint as V16
-from custom_components.ocpp.ocppv201 import ChargePoint as V201
+from custom_components.ocpp.ocppv201 import ChargePoint as V201, InventoryReport
 
 from custom_components.ocpp.switch import SWITCHES, ChargePointSwitch
 
@@ -369,7 +369,7 @@ async def test_adjust_after_start(station):
 
 
 def _watch_send_queue(cp):
-    """Signal when a start is waiting for the real send lock."""
+    """Signal when a request is waiting for the real send lock."""
     waiting = asyncio.Event()
 
     class Queue(asyncio.Lock):
@@ -678,3 +678,159 @@ async def test_tag_collision_across_central_systems(hass, station):
     other.cpids["shed"] = "Other"
     await start(id_tag="001")
     assert frames[1] == ("RemoteStartTransaction", {"connectorId": 1, "idTag": "001"})
+
+
+def _session(station, version=V16, units="W"):
+    """Set up a running transaction on the second connector."""
+    cp, _, frames = station(version)
+    cp._connection.reply = "Accepted"
+    if version is V16:
+        cp._rate_units = ("A" in units, "W" in units)
+        cp._active_tx[2] = 77
+    else:
+        cp._inventory = InventoryReport(
+            evse_count=2, connector_count=[1, 1], charging_rate_units=frozenset(units)
+        )
+        cp._build_connector_map()
+    cp._metrics[(2, HAChargerSession.transaction_id)].value = (
+        77 if version is V16 else "77"
+    )
+    return cp, frames
+
+
+async def _limit(hass, **data):
+    await hass.services.async_call(
+        DOMAIN,
+        "set_session_limit",
+        {"devid": "garage", "conn_id": 2, **data},
+        blocking=True,
+    )
+
+
+@pytest.mark.parametrize("version", [V16, V201])
+@pytest.mark.parametrize(
+    "units, field, value, unit",
+    [
+        ("W", "limit_watts", 6900, "W"),
+        ("AW", "limit_watts", 3575, "W"),
+        ("A", "limit_amps", 10.5, "A"),
+    ],
+)
+async def test_session_limit(hass, station, version, units, field, value, unit):
+    """Send the requested unit and value unchanged to the active transaction."""
+    _, frames = _session(station, version, units)
+    await _limit(hass, **{field: value})
+    ((action, payload),) = frames
+    assert action == "SetChargingProfile"
+    if version is V16:
+        assert payload["connectorId"] == 2
+        profile = payload["csChargingProfiles"]
+        schedule = profile["chargingSchedule"]
+    else:
+        assert payload["evseId"] == 2
+        profile = payload["chargingProfile"]
+        (schedule,) = profile["chargingSchedule"]
+    assert profile["chargingProfilePurpose"] == "TxProfile"
+    assert profile["transactionId"] == (77 if version is V16 else "77")
+    assert schedule["chargingRateUnit"] == unit
+    assert schedule["chargingSchedulePeriod"] == [{"startPeriod": 0, "limit": value}]
+
+
+async def test_session_limit_without_reported_units_v201(hass, station):
+    """Accept only amps when the OCPP 2.0.1 inventory reports no rate units."""
+    _, frames = _session(station, V201, units="")
+    with pytest.raises(HomeAssistantError, match="use limit_amps"):
+        await _limit(hass, limit_watts=6900)
+    assert not frames
+
+    await _limit(hass, limit_amps=10.5)
+    ((action, payload),) = frames
+    assert action == "SetChargingProfile"
+    (schedule,) = payload["chargingProfile"]["chargingSchedule"]
+    assert schedule["chargingRateUnit"] == "A"
+    assert schedule["chargingSchedulePeriod"] == [{"startPeriod": 0, "limit": 10.5}]
+
+
+@pytest.mark.parametrize("version", [V16, V201])
+@pytest.mark.parametrize(
+    "units, data", [("A", {"limit_watts": 6900}), ("W", {"limit_amps": 10})]
+)
+async def test_session_limit_no_conversion(hass, station, version, units, data):
+    """Reject the wrong unit before writing a profile."""
+    _, frames = _session(station, version, units)
+    with pytest.raises(HomeAssistantError, match="use limit_"):
+        await _limit(hass, **data)
+    assert not frames
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"limit_amps": 10, "limit_watts": 6900},
+        {"limit_watts": 0},
+        {"limit_watts": 3.5},
+        {"limit_amps": -1},
+    ],
+)
+async def test_invalid_session_limit(hass, station, data):
+    """Require one positive limit."""
+    _, frames = _session(station)
+    with pytest.raises(vol.Invalid):
+        await _limit(hass, **data)
+    assert not frames
+
+
+async def test_session_limit_requires_smart_charging(hass, station):
+    """Reject the action before sending a profile to a non-smart charger."""
+    cp, frames = _session(station)
+    cp._attr_supported_features = Profiles.NONE
+    with pytest.raises(HomeAssistantError, match="Smart charging is not supported"):
+        await _limit(hass, limit_watts=6900)
+    assert not frames
+
+
+@pytest.mark.parametrize("data", [{}, {"limit_amps": 10, "limit_watts": 6900}])
+async def test_direct_session_limit_requires_one_unit(station, data):
+    """Protect callers that bypass the Home Assistant service schema."""
+    cp, frames = _session(station)
+    with pytest.raises(HomeAssistantError, match="Provide exactly one"):
+        await cp.set_session_limit(2, **data)
+    assert not frames
+
+
+async def test_queued_watts_cannot_follow_a_new_transaction(hass, station):
+    """Recheck the transaction after waiting for the OCPP send lock."""
+    cp, frames = _session(station)
+    waiting = _watch_send_queue(cp)
+    async with asyncio.timeout(4):
+        async with cp._call_lock:
+            pending = asyncio.create_task(_limit(hass, limit_watts=6900))
+            await waiting.wait()
+            cp._active_tx[2] = 78
+            cp._metrics[(2, HAChargerSession.transaction_id)].value = 78
+        with pytest.raises(HomeAssistantError, match="Session limit not sent"):
+            await pending
+    assert not frames
+
+
+async def test_session_limit_requires_transaction_and_acceptance(hass, station):
+    """Fail without a transaction and propagate a refusal on the active one."""
+    cp, frames = _session(station)
+    with pytest.raises(HomeAssistantError, match="no active transaction"):
+        await _limit(hass, conn_id=1, limit_watts=6900)
+    assert not frames
+    cp._connection.reply = "Rejected"
+    with pytest.raises(HomeAssistantError, match="rejected"):
+        await _limit(hass, limit_watts=6900)
+    assert len(frames) == 1
+
+
+async def test_session_slider_keeps_amp_conversion(station):
+    """Keep the original positional call working on a watt-only charger."""
+    cp, frames = _session(station)
+    cp.settings.three_phase_supply = True
+    await cp.set_session_limit(2, 10)
+    schedule = frames[0][1]["csChargingProfiles"]["chargingSchedule"]
+    assert schedule["chargingRateUnit"] == "W"
+    assert schedule["chargingSchedulePeriod"][0]["limit"] == 6900

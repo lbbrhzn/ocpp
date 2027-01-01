@@ -114,6 +114,21 @@ What this control does not do, so that automations do not assume it:
 * Once moved, the slider's profile stays on the charger until the transaction ends; the slider cannot remove it. At the maximum it still takes precedence over a `TxDefaultProfile` or a `TxProfile` at a lower stack level rather than handing control back to it. On a watt-only station the maximum is converted to watts like any other value, so if fewer phases are counted than the supply has, it caps the session below what it could draw. Phases are counted from the per-phase meter values, and the count is one until any arrive, as after a restart. With **Charger is fed three-phase** on in the charger options, the count is always three.
 * A custom `TxProfile` sent with the same stack level and connector replaces the slider's profile under the SetChargingProfile replacement rule, and the slider does not learn of it. When creating custom profiles, avoid the stack level the session slider uses, which is the charger's reported maximum (one below it with the [stack level option](#charging-profile-stack-level) on 1.6), and its profile id. `ChargePointMaxProfile` remains a ceiling over everything regardless of stack level, so the station and session sliders never compete: the applied limit is the lower of the two.
 
+#### Set a session limit in watts or amps
+
+On OCPP 1.6 and 2.0.1, use `ocpp.set_session_limit` with Smart Charging and an active transaction. Supply either `limit_watts` (positive whole watts) or `limit_amps` (positive amps, up to one decimal place). The connector defaults to 1.
+
+```yaml
+action: ocpp.set_session_limit
+data:
+  devid: garage_charger
+  limit_watts: 6900
+```
+
+The action rejects a limit that would require conversion. If the charger reports no usable units, only amps are accepted.
+
+The action always writes a `TxProfile` for the active transaction. In transaction mode, it can replace the Session Current Limit slider's profile without updating the displayed value. Use one control per session in this mode. If the slider uses a `TxDefaultProfile`, that default remains in place for future sessions.
+
 ### Charging profile stack level
 
 Every charging profile the integration manages (the station-wide maximum, `TxProfile` and `TxDefaultProfile`) is sent at the maximum stack level the charger reports: `ChargeProfileMaxStackLevel` on 1.6, `SmartChargingCtrlr/ProfileStackLevel` on 2.0.1. The 2.0.1 `ChargingStationMaxProfile` is the exception and uses level 0. Profiles passed to `ocpp.set_charge_rate` as `custom_profile` keep their own stack level. On 1.6 a new profile replaces any existing one with the same purpose and stack level, so a custom `TxDefaultProfile` at the level the integration uses is overwritten when the integration sets a default limit on that connector; put custom profiles at a lower level.
@@ -199,6 +214,14 @@ If the connection drops again while a command waits, the action fails and the
 command is not sent. A composite schedule read has a one-second timeout, so it
 can time out during this wait. A Session Current Limit set during the wait
 fails if the charger restarted, and has to be set again.
+
+If the connector reports `Finishing` for the selected transaction before
+the stop is requested or while it is queued, the request succeeds without
+sending another `RemoteStopTransaction`. The integration still waits for
+`StopTransaction` to close the session. A different connector status, a new
+transaction, a charger reboot or a reconnect clears this check. After a
+Home Assistant restart, the charger must report `Finishing` again for the
+check to apply.
 
 ### Read the composite schedule
 

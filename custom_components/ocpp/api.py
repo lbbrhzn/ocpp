@@ -165,24 +165,40 @@ def _exact_tagged_address(data):
     return data
 
 
+_LIMIT_FIELDS = {
+    vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
+    vol.Optional("conn_id", default=1): _START_INTEGER,
+    vol.Exclusive("limit_amps", "limit"): vol.All(
+        cv.string,
+        vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
+        vol.Coerce(float),
+        vol.Range(min=0.1, max=float("inf"), max_included=False),
+    ),
+    vol.Exclusive("limit_watts", "limit"): _START_INTEGER,
+}
+
 START_TRANSACTION_SERVICE_DATA_SCHEMA = vol.Schema(
     vol.All(
         _exact_tagged_address,
         {
-            vol.Required("devid"): vol.All(cv.string, str.strip, vol.Length(min=1)),
-            vol.Optional("conn_id", default=1): _START_INTEGER,
+            **_LIMIT_FIELDS,
             vol.Optional("id_tag"): _start_tag,
-            vol.Exclusive("limit_amps", "limit"): vol.All(
-                cv.string,
-                vol.Match(r"^[0-9]+(?:[.][0-9])?$"),
-                vol.Coerce(float),
-                vol.Range(min=0.1, max=float("inf"), max_included=False),
-            ),
-            vol.Exclusive("limit_watts", "limit"): _START_INTEGER,
             vol.Optional("duration"): _START_INTEGER,
         },
         _validate_start,
     )
+)
+
+
+def _require_session_limit(data: dict) -> dict:
+    """Require one of the mutually exclusive limit fields."""
+    if "limit_amps" not in data and "limit_watts" not in data:
+        raise vol.Invalid("Specify limit_amps or limit_watts")
+    return data
+
+
+SET_SESSION_LIMIT_SERVICE_DATA_SCHEMA = vol.Schema(
+    vol.All(_LIMIT_FIELDS, _require_session_limit)
 )
 CHRGR_SERVICE_DATA_SCHEMA = vol.Schema(
     {
@@ -1202,6 +1218,18 @@ class CentralSystem:
             raise HomeAssistantError("RemoteStartTransaction failed") from ex
         if not accepted:
             raise HomeAssistantError("The charger rejected RemoteStartTransaction")
+
+    @check_charger_available
+    async def handle_set_session_limit(self, call, cp):
+        """Set a transaction-bound session limit in amps or watts."""
+        if not (int(cp.supported_features or 0) & prof.SMART):
+            raise HomeAssistantError("Smart charging is not supported by this charger")
+        await cp.set_session_limit(
+            call.data["conn_id"],
+            call.data.get("limit_amps"),
+            limit_watts=call.data.get("limit_watts"),
+            strict_unit=True,
+        )
 
     @check_charger_available
     async def handle_set_charge_rate(self, call, cp):

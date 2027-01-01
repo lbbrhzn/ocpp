@@ -41,6 +41,7 @@ from ocpp.v16 import call_result as call_resultv16
 from ocpp.v16.enums import (
     AuthorizationStatus,
     ChargingProfileStatus,
+    ChargingRateUnitType,
     Measurand,
     Phase,
     ReadingContext,
@@ -117,6 +118,22 @@ SESSION_PROFILE_BASE_ID = 3000
 def _measurand_list(csv: str) -> list[str]:
     """Return the measurands in a comma-separated list, as sensor setup reads it."""
     return list(dict.fromkeys(m.strip() for m in str(csv).split(",") if m.strip()))
+
+
+def check_limit_unit(
+    unit: str, limit_amps: float | None, limit_watts: float | None
+) -> None:
+    """Reject implicit conversions for explicitly requested charging limits."""
+    if limit_watts is not None and unit != ChargingRateUnitType.watts.value:
+        raise HomeAssistantError(
+            "This charger does not report support for limits in watts; "
+            "use limit_amps instead"
+        )
+    if limit_amps is not None and unit != ChargingRateUnitType.amps.value:
+        raise HomeAssistantError(
+            "This charger does not report support for limits in amps; "
+            "use limit_watts instead"
+        )
 
 
 def session_profile_id(connector_id: int) -> int:
@@ -941,9 +958,17 @@ class ChargePoint(cp):
             + self._stack_level_hint(int(prepared["stack_level"]), status)
         )
 
-    async def set_session_limit(self, connector_id: int, limit_amps: float) -> bool:
+    async def set_session_limit(
+        self,
+        connector_id: int,
+        limit_amps: float | None = None,
+        *,
+        limit_watts: float | None = None,
+        strict_unit: bool = False,
+    ) -> bool:
         """Bind a TxProfile to the connector's displayed transaction.
 
+        Only the existing current slider may convert amps to watts.
         Returns True only for an Accepted reply. Anything else - a rejection,
         a timeout, a transport error, no displayed transaction - raises a
         HomeAssistantError so the entity reverts to its last accepted value.
@@ -951,6 +976,8 @@ class ChargePoint(cp):
         build_session_limit_request. Nothing is ever cleared: the charger
         discards a TxProfile when its transaction ends.
         """
+        if (limit_amps is None) == (limit_watts is None):
+            raise HomeAssistantError("Provide exactly one of limit_amps or limit_watts")
         conn = int(connector_id)
         transaction_id = self.session_transaction_id(conn)
         if transaction_id is None:
@@ -961,7 +988,14 @@ class ChargePoint(cp):
             raise HomeAssistantError(
                 f"connector {conn} is being settled after an unattributed stop"
             )
-        prepared = await self.prepare_session_limit(conn, float(limit_amps))
+        if limit_watts is not None:
+            prepared = await self.prepare_session_limit(
+                conn, 0.0, source_watts=float(limit_watts)
+            )
+        else:
+            prepared = await self.prepare_session_limit(conn, float(limit_amps))
+        if strict_unit or limit_watts is not None:
+            check_limit_unit(prepared["unit"], limit_amps, limit_watts)
         # Preparation waits on the charger; a stop or a new start in that
         # window would leave this request bound to a transaction that is gone.
         if self.session_transaction_id(conn) != transaction_id:
