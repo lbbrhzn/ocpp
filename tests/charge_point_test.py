@@ -6,7 +6,6 @@ from homeassistant.core import HomeAssistant
 from websockets import Subprotocol
 
 from custom_components.ocpp import CentralSystem
-from .const import CONF_PORT
 from custom_components.ocpp.const import DOMAIN as OCPP_DOMAIN
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.button.const import SERVICE_PRESS
@@ -98,7 +97,7 @@ async def wait_ready(cp: ChargePoint):
 
 
 async def run_charge_point_test(
-    config_entry: MockConfigEntry,
+    port: int,
     identity: str,
     subprotocols: list[str] | None,
     charge_point: Callable[[ClientConnection], ChargePoint],
@@ -106,7 +105,7 @@ async def run_charge_point_test(
 ) -> None:
     """Connect web socket client to the CSMS and run a number of tests in parallel."""
     async with connect(
-        f"ws://127.0.0.1:{config_entry.data[CONF_PORT]}/{identity}",
+        f"ws://127.0.0.1:{port}/{identity}",
         subprotocols=[Subprotocol(s) for s in subprotocols]
         if subprotocols is not None
         else None,

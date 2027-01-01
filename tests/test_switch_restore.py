@@ -18,7 +18,11 @@ from custom_components.ocpp.api import CentralSystem
 from custom_components.ocpp.const import DOMAIN
 from custom_components.ocpp.switch import SWITCHES, ChargePointSwitch
 
-from .charge_point_test import create_configuration, remove_configuration
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+)
 from .const import MOCK_CONFIG_CP_APPEND, MOCK_CONFIG_DATA
 from .test_charge_point_v16 import ChargePoint, wait_ready
 
@@ -29,19 +33,18 @@ AVAILABILITY = f"switch.{CPID}_availability"
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
-    ("port", "stored", "expected"),
+    ("stored", "expected"),
     [
-        (9541, {"is_on": True}, STATE_ON),
-        (9542, {"is_on": False}, STATE_OFF),
-        (9543, {"is_on": None}, STATE_OFF),
-        (9544, {}, STATE_OFF),
+        ({"is_on": True}, STATE_ON),
+        ({"is_on": False}, STATE_OFF),
+        ({"is_on": None}, STATE_OFF),
+        ({}, STATE_OFF),
     ],
+    ids=["on", "off", "unknown", "missing"],
 )
-async def test_restored_until_charger_reports(
-    hass, socket_enabled, port, stored, expected
-):
+async def test_restored_until_charger_reports(hass, socket_enabled, stored, expected):
     """A silent reconnect shows the restored state; a status then replaces it."""
-    cp_id = f"CP_restore_{port}"
+    cp_id = "CP_restore"
     # The charger was offline at shutdown, so the state itself says nothing.
     mock_restore_cache_with_extra_data(
         hass,
@@ -54,11 +57,11 @@ async def test_restored_until_charger_reports(
         domain=DOMAIN,
         data={
             **MOCK_CONFIG_DATA,
-            "port": port,
+            "port": 0,
             "cpids": [{cp_id: {**MOCK_CONFIG_CP_APPEND}}],
         },
-        entry_id=f"cms_restore_{port}",
-        title=f"cms_restore_{port}",
+        entry_id="cms_restore",
+        title="cms_restore",
         version=2,
         minor_version=0,
     )
@@ -71,7 +74,8 @@ async def test_restored_until_charger_reports(
 
     try:
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}/{cp_id}", subprotocols=["ocpp1.6"]
+            f"ws://127.0.0.1:{websocket_port(central)}/{cp_id}",
+            subprotocols=["ocpp1.6"],
         ) as ws:
             charger = ChargePoint(f"{cp_id}_client", ws)
             task = asyncio.create_task(charger.start())

@@ -21,10 +21,14 @@ from .const import (
     CONF_PORT,
     CONF_CPID,
 )
-from .charge_point_test import create_configuration, remove_configuration
+from .charge_point_test import (
+    create_configuration,
+    remove_configuration,
+    websocket_port,
+)
 
 
-async def test_sensor(hass, socket_enabled, unused_tcp_port):
+async def test_sensor(hass, socket_enabled):
     """Test sensor."""
 
     cp_id = "CP_1_sens"
@@ -33,7 +37,7 @@ async def test_sensor(hass, socket_enabled, unused_tcp_port):
     cp_data = MOCK_CONFIG_CP_APPEND.copy()
     cp_data[CONF_CPID] = cpid
     data[CONF_CPIDS].append({cp_id: cp_data})
-    data[CONF_PORT] = unused_tcp_port
+    data[CONF_PORT] = 0
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
         data=data,
@@ -44,11 +48,11 @@ async def test_sensor(hass, socket_enabled, unused_tcp_port):
     )
 
     # start clean entry for server
-    await create_configuration(hass, config_entry)
+    central = await create_configuration(hass, config_entry)
 
     # connect to websocket to trigger charger setup
     async with websockets.connect(
-        f"ws://127.0.0.1:{data[CONF_PORT]}/{cp_id}",
+        f"ws://127.0.0.1:{websocket_port(central)}/{cp_id}",
         subprotocols=["ocpp1.6"],
     ) as ws:
         # Wait for setup to complete
@@ -80,7 +84,7 @@ async def test_sensor_entities_per_connector_created(hass, socket_enabled):
     cp_data[CONF_CPID] = cpid
     cp_data[CONF_NUM_CONNECTORS] = 2  # ensure two connectors up front
     data[CONF_CPIDS].append({cp_id: cp_data})
-    data[CONF_PORT] = 9050
+    data[CONF_PORT] = 0
 
     config_entry = MockConfigEntry(
         domain=OCPP_DOMAIN,
@@ -91,11 +95,11 @@ async def test_sensor_entities_per_connector_created(hass, socket_enabled):
         minor_version=0,
     )
 
-    await create_configuration(hass, config_entry)
+    central = await create_configuration(hass, config_entry)
 
     # Open a ws once to trigger platform setup; entities are created during setup_entry
     async with websockets.connect(
-        f"ws://127.0.0.1:{data[CONF_PORT]}/{cp_id}",
+        f"ws://127.0.0.1:{websocket_port(central)}/{cp_id}",
         subprotocols=["ocpp1.6"],
     ) as ws:
         # Give HA a tick to register entities
