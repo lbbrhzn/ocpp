@@ -357,6 +357,20 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
 
             return self._attr_native_value
 
+        if value is not None and self.metric == HAChargerStatuses.error_code_connector:
+            attributes = self.central_system.get_extra_attr(
+                self.cpid,
+                self.metric,
+                self.connector_id,
+            )
+            vendor_error_code = (
+                attributes.get("vendor_error_code")
+                if isinstance(attributes, dict)
+                else None
+            )
+            if vendor_error_code:
+                value = f"{value} {vendor_error_code}"
+
         if value is not None:
             self._attr_native_value = value
         return self._attr_native_value

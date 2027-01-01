@@ -2504,13 +2504,37 @@ class ChargePoint(cp):
             kwargs,
         )
 
+        # The ocpp library normally converts OCPP camelCase payload keys to
+        # snake_case. Accept camelCase defensively for compatibility with
+        # alternate library or charger behavior.
+        vendor_error_code = kwargs.get(
+            "vendor_error_code", kwargs.get("vendorErrorCode")
+        )
+        vendor_id = kwargs.get("vendor_id", kwargs.get("vendorId"))
+
         if connector_id == 0 or connector_id is None:
             self._metrics[(0, cstat.status)].value = status
-            self._metrics[(0, cstat.error_code)].value = error_code
+            error_metric = self._metrics[(0, cstat.error_code)]
         else:
             self._metrics[(connector_id, cstat.status_connector)].value = status
-            self._metrics[(connector_id, cstat.error_code_connector)].value = error_code
+            error_metric = self._metrics[(connector_id, cstat.error_code_connector)]
 
+        error_metric.value = error_code
+        error_attributes = dict(error_metric.extra_attr or {})
+
+        if vendor_error_code:
+            error_attributes["vendor_error_code"] = vendor_error_code
+        else:
+            error_attributes.pop("vendor_error_code", None)
+
+        if vendor_id:
+            error_attributes["vendor_id"] = vendor_id
+        else:
+            error_attributes.pop("vendor_id", None)
+
+        error_metric.extra_attr = error_attributes
+
+        if connector_id != 0 and connector_id is not None:
             if status in (
                 ChargePointStatus.suspended_ev.value,
                 ChargePointStatus.suspended_evse.value,
