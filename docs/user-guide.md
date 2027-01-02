@@ -61,6 +61,8 @@ If your integration shows extra attributes on the connector status sensor like a
 
 ## Changing availability
 
+By default, the integration requests that the charger become available during connection setup. For an automation that manages availability, turn off **Enable availability automatically after connection** in that charger's settings. The integration then skips the connection-time request. Manual Availability controls continue to work. A charger can still change its own availability independently.
+
 * **Availability (charger-level) switch**<br>
   Sets the entire charger to `Unavailable` (station-level). All idle connectors switch to `Unavailable` immediately. Any connector with an ongoing session is marked as scheduled and will switch to `Unavailable` after the session ends.
 

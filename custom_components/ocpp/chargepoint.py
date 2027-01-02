@@ -518,12 +518,15 @@ class ChargePoint(cp):
 
             # nice to have, but not needed for integration to function
             # and can cause issues with some chargers
-            try:
-                await self.set_availability()
-            except asyncio.CancelledError:
-                raise
-            except Exception as ex:
-                _LOGGER.debug("post_connect: set_availability ignored error: %s", ex)
+            if self.settings.auto_enable_on_connect:
+                try:
+                    await self.set_availability()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as ex:
+                    _LOGGER.debug(
+                        "post_connect: set_availability ignored error: %s", ex
+                    )
 
             if prof.REM in self._attr_supported_features:
                 if self.received_boot_notification is False:

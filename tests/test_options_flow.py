@@ -19,6 +19,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from homeassistant import data_entry_flow
 
 from custom_components.ocpp.const import (
+    CONF_AUTO_ENABLE_ON_CONNECT,
     CONF_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
     CONF_CPID,
     CONF_CPIDS,
@@ -178,6 +179,7 @@ async def test_editing_absolute_charge_point_max_profile(hass):
 @pytest.mark.parametrize(
     ("option", "changed", "default"),
     [
+        (CONF_AUTO_ENABLE_ON_CONNECT, False, True),
         (CONF_SESSION_LIMIT_DEFAULT_PROFILE, True, False),
         (CONF_STACK_LEVEL_BELOW_MAX, True, False),
         (CONF_THREE_PHASE_SUPPLY, True, False),

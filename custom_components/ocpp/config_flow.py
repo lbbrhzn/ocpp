@@ -17,6 +17,7 @@ from homeassistant.helpers.selector import (
 import voluptuous as vol
 
 from .const import (
+    CONF_AUTO_ENABLE_ON_CONNECT,
     CONF_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
     CONF_CPID,
     CONF_CPIDS,
@@ -45,6 +46,7 @@ from .const import (
     CONF_WEBSOCKET_PING_INTERVAL,
     CONF_WEBSOCKET_PING_TIMEOUT,
     CONF_WEBSOCKET_PING_TRIES,
+    DEFAULT_AUTO_ENABLE_ON_CONNECT,
     DEFAULT_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
     DEFAULT_CPID,
     DEFAULT_CSID,
@@ -109,6 +111,9 @@ _PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSW
 STEP_USER_CP_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_CPID, default=DEFAULT_CPID): str,
+        vol.Required(
+            CONF_AUTO_ENABLE_ON_CONNECT, default=DEFAULT_AUTO_ENABLE_ON_CONNECT
+        ): bool,
         vol.Required(CONF_MAX_CURRENT, default=DEFAULT_MAX_CURRENT): int,
         vol.Required(
             CONF_MONITORED_VARIABLES_AUTOCONFIG,
@@ -156,6 +161,7 @@ STEP_USER_MEASURANDS_SCHEMA = vol.Schema(
 
 # Options added after 0.12.0, stored only while they differ from their default.
 _STORED_ONLY_WHEN_CHANGED = {
+    CONF_AUTO_ENABLE_ON_CONNECT: DEFAULT_AUTO_ENABLE_ON_CONNECT,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE: DEFAULT_SESSION_LIMIT_DEFAULT_PROFILE,
     CONF_STACK_LEVEL_BELOW_MAX: DEFAULT_STACK_LEVEL_BELOW_MAX,
     CONF_THREE_PHASE_SUPPLY: DEFAULT_THREE_PHASE_SUPPLY,
@@ -502,6 +508,12 @@ class OCPPOptionsFlow(OptionsFlow):
 
         schema = vol.Schema(
             {
+                vol.Required(
+                    CONF_AUTO_ENABLE_ON_CONNECT,
+                    default=current.get(
+                        CONF_AUTO_ENABLE_ON_CONNECT, DEFAULT_AUTO_ENABLE_ON_CONNECT
+                    ),
+                ): bool,
                 vol.Required(
                     CONF_MAX_CURRENT,
                     default=current.get(CONF_MAX_CURRENT, DEFAULT_MAX_CURRENT),
