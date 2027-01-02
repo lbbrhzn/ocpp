@@ -9,6 +9,7 @@ from homeassistant.data_entry_flow import InvalidData
 import pytest
 
 from custom_components.ocpp.const import (
+    CONF_AUTO_ENABLE_ON_CONNECT,
     CONF_ENABLE_HA_NOTIFICATIONS,
     CONF_NUM_CONNECTORS,
     CONF_SESSION_LIMIT_DEFAULT_PROFILE,
@@ -687,6 +688,7 @@ async def test_reconfigure_does_not_schedule_second_reload(hass, bypass_get_data
 @pytest.mark.parametrize(
     ("option", "changed", "default"),
     [
+        (CONF_AUTO_ENABLE_ON_CONNECT, False, True),
         (CONF_SESSION_LIMIT_DEFAULT_PROFILE, True, False),
         (CONF_STACK_LEVEL_BELOW_MAX, True, False),
         (CONF_THREE_PHASE_SUPPLY, True, False),

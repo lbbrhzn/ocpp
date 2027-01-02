@@ -10,6 +10,7 @@ from ocpp.v16.enums import Measurand, UnitOfMeasure
 
 CONF_AUTH_LIST = "authorization_list"
 CONF_AUTH_STATUS = "authorization_status"
+CONF_AUTO_ENABLE_ON_CONNECT = "auto_enable_on_connect"
 CONF_CHARGE_POINT_MAX_PROFILE_ABSOLUTE = "charge_point_max_profile_absolute"
 CONF_CPI = "charge_point_identity"
 CONF_CPID = "cpid"
@@ -51,6 +52,7 @@ CONF_WEBSOCKET_PING_TRIES = "websocket_ping_tries"
 CONF_WEBSOCKET_PING_INTERVAL = "websocket_ping_interval"
 CONF_WEBSOCKET_PING_TIMEOUT = "websocket_ping_timeout"
 DATA_UPDATED = "ocpp_data_updated"
+DEFAULT_AUTO_ENABLE_ON_CONNECT = True
 DEFAULT_CHARGE_POINT_MAX_PROFILE_ABSOLUTE = False
 DEFAULT_CSID = "central"
 DEFAULT_CPID = "charger"
@@ -223,6 +225,7 @@ class ChargerSystemSettings:
     # Password the charger must send with HTTP Basic authentication (OCPP
     # Security Profile 1 and 2); empty means the charger is not authenticated.
     authorization_key: str = field(default=DEFAULT_AUTHORIZATION_KEY, repr=False)
+    auto_enable_on_connect: bool = DEFAULT_AUTO_ENABLE_ON_CONNECT
 
 
 @dataclass
